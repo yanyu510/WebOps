@@ -1,0 +1,28 @@
+# Stage 1: Build React Frontend
+FROM node:22-alpine AS web-builder
+WORKDIR /app/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build Go Single Binary with Embedded Frontend
+FROM golang:1.24-alpine AS go-builder
+WORKDIR /app
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN rm -rf internal/embed/dist && mkdir -p internal/embed/dist
+COPY --from=web-builder /app/web/dist/ internal/embed/dist/
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /webops ./cmd/webops
+
+# Stage 3: Minimal Runtime Image
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
+WORKDIR /app
+COPY --from=go-builder /webops /usr/local/bin/webops
+VOLUME ["/data"]
+EXPOSE 8080
+ENV WEBOPS_LISTEN=":8080"
+ENV WEBOPS_DATA_DIR="/data"
+ENTRYPOINT ["/usr/local/bin/webops"]

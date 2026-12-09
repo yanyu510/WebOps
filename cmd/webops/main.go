@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"webops/internal/api"
+	"webops/internal/config"
+	"webops/internal/crypto"
+	"webops/internal/db"
+	"webops/internal/monitor"
+	"webops/internal/sshmgr"
+)
+
+func main() {
+	listen := flag.String("listen", "", "HTTP/HTTPS listen address (default :8080 or WEBOPS_LISTEN)")
+	dataDir := flag.String("data-dir", "", "Data directory path (default ./data or WEBOPS_DATA_DIR)")
+	devMode := flag.Bool("dev", false, "Run in development mode without embedded frontend")
+	tlsFlag := flag.Bool("tls", true, "Enable HTTPS with auto-generated self-signed certificate (default true)")
+	tlsCert := flag.String("tls-cert", "", "Custom TLS certificate file path (optional)")
+	tlsKey := flag.String("tls-key", "", "Custom TLS private key file path (optional)")
+	flag.Parse()
+
+	cfg, err := config.Load(*listen, *dataDir, *devMode)
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+	// Apply explicit CLI flag overrides
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "tls":
+			cfg.TLSEnabled = *tlsFlag
+		case "tls-cert":
+			cfg.TLSCertFile = *tlsCert
+		case "tls-key":
+			cfg.TLSKeyFile = *tlsKey
+		}
+	})
+
+	vault, err := crypto.NewVault(cfg.MasterKey)
+	if err != nil {
+		log.Fatalf("init vault: %v", err)
+	}
+
+	store, err := db.Open(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer store.Close()
+
+	sshManager := sshmgr.NewManager(store, vault)
+	defer sshManager.Close()
+
+	collector := monitor.NewSSHCollector(sshManager)
+	monScheduler := monitor.NewScheduler(store, collector, cfg.MonitorInterval, cfg.MetricRetention)
+	monScheduler.Start()
+	defer monScheduler.Stop()
+
+	srv := api.NewServer(cfg, store, vault, sshManager, monScheduler)
+	srv.StartBackgroundAI()
+	defer srv.Close()
+	httpServer := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           srv.Router(),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	var certFile, keyFile string
+	if cfg.TLSEnabled {
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			certFile, keyFile = cfg.TLSCertFile, cfg.TLSKeyFile
+		} else {
+			var generated bool
+			certFile, keyFile, generated, err = crypto.EnsureSelfSignedCert(cfg.DataDir)
+			if err != nil {
+				log.Fatalf("init self-signed TLS cert: %v", err)
+			}
+			if generated {
+				log.Printf("Generated self-signed TLS certificate at %s", certFile)
+			}
+		}
+		httpServer.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+
+	go func() {
+		displayAddr := cfg.ListenAddr
+		if len(displayAddr) > 0 && displayAddr[0] == ':' {
+			displayAddr = "localhost" + displayAddr
+		}
+		if cfg.TLSEnabled {
+			log.Printf("WebOps control plane listening on https://%s (TLS cert: %s, data: %s)", displayAddr, certFile, cfg.DataDir)
+			if err := httpServer.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("listen tls: %v", err)
+			}
+		} else {
+			log.Printf("WebOps control plane listening on http://%s (TLS disabled, data: %s)", displayAddr, cfg.DataDir)
+			if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("listen: %v", err)
+			}
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+
+	log.Println("Shutting down WebOps...")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(ctx)
+}

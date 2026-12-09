@@ -1,0 +1,8 @@
+bin/
+data/
+web/node_modules/
+web/dist/
+internal/embed/dist/*
+!internal/embed/dist/index.html
+.DS_Store
+*.log
