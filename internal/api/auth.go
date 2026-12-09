@@ -125,6 +125,11 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 }
 
 func (s *Server) handleLogin(c *gin.Context) {
+	clientIP := c.ClientIP()
+	if s.loginLimiter != nil && !s.loginLimiter.Allow(clientIP) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "登录失败次数过多，请 5 分钟后再试"})
+		return
+	}
 	var req struct {
 		Username string `json:"username" binding:"required"`
 		Password string `json:"password" binding:"required"`
@@ -135,17 +140,23 @@ func (s *Server) handleLogin(c *gin.Context) {
 	}
 	user, err := s.store.GetUserByUsername(strings.TrimSpace(req.Username))
 	if err != nil || !crypto.CheckPassword(user.PasswordHash, req.Password) {
+		if s.loginLimiter != nil {
+			s.loginLimiter.RecordFailure(clientIP)
+		}
 		_ = s.store.InsertAuditLog(&model.AuditLog{
 			Username:      req.Username,
 			Action:        "auth.login",
 			TargetType:    "user",
 			TargetSummary: req.Username,
-			ClientIP:      c.ClientIP(),
+			ClientIP:      clientIP,
 			Status:        "failed",
 			CreatedAt:     time.Now().UTC(),
 		})
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
 		return
+	}
+	if s.loginLimiter != nil {
+		s.loginLimiter.Reset(clientIP)
 	}
 
 	token, err := s.signToken(user)
@@ -236,6 +247,16 @@ func (s *Server) handleCreateUser(c *gin.Context) {
 	}
 	if req.Role == "" {
 		req.Role = "operator"
+	}
+	switch req.Role {
+	case "admin", "operator", "viewer":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role: must be admin, operator, or viewer"})
+		return
+	}
+	if len(req.Password) < 6 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度不能少于 6 位"})
+		return
 	}
 	hash, err := crypto.HashPassword(req.Password)
 	if err != nil {

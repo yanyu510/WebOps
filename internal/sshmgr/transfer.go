@@ -21,7 +21,13 @@ import (
 	"webops/internal/model"
 )
 
-const transferPartSuffix = ".webops.part"
+func transferPartPath(remotePath, hostID string) string {
+	tag := sanitizeArchiveSegment(hostID)
+	if len(tag) > 8 {
+		tag = tag[:8]
+	}
+	return fmt.Sprintf("%s.webops.%s.part", remotePath, tag)
+}
 
 type transferControl struct {
 	cancel         context.CancelFunc
@@ -475,7 +481,7 @@ func (m *Manager) uploadJobToHostResumable(
 		}
 		hr.CurrentFile = fItem.Name
 		remotePath := path.Join(targetDir, filepath.Base(fItem.Name))
-		partPath := remotePath + transferPartSuffix
+		partPath := transferPartPath(remotePath, host.ID)
 
 		if job.ConflictPolicy == "skip" {
 			if st, serr := sc.Stat(remotePath); serr == nil && !st.IsDir() {
@@ -602,11 +608,17 @@ func finalizeSFTPPart(sc *sftp.Client, partPath, remotePath string) error {
 	if err := sc.PosixRename(partPath, remotePath); err == nil {
 		return nil
 	}
-	_ = sc.Remove(remotePath)
-	if err := sc.Rename(partPath, remotePath); err != nil {
-		return fmt.Errorf("rename %s -> %s: %w", partPath, remotePath, err)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		_ = sc.Remove(remotePath)
+		if err := sc.Rename(partPath, remotePath); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	return nil
+	return fmt.Errorf("rename %s -> %s: %w", partPath, remotePath, lastErr)
 }
 
 func (m *Manager) runTransferPostCommand(
@@ -673,7 +685,7 @@ func (m *Manager) pushJobFromRelayToTarget(
 		base := filepath.Base(fItem.Name)
 		relayFilePath := path.Join(relayDir, base)
 		remotePath := path.Join(targetDir, base)
-		partPath := remotePath + transferPartSuffix
+		partPath := transferPartPath(remotePath, targetHost.ID)
 
 		if job.ConflictPolicy == "skip" {
 			if st, serr := targetSC.Stat(remotePath); serr == nil && !st.IsDir() {

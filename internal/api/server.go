@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,16 +23,74 @@ import (
 	"webops/internal/sshmgr"
 )
 
+type loginRateLimiter struct {
+	mu       sync.Mutex
+	attempts map[string][]time.Time
+	window   time.Duration
+	maxFails int
+}
+
+func newLoginRateLimiter(window time.Duration, maxFails int) *loginRateLimiter {
+	return &loginRateLimiter{
+		attempts: make(map[string][]time.Time),
+		window:   window,
+		maxFails: maxFails,
+	}
+}
+
+func (l *loginRateLimiter) Allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	list := l.attempts[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.attempts, ip)
+		return true
+	}
+	l.attempts[ip] = kept
+	return len(kept) < l.maxFails
+}
+
+func (l *loginRateLimiter) RecordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	// Periodically prune map if large
+	if len(l.attempts) > 1000 {
+		for k, v := range l.attempts {
+			if len(v) == 0 || !v[len(v)-1].After(cutoff) {
+				delete(l.attempts, k)
+			}
+		}
+	}
+	l.attempts[ip] = append(l.attempts[ip], now)
+}
+
+func (l *loginRateLimiter) Reset(ip string) {
+	l.mu.Lock()
+	delete(l.attempts, ip)
+	l.mu.Unlock()
+}
+
 type Server struct {
-	cfg         *config.Config
-	store       *db.Store
-	vault       *crypto.Vault
-	sshMgr      *sshmgr.Manager
-	monitor     *monitor.Scheduler
-	aiEngine    *ai.Engine
-	taskHub     *sshmgr.TaskHub
-	transferHub *sshmgr.TransferHub
-	upgrader    websocket.Upgrader
+	cfg          *config.Config
+	store        *db.Store
+	vault        *crypto.Vault
+	sshMgr       *sshmgr.Manager
+	monitor      *monitor.Scheduler
+	aiEngine     *ai.Engine
+	taskHub      *sshmgr.TaskHub
+	transferHub  *sshmgr.TransferHub
+	loginLimiter *loginRateLimiter
+	upgrader     websocket.Upgrader
 }
 
 func NewServer(
@@ -40,23 +100,44 @@ func NewServer(
 	sshMgr *sshmgr.Manager,
 	mon *monitor.Scheduler,
 ) *Server {
-	return &Server{
-		cfg:         cfg,
-		store:       store,
-		vault:       vault,
-		sshMgr:      sshMgr,
-		monitor:     mon,
-		aiEngine:    ai.NewEngine(store, cfg.DataDir),
-		taskHub:     sshmgr.NewTaskHub(),
-		transferHub: sshmgr.NewTransferHub(),
-		upgrader: websocket.Upgrader{
-			ReadBufferSize:  8192,
-			WriteBufferSize: 8192,
-			CheckOrigin: func(r *http.Request) bool {
-				return true
-			},
-		},
+	s := &Server{
+		cfg:          cfg,
+		store:        store,
+		vault:        vault,
+		sshMgr:       sshMgr,
+		monitor:      mon,
+		aiEngine:     ai.NewEngine(store, cfg.DataDir),
+		taskHub:      sshmgr.NewTaskHub(),
+		transferHub:  sshmgr.NewTransferHub(),
+		loginLimiter: newLoginRateLimiter(5*time.Minute, 10),
 	}
+	s.upgrader = websocket.Upgrader{
+		ReadBufferSize:  8192,
+		WriteBufferSize: 8192,
+		CheckOrigin:     s.isAllowedOrigin,
+	}
+	return s
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
+	if s.cfg.DevMode {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	normalized := strings.TrimRight(origin, "/")
+	for _, allowed := range s.cfg.AllowedOrigins {
+		if strings.EqualFold(normalized, allowed) {
+			return true
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 func (s *Server) StartBackgroundAI() {
@@ -73,7 +154,8 @@ func (s *Server) Router() *gin.Engine {
 	}
 	r := gin.New()
 	r.Use(gin.Recovery())
-	r.Use(corsMiddleware())
+	r.Use(securityHeadersMiddleware())
+	r.Use(s.corsMiddleware())
 	// Allow large file uploads (streamed to disk)
 	r.MaxMultipartMemory = 32 << 20 // 32MB in memory, rest spills to temp files
 
@@ -89,100 +171,105 @@ func (s *Server) Router() *gin.Engine {
 		authed := api.Group("")
 		authed.Use(s.authMiddleware())
 		{
+			op := authed.Group("")
+			op.Use(requireRole("admin", "operator"))
+
+			adminOnly := authed.Group("")
+			adminOnly.Use(requireRole("admin"))
+
 			// Auth & Users
 			authed.GET("/auth/me", s.handleMe)
 			authed.POST("/auth/password", s.handleChangePassword)
 			authed.GET("/users", s.handleListUsers)
-			authed.POST("/users", s.handleCreateUser)
+			adminOnly.POST("/users", s.handleCreateUser)
 
-			// Clusters
+			// Clusters (read for all authed; write for operator/admin)
 			authed.GET("/clusters", s.handleListClusters)
-			authed.POST("/clusters", s.handleCreateCluster)
-			authed.PUT("/clusters/:id", s.handleUpdateCluster)
-			authed.DELETE("/clusters/:id", s.handleDeleteCluster)
+			op.POST("/clusters", s.handleCreateCluster)
+			op.PUT("/clusters/:id", s.handleUpdateCluster)
+			op.DELETE("/clusters/:id", s.handleDeleteCluster)
 
-			// Hosts
+			// Hosts (read for all authed; write/service-control for operator/admin; hostkey reset for admin)
 			authed.GET("/hosts", s.handleListHosts)
-			authed.POST("/hosts", s.handleCreateHost)
-			authed.POST("/hosts/batch-import", s.handleBatchImportHosts)
-			authed.POST("/hosts/test-connection", s.handleTestAdHocHost)
 			authed.GET("/hosts/:id", s.handleGetHost)
-			authed.PUT("/hosts/:id", s.handleUpdateHost)
-			authed.DELETE("/hosts/:id", s.handleDeleteHost)
-			authed.POST("/hosts/:id/test", s.handleTestHost)
-			authed.POST("/hosts/:id/trust-hostkey", s.handleTrustHostKey)
 			authed.GET("/hosts/:id/services", s.handleListServices)
-			authed.POST("/hosts/:id/services/:name/:action", s.handleControlService)
+			op.POST("/hosts", s.handleCreateHost)
+			op.POST("/hosts/batch-import", s.handleBatchImportHosts)
+			op.POST("/hosts/test-connection", s.handleTestAdHocHost)
+			op.PUT("/hosts/:id", s.handleUpdateHost)
+			op.DELETE("/hosts/:id", s.handleDeleteHost)
+			op.POST("/hosts/:id/test", s.handleTestHost)
+			op.POST("/hosts/:id/services/:name/:action", s.handleControlService)
+			adminOnly.POST("/hosts/:id/trust-hostkey", s.handleTrustHostKey)
 
-			// SSH Keys & Cluster Mesh
+			// SSH Keys & Cluster Mesh (list for authed; mutations/distribution/mesh for admin)
 			authed.GET("/ssh-keys", s.handleListSSHKeys)
-			authed.POST("/ssh-keys", s.handleImportSSHKey)
-			authed.POST("/ssh-keys/generate", s.handleGenerateSSHKey)
-			authed.DELETE("/ssh-keys/:id", s.handleDeleteSSHKey)
-			authed.POST("/ssh-keys/:id/distribute", s.handleDistributeSSHKey)
-			authed.POST("/ssh-keys/cluster-mesh", s.handleClusterMesh)
+			adminOnly.POST("/ssh-keys", s.handleImportSSHKey)
+			adminOnly.POST("/ssh-keys/generate", s.handleGenerateSSHKey)
+			adminOnly.DELETE("/ssh-keys/:id", s.handleDeleteSSHKey)
+			adminOnly.POST("/ssh-keys/:id/distribute", s.handleDistributeSSHKey)
+			adminOnly.POST("/ssh-keys/cluster-mesh", s.handleClusterMesh)
 
 			// Terminal WS & Command History
-			authed.GET("/ws/terminal/:hostId", s.handleTerminalWS)
 			authed.GET("/terminal/history", s.handleListTerminalHistory)
-			authed.POST("/terminal/history", s.handleAddTerminalHistory)
-			authed.DELETE("/terminal/history/:id", s.handleDeleteTerminalHistory)
-			authed.DELETE("/terminal/history", s.handleClearTerminalHistory)
+			op.GET("/ws/terminal/:hostId", s.handleTerminalWS)
+			op.POST("/terminal/history", s.handleAddTerminalHistory)
+			op.DELETE("/terminal/history/:id", s.handleDeleteTerminalHistory)
+			op.DELETE("/terminal/history", s.handleClearTerminalHistory)
 
-			// AI Assistant (Ollama + OpenAI-compatible)
+			// AI Assistant (status for authed; chat/compact for operator/admin; config/bootstrap/pull for admin)
 			authed.GET("/ai/status", s.handleAIStatus)
-			authed.PUT("/ai/config", s.handleUpdateAIConfig)
-			authed.POST("/ai/chat", s.handleAIChat)
-			authed.POST("/ai/compact", s.handleAICompact)
-			authed.POST("/ai/pull", s.handleAIPullModel)
-			authed.POST("/ai/bootstrap", s.handleAIBootstrap)
+			op.POST("/ai/chat", s.handleAIChat)
+			op.POST("/ai/compact", s.handleAICompact)
+			adminOnly.PUT("/ai/config", s.handleUpdateAIConfig)
+			adminOnly.POST("/ai/pull", s.handleAIPullModel)
+			adminOnly.POST("/ai/bootstrap", s.handleAIBootstrap)
 
-			// Single-host SFTP Files
+			// Single-host SFTP Files (read/download for authed; mutations for operator/admin)
 			authed.GET("/files/:hostId/list", s.handleListFiles)
 			authed.GET("/files/:hostId/read", s.handleReadFile)
-			authed.PUT("/files/:hostId/write", s.handleWriteFile)
 			authed.GET("/files/:hostId/download", s.handleDownloadFile)
 			authed.POST("/files/:hostId/download-archive", s.handleDownloadArchive)
-			authed.POST("/files/:hostId/upload", s.handleUploadSingleFile)
-			authed.POST("/files/:hostId/mkdir", s.handleMkdir)
-			authed.POST("/files/:hostId/rename", s.handleRenameFile)
-			authed.DELETE("/files/:hostId/remove", s.handleRemoveFile)
-			authed.POST("/files/:hostId/chmod", s.handleChmodFile)
+			op.PUT("/files/:hostId/write", s.handleWriteFile)
+			op.POST("/files/:hostId/upload", s.handleUploadSingleFile)
+			op.POST("/files/:hostId/mkdir", s.handleMkdir)
+			op.POST("/files/:hostId/rename", s.handleRenameFile)
+			op.DELETE("/files/:hostId/remove", s.handleRemoveFile)
+			op.POST("/files/:hostId/chmod", s.handleChmodFile)
 
-			// Multi-host Sync File Upload / Download / Transfers (Chunked Resumable + Relay + Control)
-			authed.POST("/transfers/init", s.handleInitResumableTransfer)
-			authed.PUT("/transfers/:id/chunk", s.handleUploadTransferChunk)
-			authed.GET("/transfers/:id/upload-state", s.handleGetTransferUploadState)
-			authed.POST("/transfers/:id/start", s.handleStartTransfer)
-			authed.POST("/transfers/:id/pause", s.handlePauseTransfer)
-			authed.POST("/transfers/:id/resume", s.handleResumeTransfer)
-			authed.POST("/transfers/:id/stop", s.handleStopTransfer)
-			authed.POST("/transfers/upload", s.handleMultiHostUpload)
-			authed.POST("/transfers/download", s.handleMultiHostDownload)
+			// Multi-host Sync File Upload / Download / Transfers
 			authed.GET("/transfers", s.handleListTransfers)
 			authed.GET("/transfers/:id", s.handleGetTransfer)
-			authed.DELETE("/transfers/:id", s.handleDeleteTransfer)
-			authed.POST("/transfers/:id/retry", s.handleRetryTransfer)
+			authed.GET("/transfers/:id/upload-state", s.handleGetTransferUploadState)
 			authed.GET("/ws/transfers/:id", s.handleTransferWS)
+			authed.POST("/transfers/download", s.handleMultiHostDownload)
+			op.POST("/transfers/init", s.handleInitResumableTransfer)
+			op.PUT("/transfers/:id/chunk", s.handleUploadTransferChunk)
+			op.POST("/transfers/:id/start", s.handleStartTransfer)
+			op.POST("/transfers/:id/pause", s.handlePauseTransfer)
+			op.POST("/transfers/:id/resume", s.handleResumeTransfer)
+			op.POST("/transfers/:id/stop", s.handleStopTransfer)
+			op.POST("/transfers/upload", s.handleMultiHostUpload)
+			op.DELETE("/transfers/:id", s.handleDeleteTransfer)
+			op.POST("/transfers/:id/retry", s.handleRetryTransfer)
 
 			// Monitoring
 			authed.GET("/monitor/overview", s.handleMonitorOverview)
-			authed.POST("/monitor/refresh", s.handleMonitorRefresh)
 			authed.GET("/monitor/hosts/:id/history", s.handleHostMetricHistory)
 			authed.GET("/ws/monitor", s.handleMonitorWS)
+			op.POST("/monitor/refresh", s.handleMonitorRefresh)
 
 			// Playbooks & Batch Tasks
 			authed.GET("/playbooks", s.handleListPlaybooks)
-			authed.POST("/playbooks", s.handleCreatePlaybook)
-			authed.PUT("/playbooks/:id", s.handleUpdatePlaybook)
-			authed.DELETE("/playbooks/:id", s.handleDeletePlaybook)
-
-			authed.POST("/tasks/exec", s.handleExecTask)
 			authed.GET("/tasks", s.handleListTasks)
-			authed.DELETE("/tasks", s.handleClearTasks)
 			authed.GET("/tasks/:id", s.handleGetTask)
-			authed.DELETE("/tasks/:id", s.handleDeleteTask)
 			authed.GET("/ws/tasks/:id", s.handleTaskWS)
+			op.POST("/playbooks", s.handleCreatePlaybook)
+			op.PUT("/playbooks/:id", s.handleUpdatePlaybook)
+			op.DELETE("/playbooks/:id", s.handleDeletePlaybook)
+			op.POST("/tasks/exec", s.handleExecTask)
+			op.DELETE("/tasks", s.handleClearTasks)
+			op.DELETE("/tasks/:id", s.handleDeleteTask)
 
 			// Audit Logs
 			authed.GET("/audit-logs", s.handleListAuditLogs)
@@ -221,14 +308,44 @@ func (s *Server) Router() *gin.Engine {
 	return r
 }
 
-func corsMiddleware() gin.HandlerFunc {
+func securityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("Access-Control-Allow-Origin", "*")
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "no-referrer")
+		c.Next()
+	}
+}
+
+func (s *Server) corsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		origin := strings.TrimSpace(c.GetHeader("Origin"))
+		if origin != "" && s.isAllowedOrigin(c.Request) {
+			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Vary", "Origin")
+		} else if s.cfg.DevMode {
+			c.Header("Access-Control-Allow-Origin", "*")
+		}
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language")
 		c.Header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	}
+}
+
+func requireRole(allowed ...string) gin.HandlerFunc {
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, r := range allowed {
+		allowedSet[r] = struct{}{}
+	}
+	return func(c *gin.Context) {
+		role := c.GetString("role")
+		if _, ok := allowedSet[role]; !ok {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient permissions for this operation"})
 			return
 		}
 		c.Next()
@@ -272,9 +389,14 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 		}
 
 		claims := &authClaims{}
-		tok, err := jwt.ParseWithClaims(rawToken, claims, func(token *jwt.Token) (any, error) {
-			return s.cfg.JWTSecret, nil
-		})
+		tok, err := jwt.ParseWithClaims(
+			rawToken,
+			claims,
+			func(token *jwt.Token) (any, error) {
+				return s.cfg.JWTSecret, nil
+			},
+			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		)
 		if err != nil || !tok.Valid {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return

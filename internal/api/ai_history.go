@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -142,10 +143,19 @@ func (s *Server) handleUpdateAIConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if raw := strings.TrimSpace(cfg.BaseURL); raw != "" {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "baseUrl must be a valid http:// or https:// URL"})
+			return
+		}
+		cfg.BaseURL = raw
+	}
 	if err := s.aiEngine.SaveConfig(cfg); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	s.recordAudit(c, "ai.config.update", "ai", cfg.Provider+"/"+cfg.Model, gin.H{"provider": cfg.Provider, "model": cfg.Model, "baseUrl": cfg.BaseURL}, "ok")
 	st := s.aiEngine.Status(c.Request.Context(), requestLang(c, ""))
 	c.JSON(http.StatusOK, st)
 }

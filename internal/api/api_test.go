@@ -327,3 +327,196 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 		t.Fatalf("delete transfer expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestSecurityHardening(t *testing.T) {
+	srv, router := setupTestServer(t)
+
+	// 1. Security headers must be present on all responses
+	rr := doJSON(t, router, http.MethodGet, "/api/health", "", nil)
+	if rr.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff, got %q", rr.Header().Get("X-Content-Type-Options"))
+	}
+	if rr.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: DENY, got %q", rr.Header().Get("X-Frame-Options"))
+	}
+	if rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing Referrer-Policy: no-referrer, got %q", rr.Header().Get("Referrer-Policy"))
+	}
+
+	// Initialize admin
+	rr = doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
+		"username": "admin",
+		"password": "adminPassword123",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var adminInit struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &adminInit)
+
+	// 2. Role validation & RBAC enforcement
+	rr = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
+		"username": "badrole",
+		"password": "password123",
+		"role":     "superadmin",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid user role, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	for _, u := range []struct {
+		name string
+		role string
+	}{
+		{"bob-viewer", "viewer"},
+		{"alice-op", "operator"},
+	} {
+		rr = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
+			"username": u.name,
+			"password": "password123",
+			"role":     u.role,
+		})
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("create %s expected 201, got %d: %s", u.name, rr.Code, rr.Body.String())
+		}
+	}
+
+	loginAs := func(username, password string) string {
+		t.Helper()
+		res := doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
+			"username": username,
+			"password": password,
+		})
+		if res.Code != http.StatusOK {
+			t.Fatalf("login %s failed: %d %s", username, res.Code, res.Body.String())
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		return out.Token
+	}
+
+	viewerToken := loginAs("bob-viewer", "password123")
+	opToken := loginAs("alice-op", "password123")
+
+	// Viewer: read allowed, mutations & exec forbidden (403)
+	if rr := doJSON(t, router, http.MethodGet, "/api/hosts", viewerToken, nil); rr.Code != http.StatusOK {
+		t.Fatalf("viewer GET /api/hosts expected 200, got %d", rr.Code)
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/hosts", map[string]any{"name": "h1", "host": "10.0.0.1", "username": "root", "authType": "password", "password": "pw"}},
+		{http.MethodPost, "/api/tasks/exec", map[string]any{"hostIds": []string{"x"}, "command": "id"}},
+		{http.MethodPost, "/api/users", map[string]any{"username": "u2", "password": "password123", "role": "viewer"}},
+		{http.MethodPut, "/api/ai/config", map[string]any{"provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}},
+		{http.MethodPost, "/api/ssh-keys/generate", map[string]any{"name": "k1", "keyType": "ed25519"}},
+	} {
+		rr := doJSON(t, router, tc.method, tc.path, viewerToken, tc.body)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("viewer %s %s expected 403, got %d: %s", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Operator: host creation allowed, admin-only routes forbidden (403)
+	rr = doJSON(t, router, http.MethodPost, "/api/hosts", opToken, map[string]any{
+		"name":     "op-node-1",
+		"host":     "10.0.0.10",
+		"port":     22,
+		"username": "ubuntu",
+		"authType": "password",
+		"password": "secret",
+	})
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("operator POST /api/hosts expected 201, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var createdHost model.Host
+	_ = json.Unmarshal(rr.Body.Bytes(), &createdHost)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/users", map[string]any{"username": "u3", "password": "password123", "role": "viewer"}},
+		{http.MethodPut, "/api/ai/config", map[string]any{"provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}},
+		{http.MethodPost, "/api/ssh-keys/generate", map[string]any{"name": "k2", "keyType": "ed25519"}},
+		{http.MethodPost, "/api/hosts/" + createdHost.ID + "/trust-hostkey", nil},
+	} {
+		rr := doJSON(t, router, tc.method, tc.path, opToken, tc.body)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("operator %s %s expected 403, got %d: %s", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 3. Host / Username / Port injection rejection
+	badHostPayloads := []map[string]any{
+		{"name": "inj1", "host": "10.0.0.1\nProxyCommand id", "port": 22, "username": "root", "authType": "password", "password": "x"},
+		{"name": "inj2", "host": "-oProxyCommand=id", "port": 22, "username": "root", "authType": "password", "password": "x"},
+		{"name": "inj3", "host": "10.0.0.2", "port": 22, "username": "root\nForwardAgent yes", "authType": "password", "password": "x"},
+		{"name": "inj4", "host": "10.0.0.3", "port": 70000, "username": "root", "authType": "password", "password": "x"},
+	}
+	for i, payload := range badHostPayloads {
+		rr := doJSON(t, router, http.MethodPost, "/api/hosts", adminInit.Token, payload)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("badHostPayloads[%d] expected 400, got %d: %s", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 4. AI baseUrl scheme validation
+	for _, badURL := range []string{"file:///etc/passwd", "ftp://10.0.0.1:21", "javascript:alert(1)"} {
+		rr := doJSON(t, router, http.MethodPut, "/api/ai/config", adminInit.Token, map[string]any{
+			"provider": "openai",
+			"baseUrl":  badURL,
+			"model":    "gpt-4o-mini",
+		})
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("AI baseUrl %q expected 400, got %d: %s", badURL, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5. Same-origin / AllowedOrigins check in production mode
+	srv.cfg.DevMode = false
+	srv.cfg.AllowedOrigins = []string{"https://console.example.com"}
+	reqSame := httptest.NewRequest(http.MethodGet, "https://ops.local:8080/api/ws/monitor", nil)
+	reqSame.Host = "ops.local:8080"
+	reqSame.Header.Set("Origin", "https://ops.local:8080")
+	if !srv.isAllowedOrigin(reqSame) {
+		t.Fatal("expected same-origin request to be allowed")
+	}
+	reqAllowed := httptest.NewRequest(http.MethodGet, "https://ops.local:8080/api/ws/monitor", nil)
+	reqAllowed.Host = "ops.local:8080"
+	reqAllowed.Header.Set("Origin", "https://console.example.com")
+	if !srv.isAllowedOrigin(reqAllowed) {
+		t.Fatal("expected whitelisted origin to be allowed")
+	}
+	reqEvil := httptest.NewRequest(http.MethodGet, "https://ops.local:8080/api/ws/monitor", nil)
+	reqEvil.Host = "ops.local:8080"
+	reqEvil.Header.Set("Origin", "https://evil.attacker")
+	if srv.isAllowedOrigin(reqEvil) {
+		t.Fatal("expected cross-origin request to be rejected in production mode")
+	}
+
+	// 6. Login brute-force rate limit (10 failed attempts -> 11th returns 429)
+	for i := 0; i < 10; i++ {
+		rr := doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
+			"username": "admin",
+			"password": "wrong-password",
+		})
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("failed login attempt %d expected 401, got %d", i+1, rr.Code)
+		}
+	}
+	rr = doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "adminPassword123",
+	})
+	if rr.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th login attempt expected 429 Too Many Requests, got %d: %s", rr.Code, rr.Body.String())
+	}
+}

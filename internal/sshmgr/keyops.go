@@ -159,7 +159,11 @@ func (m *Manager) SetupClusterMesh(
 	hostsEntries.WriteString("# BEGIN WEBOPS CLUSTER\n")
 	for _, h := range hosts {
 		safeName := sanitizeHostname(h.Name)
-		hostsEntries.WriteString(fmt.Sprintf("%s %s\n", h.Host, safeName))
+		safeHost := sanitizeSSHConfigToken(h.Host)
+		if safeHost == "" {
+			continue
+		}
+		hostsEntries.WriteString(fmt.Sprintf("%s %s\n", safeHost, safeName))
 	}
 	hostsEntries.WriteString("# END WEBOPS CLUSTER\n")
 	hostsBlockB64 := base64.StdEncoding.EncodeToString([]byte(hostsEntries.String()))
@@ -169,8 +173,13 @@ func (m *Manager) SetupClusterMesh(
 	sshCfg.WriteString("# BEGIN WEBOPS CLUSTER\n")
 	for _, h := range hosts {
 		safeName := sanitizeHostname(h.Name)
+		safeHost := sanitizeSSHConfigToken(h.Host)
+		safeUser := sanitizeSSHConfigToken(h.Username)
+		if safeHost == "" || safeUser == "" {
+			continue
+		}
 		sshCfg.WriteString(fmt.Sprintf("Host %s %s\n  HostName %s\n  Port %d\n  User %s\n  IdentityFile ~/.ssh/id_ed25519_webops_mesh\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n\n",
-			safeName, h.Host, h.Host, h.Port, h.Username))
+			safeName, safeHost, safeHost, h.Port, safeUser))
 	}
 	sshCfg.WriteString("# END WEBOPS CLUSTER\n")
 	sshCfgB64 := base64.StdEncoding.EncodeToString([]byte(sshCfg.String()))
@@ -201,16 +210,18 @@ echo "SSH_CONFIG_OK"
 
 	if opts.SyncEtcHosts {
 		setupScript += fmt.Sprintf(`
-awk '/^# BEGIN WEBOPS CLUSTER$/{skip=1;next} /^# END WEBOPS CLUSTER$/{skip=0;next} !skip{print}' /etc/hosts > /tmp/webops_hosts.tmp
-printf '%%s' %s | base64 -d >> /tmp/webops_hosts.tmp
+TMP_HOSTS=$(umask 077 && mktemp /tmp/.webops-hosts-XXXXXX)
+trap 'rm -f "$TMP_HOSTS"' EXIT INT TERM
+awk '/^# BEGIN WEBOPS CLUSTER$/{skip=1;next} /^# END WEBOPS CLUSTER$/{skip=0;next} !skip{print}' /etc/hosts > "$TMP_HOSTS"
+printf '%%s' %s | base64 -d >> "$TMP_HOSTS"
 if [ -w /etc/hosts ]; then
-  cat /tmp/webops_hosts.tmp > /etc/hosts && rm -f /tmp/webops_hosts.tmp
+  cat "$TMP_HOSTS" > /etc/hosts && rm -f "$TMP_HOSTS"
   echo "ETC_HOSTS_OK"
-elif command -v sudo >/dev/null 2>&1 && sudo tee /etc/hosts < /tmp/webops_hosts.tmp >/dev/null 2>&1; then
-  rm -f /tmp/webops_hosts.tmp
+elif command -v sudo >/dev/null 2>&1 && sudo tee /etc/hosts < "$TMP_HOSTS" >/dev/null 2>&1; then
+  rm -f "$TMP_HOSTS"
   echo "ETC_HOSTS_OK_SUDO"
 else
-  rm -f /tmp/webops_hosts.tmp
+  rm -f "$TMP_HOSTS"
   echo "ETC_HOSTS_SKIPPED_NO_PERM"
 fi
 `, shellQuote(hostsBlockB64))
@@ -299,4 +310,15 @@ func sanitizeHostname(name string) string {
 		return "node"
 	}
 	return out
+}
+
+func sanitizeSSHConfigToken(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '-' || r == '_' || r == ':' {
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimLeft(b.String(), "-")
 }

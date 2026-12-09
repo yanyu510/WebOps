@@ -178,4 +178,5 @@ cd web && npm run build
 
 ## License
 
+See repository license terms or contact the maintainers for details.
 This project is licensed under the [MIT License](./LICENSE).

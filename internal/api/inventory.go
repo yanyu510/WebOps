@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -117,6 +118,38 @@ type hostUpsertReq struct {
 	Tags      []string `json:"tags"`
 }
 
+func validateHostInput(host, username string, port int) error {
+	host = strings.TrimSpace(host)
+	username = strings.TrimSpace(username)
+	if host == "" || len(host) > 253 {
+		return fmt.Errorf("invalid host address")
+	}
+	if strings.HasPrefix(host, "-") {
+		return fmt.Errorf("host address cannot start with '-'")
+	}
+	// Accept valid IPv4/IPv6 (with optional brackets) or strict DNS hostname characters.
+	unbracketed := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	if net.ParseIP(unbracketed) == nil {
+		for _, r := range host {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_') {
+				return fmt.Errorf("invalid character in host address")
+			}
+		}
+	}
+	if username == "" || len(username) > 64 || strings.HasPrefix(username, "-") {
+		return fmt.Errorf("invalid SSH username")
+	}
+	for _, r := range username {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_') {
+			return fmt.Errorf("invalid character in SSH username")
+		}
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("SSH port must be between 1 and 65535")
+	}
+	return nil
+}
+
 func (s *Server) handleCreateHost(c *gin.Context) {
 	var req hostUpsertReq
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -128,6 +161,10 @@ func (s *Server) handleCreateHost(c *gin.Context) {
 	}
 	if req.Username == "" {
 		req.Username = "root"
+	}
+	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	if req.AuthType == "" {
 		if req.SSHKeyID != "" {
@@ -182,6 +219,10 @@ func (s *Server) handleUpdateHost(c *gin.Context) {
 	}
 	if req.Username == "" {
 		req.Username = "root"
+	}
+	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	pwEnc := existing.PasswordEnc
 	if req.Password != "" {
@@ -315,6 +356,11 @@ func (s *Server) handleBatchImportHosts(c *gin.Context) {
 			}
 		}
 
+		if err := validateHostInput(hostAddr, user, port); err != nil {
+			errs = append(errs, fmt.Sprintf("line %d (%s): %v", lineNo+1, hostAddr, err))
+			continue
+		}
+
 		authType := "password"
 		sshKeyID := req.DefaultSSHKeyID
 		if sshKeyID != "" && pw == "" {
@@ -385,6 +431,10 @@ func (s *Server) handleTestAdHocHost(c *gin.Context) {
 	}
 	if strings.TrimSpace(req.Username) == "" {
 		req.Username = "root"
+	}
+	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	if req.AuthType == "" {
 		if req.SSHKeyID != "" {

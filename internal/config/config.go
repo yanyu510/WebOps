@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type Config struct {
 	TLSEnabled       bool
 	TLSCertFile      string
 	TLSKeyFile       string
+	AllowedOrigins   []string
 	MasterKey        []byte
 	JWTSecret        []byte
 	MonitorInterval  time.Duration
@@ -67,6 +69,15 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		tlsEnabled = false
 	}
 
+	var allowedOrigins []string
+	if rawOrigins := strings.TrimSpace(os.Getenv("WEBOPS_ALLOWED_ORIGINS")); rawOrigins != "" {
+		for _, part := range strings.Split(rawOrigins, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				allowedOrigins = append(allowedOrigins, strings.TrimRight(p, "/"))
+			}
+		}
+	}
+
 	return &Config{
 		ListenAddr:       listenAddr,
 		DataDir:          absDataDir,
@@ -74,6 +85,7 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		TLSEnabled:       tlsEnabled,
 		TLSCertFile:      os.Getenv("WEBOPS_TLS_CERT"),
 		TLSKeyFile:       os.Getenv("WEBOPS_TLS_KEY"),
+		AllowedOrigins:   allowedOrigins,
 		MasterKey:        masterKey,
 		JWTSecret:        jwtSecret,
 		MonitorInterval:  10 * time.Second,

@@ -58,7 +58,7 @@ interface Props {
 const EXEC_SHELL_LANGS = new Set(['', 'bash', 'sh', 'shell', 'zsh', 'console']);
 
 const DANGEROUS_CMD_RE =
-  /(?:rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+\/(?:\s|$|\*)|mkfs\b|dd\s+if=|:\(\)\s*\{|>\s*\/dev\/sd[a-z]|\b(shutdown|reboot|poweroff|halt|init\s+0)\b|chmod\s+-R\s+777\s+\/(?:\s|$))/i;
+  /(?:rm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:\/(?:\s|$|\*)|~|\$HOME)|mkfs\b|fdisk\b|parted\b|wipefs\b|dd\s+if=|:\(\)\s*\{|>\s*\/dev\/(?:sd|nvme|vd|hd)[a-z0-9]*|\b(shutdown|reboot|poweroff|halt|init\s+0)\b|chmod\s+-R\s+777\s+\/(?:\s|$)|chown\s+-R\s+[^\s]+\s+\/(?:\s|$)|\b(curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash)\b|\/dev\/tcp\/|\bnc\b[^\n]*\s-e\b|authorized_keys|\/etc\/(?:sudoers|shadow|passwd)|iptables\s+-F\b)/i;
 
 function isDangerousCommand(cmd: string): boolean {
   return DANGEROUS_CMD_RE.test(cmd);
