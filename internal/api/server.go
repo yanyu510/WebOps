@@ -18,6 +18,7 @@ import (
 	"webops/internal/crypto"
 	"webops/internal/db"
 	"webops/internal/embed"
+	"webops/internal/firewall"
 	"webops/internal/i18n"
 	"webops/internal/model"
 	"webops/internal/monitor"
@@ -86,6 +87,7 @@ type Server struct {
 	store        *db.Store
 	vault        *crypto.Vault
 	sshMgr       *sshmgr.Manager
+	fwMgr        *firewall.Manager
 	monitor      *monitor.Scheduler
 	aiEngine     *ai.Engine
 	taskHub      *sshmgr.TaskHub
@@ -106,6 +108,7 @@ func NewServer(
 		store:        store,
 		vault:        vault,
 		sshMgr:       sshMgr,
+		fwMgr:        firewall.NewManager(store, sshMgr),
 		monitor:      mon,
 		aiEngine:     ai.NewEngine(store, cfg.DataDir),
 		taskHub:      sshmgr.NewTaskHub(),
@@ -275,6 +278,20 @@ func (s *Server) Router() *gin.Engine {
 
 			// Audit Logs
 			authed.GET("/audit-logs", s.handleListAuditLogs)
+
+			// Network & Firewall Management
+			authed.GET("/network/:hostId/overview", s.handleNetworkOverview)
+			authed.GET("/network/:hostId/firewall", s.handleGetFirewall)
+			authed.GET("/network/:hostId/firewall/versions", s.handleListFirewallVersions)
+			authed.GET("/network/:hostId/firewall/diff", s.handleDiffFirewallVersions)
+			authed.POST("/network/:hostId/firewall/simulate", s.handleSimulatePacket)
+			op.POST("/network/:hostId/firewall/apply", s.handleApplyFirewall)
+			op.POST("/network/:hostId/firewall/confirm", s.handleConfirmFirewall)
+			op.POST("/network/:hostId/firewall/rollback", s.handleRollbackFirewall)
+			op.POST("/network/:hostId/firewall/versions", s.handleCreateFirewallVersion)
+			op.POST("/network/:hostId/firewall/versions/:versionId/switch", s.handleSwitchFirewallVersion)
+			op.DELETE("/network/:hostId/firewall/versions/:versionId", s.handleDeleteFirewallVersion)
+			op.POST("/network/connectivity-matrix", s.handleConnectivityMatrix)
 		}
 	}
 

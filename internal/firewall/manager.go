@@ -1,0 +1,1745 @@
+package firewall
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"webops/internal/db"
+	"webops/internal/i18n"
+	"webops/internal/model"
+	"webops/internal/sshmgr"
+)
+
+var (
+	safeIdentRe    = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	safePortSpecRe = regexp.MustCompile(`^\d{1,5}([-:]\d{1,5})?$`)
+	safeCommentRe  = regexp.MustCompile(`^[a-zA-Z0-9 _.:/@,-]{1,120}$`)
+	safeRichRuleRe = regexp.MustCompile(`^rule\s+[a-zA-Z0-9\s=".:/_,-]{4,240}$`)
+)
+
+type pendingConfirmJob struct {
+	HostID     string
+	Token      string
+	SnapshotID string
+	RemoteDir  string
+	Engine     string
+	ExpiresAt  time.Time
+}
+
+// Manager orchestrates agentless SSH firewall inspection, visual edits,
+// commit-confirm anti-lockout safety, versioning, and cluster connectivity probes.
+type Manager struct {
+	store  *db.Store
+	sshMgr *sshmgr.Manager
+
+	mu      sync.Mutex
+	pending map[string]*pendingConfirmJob // hostID -> active unconfirmed change
+}
+
+func NewManager(store *db.Store, sshMgr *sshmgr.Manager) *Manager {
+	return &Manager{
+		store:   store,
+		sshMgr:  sshMgr,
+		pending: make(map[string]*pendingConfirmJob),
+	}
+}
+
+// ApplyRequest describes a structured visual firewall mutation.
+type ApplyRequest struct {
+	Plane             string   `json:"plane" binding:"required"`  // firewalld, nftables, iptables, docker_user, quick_ban
+	Action            string   `json:"action" binding:"required"` // see switch below
+	Zone              string   `json:"zone,omitempty"`
+	Family            string   `json:"family,omitempty"` // nftables family: inet, ip, ip6
+	Table             string   `json:"table,omitempty"`
+	Chain             string   `json:"chain,omitempty"`
+	Handle            int      `json:"handle,omitempty"`   // nftables rule handle
+	Position          int      `json:"position,omitempty"` // 1-based rule index for insert/delete/move
+	NewPosition       int      `json:"newPosition,omitempty"`
+	Protocol          string   `json:"protocol,omitempty"` // tcp, udp, icmp, all
+	Port              string   `json:"port,omitempty"`     // "80", "8000-8010", "80,443"
+	Service           string   `json:"service,omitempty"`  // firewalld service name
+	Source            string   `json:"source,omitempty"`   // IP or CIDR
+	Dest              string   `json:"dest,omitempty"`
+	InIface           string   `json:"inIface,omitempty"`
+	OutIface          string   `json:"outIface,omitempty"`
+	Target            string   `json:"target,omitempty"` // ACCEPT, DROP, REJECT
+	State             string   `json:"state,omitempty"`
+	Comment           string   `json:"comment,omitempty"`
+	RichRule          string   `json:"richRule,omitempty"`
+	AllowedCIDRs      []string `json:"allowedCidrs,omitempty"` // for restrict_docker_port
+	Permanent         bool     `json:"permanent"`
+	Masquerade        bool     `json:"masquerade"`
+	ConfirmTimeoutSec int      `json:"confirmTimeoutSec"` // 0 = immediate, >0 (e.g. 60) = Dead Man's Switch
+	Label             string   `json:"label,omitempty"`
+	Note              string   `json:"note,omitempty"`
+	ForceOverride     bool     `json:"forceOverride,omitempty"`
+}
+
+// ApplyResult returns the updated firewall state, newly captured snapshot, and optional commit-confirm token.
+type ApplyResult struct {
+	State          *model.FirewallState       `json:"state"`
+	Snapshot       *model.FirewallSnapshot    `json:"snapshot,omitempty"`
+	PendingConfirm *model.PendingConfirmState `json:"pendingConfirm,omitempty"`
+	Output         string                     `json:"output,omitempty"`
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func validateIdent(v, field string) error {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 64 || strings.HasPrefix(v, "-") || !safeIdentRe.MatchString(v) {
+		return fmt.Errorf("invalid %s", field)
+	}
+	return nil
+}
+
+func validateCIDRorIP(v string) error {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "0.0.0.0/0" || v == "::/0" {
+		return nil
+	}
+	if strings.Contains(v, "/") {
+		if _, _, err := net.ParseCIDR(v); err != nil {
+			return fmt.Errorf("invalid CIDR: %s", v)
+		}
+		return nil
+	}
+	if net.ParseIP(v) == nil {
+		return fmt.Errorf("invalid IP address: %s", v)
+	}
+	return nil
+}
+
+func validatePortSpec(p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return fmt.Errorf("port is required")
+	}
+	if !safePortSpecRe.MatchString(p) {
+		return fmt.Errorf("invalid port specification: %s", p)
+	}
+	sep := ""
+	if strings.Contains(p, "-") {
+		sep = "-"
+	} else if strings.Contains(p, ":") {
+		sep = ":"
+	}
+	if sep != "" {
+		parts := strings.SplitN(p, sep, 2)
+		lo, _ := strconv.Atoi(parts[0])
+		hi, _ := strconv.Atoi(parts[1])
+		if lo < 1 || hi > 65535 || lo > hi {
+			return fmt.Errorf("port range out of bounds: %s", p)
+		}
+		return nil
+	}
+	n, _ := strconv.Atoi(p)
+	if n < 1 || n > 65535 {
+		return fmt.Errorf("port out of bounds: %s", p)
+	}
+	return nil
+}
+
+func validateProtocol(p string, allowAll bool) (string, error) {
+	p = strings.ToLower(strings.TrimSpace(p))
+	if p == "" {
+		if allowAll {
+			return "all", nil
+		}
+		return "tcp", nil
+	}
+	switch p {
+	case "tcp", "udp", "icmp":
+		return p, nil
+	case "all":
+		if allowAll {
+			return "all", nil
+		}
+	}
+	return "", fmt.Errorf("invalid protocol: %s", p)
+}
+
+func validateTarget(t string) (string, error) {
+	t = strings.ToUpper(strings.TrimSpace(t))
+	switch t {
+	case "ACCEPT", "DROP", "REJECT", "RETURN":
+		return t, nil
+	}
+	return "", fmt.Errorf("invalid target: %s", t)
+}
+
+func validateTable(t string) (string, error) {
+	t = strings.ToLower(strings.TrimSpace(t))
+	if t == "" {
+		return "filter", nil
+	}
+	switch t {
+	case "filter", "nat", "mangle":
+		return t, nil
+	}
+	return "", fmt.Errorf("invalid iptables table: %s", t)
+}
+
+func (m *Manager) getPending(hostID string) *model.PendingConfirmState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job, ok := m.pending[hostID]
+	if !ok {
+		return nil
+	}
+	rem := int(time.Until(job.ExpiresAt).Seconds())
+	if rem <= 0 {
+		delete(m.pending, hostID)
+		return nil
+	}
+	return &model.PendingConfirmState{
+		Token:       job.Token,
+		SnapshotID:  job.SnapshotID,
+		ExpiresAt:   job.ExpiresAt,
+		SecondsLeft: rem,
+	}
+}
+
+const firewallProbeScript = `
+run_t() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 5 "$@"
+  else
+    "$@"
+  fi
+}
+
+echo "===WEBOPS_FW_META==="
+FWD_ON=0
+if command -v firewall-cmd >/dev/null 2>&1 && run_t systemctl is-active --quiet firewalld 2>/dev/null; then
+  FWD_ON=1
+  echo "FIREWALLD_ACTIVE=1"
+  echo "FIREWALLD_BACKEND=$(grep -E '^FirewallBackend=' /etc/firewalld/firewalld.conf 2>/dev/null | cut -d= -f2 || echo nftables)"
+else
+  echo "FIREWALLD_ACTIVE=0"
+fi
+if command -v iptables >/dev/null 2>&1; then
+  echo "IPTABLES_AVAIL=1"
+  echo "IPTABLES_VER=$(run_t iptables --version 2>/dev/null | head -n 1)"
+else
+  echo "IPTABLES_AVAIL=0"
+fi
+if command -v nft >/dev/null 2>&1; then
+  echo "NFT_AVAIL=1"
+  if run_t systemctl is-active --quiet nftables 2>/dev/null; then
+    echo "NFT_ACTIVE=1"
+  else
+    echo "NFT_ACTIVE=0"
+  fi
+else
+  echo "NFT_AVAIL=0"
+  echo "NFT_ACTIVE=0"
+fi
+if command -v ufw >/dev/null 2>&1 && run_t ufw status 2>/dev/null | grep -qi "Status: active"; then
+  echo "UFW_ACTIVE=1"
+else
+  echo "UFW_ACTIVE=0"
+fi
+DK_ON=0
+if command -v docker >/dev/null 2>&1 && ( [ -S /var/run/docker.sock ] || run_t systemctl is-active --quiet docker 2>/dev/null ); then
+  if run_t docker info >/dev/null 2>&1; then
+    DK_ON=1
+  fi
+fi
+echo "DOCKER_RUNNING=$DK_ON"
+if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
+  echo "DOCKER_PERSIST=1"
+else
+  echo "DOCKER_PERSIST=0"
+fi
+
+echo "===WEBOPS_FWD_DEFAULT==="
+if [ "$FWD_ON" = "1" ]; then run_t firewall-cmd --get-default-zone 2>/dev/null || true; fi
+echo "===WEBOPS_FWD_ACTIVE==="
+if [ "$FWD_ON" = "1" ]; then run_t firewall-cmd --get-active-zones 2>/dev/null || true; fi
+echo "===WEBOPS_FWD_ZONES==="
+if [ "$FWD_ON" = "1" ]; then run_t firewall-cmd --list-all-zones 2>/dev/null || true; fi
+echo "===WEBOPS_FWD_ZONES_PERM==="
+if [ "$FWD_ON" = "1" ]; then run_t firewall-cmd --permanent --list-all-zones 2>/dev/null || true; fi
+echo "===WEBOPS_IPTABLES_SAVE==="
+run_t iptables-save -c 2>/dev/null || true
+echo "===WEBOPS_NFT_RULESET==="
+if command -v nft >/dev/null 2>&1; then run_t nft -a list ruleset 2>/dev/null || true; fi
+echo "===WEBOPS_DOCKER_PS==="
+if [ "$DK_ON" = "1" ]; then run_t docker ps --format '{{.ID}}	{{.Names}}	{{.Image}}	{{.Ports}}' 2>/dev/null || true; fi
+`
+
+const netOverviewExtraScript = `
+echo "===WEBOPS_NET_ADDR==="
+run_t ip -o link show 2>/dev/null || true
+run_t ip -o addr show 2>/dev/null || true
+echo "===WEBOPS_NET_ROUTE==="
+run_t ip route show 2>/dev/null || true
+echo "===WEBOPS_NET_LISTEN==="
+run_t ss -H -tulnp 2>/dev/null || run_t netstat -tulnp 2>/dev/null | tail -n +3 || true
+echo "===WEBOPS_NET_ESTAB==="
+run_t ss -H -ntu state established 2>/dev/null | head -n 400 || true
+`
+
+func splitSections(raw string) map[string]string {
+	out := make(map[string]string)
+	cur := ""
+	var buf strings.Builder
+	flush := func() {
+		if cur != "" {
+			out[cur] = strings.TrimSpace(buf.String())
+		}
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "===WEBOPS_") && strings.HasSuffix(trim, "===") {
+			flush()
+			cur = strings.Trim(trim, "=")
+			buf.Reset()
+			continue
+		}
+		if cur != "" {
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+		}
+	}
+	flush()
+	return out
+}
+
+// InspectFirewall runs a read-only probe via SSH and returns the parsed FirewallState.
+func (m *Manager) InspectFirewall(ctx context.Context, host *model.Host, lang string) (*model.FirewallState, error) {
+	pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript, true)
+	if err != nil && strings.TrimSpace(stdout) == "" {
+		return nil, fmt.Errorf("probe firewall failed: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+	sec := splitSections(stdout)
+	return m.buildFirewallState(host, sec, lang, true)
+}
+
+// InspectNetworkOverview gathers interfaces, routes, listening ports, Docker ports,
+// active connection peers, and firewall exposure audit in one SSH round-trip.
+func (m *Manager) InspectNetworkOverview(ctx context.Context, host *model.Host, lang string) (*model.NetworkOverview, error) {
+	pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript+"\n"+netOverviewExtraScript, true)
+	if err != nil && strings.TrimSpace(stdout) == "" {
+		return nil, fmt.Errorf("probe network failed: %v (%s)", err, strings.TrimSpace(stderr))
+	}
+	sec := splitSections(stdout)
+	fw, err := m.buildFirewallState(host, sec, lang, true)
+	if err != nil {
+		return nil, err
+	}
+	ifaces, routes := ParseInterfacesAndRoutes(sec["WEBOPS_NET_ADDR"], sec["WEBOPS_NET_ROUTE"])
+	listenPorts, topPeers := ParseListeningAndPeers(sec["WEBOPS_NET_LISTEN"], sec["WEBOPS_NET_ESTAB"])
+	evaluatedPorts := EvaluateExposure(listenPorts, fw.DockerPorts, fw, lang)
+
+	return &model.NetworkOverview{
+		HostID:         host.ID,
+		HostName:       host.Name,
+		Interfaces:     ifaces,
+		Routes:         routes,
+		ListeningPorts: evaluatedPorts,
+		DockerPorts:    fw.DockerPorts,
+		TopPeers:       topPeers,
+		Firewall:       fw,
+		CollectedAt:    time.Now().UTC(),
+	}, nil
+}
+
+func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, lang string, autoCaptureBaseline bool) (*model.FirewallState, error) {
+	meta := make(map[string]string)
+	for _, line := range strings.Split(sec["WEBOPS_FW_META"], "\n") {
+		if kv := strings.SplitN(strings.TrimSpace(line), "=", 2); len(kv) == 2 {
+			meta[kv[0]] = strings.TrimSpace(kv[1])
+		}
+	}
+
+	sshPort := host.Port
+	if sshPort <= 0 {
+		sshPort = 22
+	}
+	fw := &model.FirewallState{
+		HostID:             host.ID,
+		HostName:           host.Name,
+		SSHPort:            sshPort,
+		FirewalldActive:    meta["FIREWALLD_ACTIVE"] == "1",
+		FirewalldBackend:   meta["FIREWALLD_BACKEND"],
+		NFTablesAvailable:  meta["NFT_AVAIL"] == "1",
+		NFTablesActive:     meta["NFT_ACTIVE"] == "1",
+		IPTablesAvailable:  meta["IPTABLES_AVAIL"] == "1",
+		UFWActive:          meta["UFW_ACTIVE"] == "1",
+		DockerRunning:      meta["DOCKER_RUNNING"] == "1",
+		DockerPersistUnit:  meta["DOCKER_PERSIST"] == "1",
+		Zones:              []model.FirewalldZone{},
+		NFTablesTables:     []model.NFTablesTable{},
+		IPTablesChains:     []model.IPTablesChain{},
+		DockerPorts:        []model.DockerPortMapping{},
+		DockerUserRules:    []model.IPTablesRule{},
+		RawIPTablesSave:    sec["WEBOPS_IPTABLES_SAVE"],
+		RawFirewalldText:   sec["WEBOPS_FWD_ZONES"],
+		RawNFTablesRuleset: sec["WEBOPS_NFT_RULESET"],
+		CollectedAt:        time.Now().UTC(),
+		Warnings:           []string{},
+	}
+
+	if ver := meta["IPTABLES_VER"]; ver != "" {
+		if strings.Contains(ver, "nf_tables") {
+			fw.IPTablesVariant = "nf_tables"
+		} else {
+			fw.IPTablesVariant = "legacy"
+		}
+	}
+
+	if fw.FirewalldActive {
+		fw.Zones = ParseFirewalldZones(sec["WEBOPS_FWD_ZONES"], sec["WEBOPS_FWD_DEFAULT"], sec["WEBOPS_FWD_ACTIVE"])
+		permZones := ParseFirewalldZones(sec["WEBOPS_FWD_ZONES_PERM"], sec["WEBOPS_FWD_DEFAULT"], sec["WEBOPS_FWD_ACTIVE"])
+		permMap := make(map[string]model.FirewalldZone)
+		for _, pz := range permZones {
+			permMap[pz.Name] = pz
+		}
+		for i := range fw.Zones {
+			if pz, ok := permMap[fw.Zones[i].Name]; ok {
+				b1, _ := json.Marshal(fw.Zones[i].Ports)
+				b2, _ := json.Marshal(pz.Ports)
+				s1, _ := json.Marshal(fw.Zones[i].Services)
+				s2, _ := json.Marshal(pz.Services)
+				r1, _ := json.Marshal(fw.Zones[i].RichRules)
+				r2, _ := json.Marshal(pz.RichRules)
+				if string(b1) != string(b2) || string(s1) != string(s2) || string(r1) != string(r2) || fw.Zones[i].Masquerade != pz.Masquerade {
+					fw.Zones[i].PermanentDiff = true
+				}
+			}
+		}
+	}
+
+	if fw.RawIPTablesSave != "" {
+		fw.IPTablesChains = ParseIPTablesSave(fw.RawIPTablesSave)
+		for _, ch := range fw.IPTablesChains {
+			if ch.Table == "filter" && ch.Name == "DOCKER-USER" {
+				fw.DockerUserRules = ch.Rules
+			}
+			if ch.ManagedBy == "k8s" || ch.ManagedBy == "cni" {
+				fw.K8sDetected = true
+			}
+		}
+	}
+
+	hasNativeUserNFT := false
+	if fw.RawNFTablesRuleset != "" {
+		fw.NFTablesTables = ParseNFTablesRuleset(fw.RawNFTablesRuleset)
+		for _, tbl := range fw.NFTablesTables {
+			if tbl.ManagedBy == "k8s" || tbl.ManagedBy == "cni" {
+				fw.K8sDetected = true
+			}
+			if tbl.ManagedBy == "" && len(tbl.Chains) > 0 {
+				hasNativeUserNFT = true
+			}
+		}
+	}
+
+	if fw.FirewalldActive {
+		fw.PrimaryEngine = "firewalld"
+	} else if fw.NFTablesActive || (hasNativeUserNFT && fw.IPTablesVariant != "legacy") {
+		fw.PrimaryEngine = "nftables"
+	} else if fw.IPTablesAvailable {
+		fw.PrimaryEngine = "iptables"
+	} else if fw.NFTablesAvailable {
+		fw.PrimaryEngine = "nftables"
+	} else {
+		fw.PrimaryEngine = "none"
+	}
+
+	if sec["WEBOPS_DOCKER_PS"] != "" {
+		fw.DockerPorts = ParseDockerPorts(sec["WEBOPS_DOCKER_PS"])
+	}
+
+	if fw.UFWActive {
+		fw.Warnings = append(fw.Warnings, i18n.L(lang, "检测到主机同时启用了 UFW，直接修改 iptables 可能与 UFW 产生冲突。", "UFW is active on this host; editing iptables directly may conflict with UFW."))
+	}
+	if fw.IPTablesVariant == "legacy" && (fw.NFTablesActive || hasNativeUserNFT) {
+		fw.Warnings = append(fw.Warnings, i18n.L(lang, "检测到双后端并存：iptables-legacy 与 nftables 同时生效，规则分别位于两套内核表中，请留意规则生效顺序。", "Dual firewall backend detected: iptables-legacy and nftables are both active in separate kernel tables."))
+	}
+
+	combinedRaw := combineRawBackup(fw)
+	fw.ConfigHash = ComputeConfigHash(combinedRaw)
+	fw.PendingConfirm = m.getPending(host.ID)
+
+	// Reconcile against stored snapshots & drift detection
+	activeSnap, err := m.store.GetActiveFirewallSnapshot(host.ID)
+	if err == nil && activeSnap != nil {
+		fw.ActiveVersion = activeSnap.Version
+		fw.ActiveSnapshotID = activeSnap.ID
+		fw.Drifted = activeSnap.ConfigHash != "" && activeSnap.ConfigHash != fw.ConfigHash
+	} else if autoCaptureBaseline {
+		// First time inspecting this host: capture initial baseline v1 automatically
+		snaps, _ := m.store.ListFirewallSnapshots(host.ID, 1)
+		if len(snaps) == 0 {
+			snap := m.buildSnapshotRecord(host.ID, fw, combinedRaw, i18n.L(lang, "初始基线", "Initial Baseline"), i18n.L(lang, "首次巡检自动抓拍", "Auto-captured on first inspection"), "auto_capture", "system", true)
+			if cerr := m.store.CreateFirewallSnapshot(snap); cerr == nil {
+				fw.ActiveVersion = snap.Version
+				fw.ActiveSnapshotID = snap.ID
+				fw.Drifted = false
+			}
+		}
+	}
+
+	return fw, nil
+}
+
+func combineRawBackup(fw *model.FirewallState) string {
+	var b strings.Builder
+	if fw.FirewalldActive && fw.RawFirewalldText != "" {
+		b.WriteString("===FIREWALLD===\n")
+		b.WriteString(strings.TrimSpace(fw.RawFirewalldText))
+		b.WriteString("\n")
+	}
+	if fw.RawNFTablesRuleset != "" {
+		b.WriteString("===NFTABLES===\n")
+		b.WriteString(strings.TrimSpace(fw.RawNFTablesRuleset))
+		b.WriteString("\n")
+	}
+	if fw.RawIPTablesSave != "" {
+		b.WriteString("===IPTABLES===\n")
+		b.WriteString(strings.TrimSpace(fw.RawIPTablesSave))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+type snapshotPayload struct {
+	Engine      string                `json:"engine"`
+	Zones       []model.FirewalldZone `json:"zones,omitempty"`
+	NFTablesRaw string                `json:"nftablesRaw,omitempty"`
+	IPTablesRaw string                `json:"iptablesRaw,omitempty"`
+	DockerUser  []model.IPTablesRule  `json:"dockerUser,omitempty"`
+}
+
+func (m *Manager) buildSnapshotRecord(hostID string, fw *model.FirewallState, combinedRaw, label, note, source, username string, active bool) *model.FirewallSnapshot {
+	payload := snapshotPayload{
+		Engine:      fw.PrimaryEngine,
+		Zones:       fw.Zones,
+		NFTablesRaw: fw.RawNFTablesRuleset,
+		IPTablesRaw: fw.RawIPTablesSave,
+		DockerUser:  fw.DockerUserRules,
+	}
+	parsedBytes, _ := json.Marshal(payload)
+	duBytes, _ := json.Marshal(fw.DockerUserRules)
+	return &model.FirewallSnapshot{
+		ID:             uuid.NewString(),
+		HostID:         hostID,
+		Label:          label,
+		Note:           note,
+		Engine:         fw.PrimaryEngine,
+		HasDocker:      fw.DockerRunning,
+		IsActive:       active,
+		ConfigHash:     fw.ConfigHash,
+		RawBackup:      combinedRaw,
+		ParsedJSON:     string(parsedBytes),
+		DockerUserJSON: string(duBytes),
+		Source:         source,
+		CreatedBy:      username,
+		CreatedAt:      time.Now().UTC(),
+	}
+}
+
+// CaptureSnapshot creates a new versioned snapshot of the host's live firewall state.
+func (m *Manager) CaptureSnapshot(ctx context.Context, host *model.Host, label, note, source, username, lang string) (*model.FirewallSnapshot, error) {
+	fw, err := m.InspectFirewall(ctx, host, lang)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(label) == "" {
+		label = i18n.L(lang, "手动快照", "Manual Snapshot")
+	}
+	snap := m.buildSnapshotRecord(host.ID, fw, combineRawBackup(fw), strings.TrimSpace(label), strings.TrimSpace(note), source, username, true)
+	if err := m.store.CreateFirewallSnapshot(snap); err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+// DiffSnapshots compares any two snapshot IDs (or "live" for current running state).
+func (m *Manager) DiffSnapshots(ctx context.Context, host *model.Host, fromID, toID, lang string) (*model.FirewallDiffResult, error) {
+	resolve := func(id string) (label string, raw string, err error) {
+		if id == "" || id == "live" {
+			fw, err := m.InspectFirewall(ctx, host, lang)
+			if err != nil {
+				return "", "", err
+			}
+			return i18n.L(lang, "当前运行态 (Live)", "Current Live State"), combineRawBackup(fw), nil
+		}
+		sn, err := m.store.GetFirewallSnapshot(id)
+		if err != nil || sn.HostID != host.ID {
+			return "", "", fmt.Errorf("snapshot not found")
+		}
+		return fmt.Sprintf("v%d · %s", sn.Version, sn.Label), sn.RawBackup, nil
+	}
+	fromLabel, fromRaw, err := resolve(fromID)
+	if err != nil {
+		return nil, err
+	}
+	toLabel, toRaw, err := resolve(toID)
+	if err != nil {
+		return nil, err
+	}
+	return DiffFirewallSnapshots(fromLabel, fromRaw, toLabel, toRaw), nil
+}
+
+// ApplyOperation validates inputs, runs anti-lockout checks, executes the rule change
+// with optional 60s Commit-Confirm auto-rollback, verifies SSH connectivity, and saves a snapshot.
+func (m *Manager) ApplyOperation(ctx context.Context, host *model.Host, req ApplyRequest, username, lang string) (*ApplyResult, error) {
+	curState, err := m.InspectFirewall(ctx, host, lang)
+	if err != nil {
+		return nil, err
+	}
+
+	sshPort := host.Port
+	if sshPort <= 0 {
+		sshPort = 22
+	}
+
+	applyCmd, autoLabel, err := buildApplyCommand(req, curState, sshPort, lang)
+	if err != nil {
+		return nil, err
+	}
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = autoLabel
+	}
+
+	return m.executeWithCommitConfirm(ctx, host, curState, applyCmd, req.ConfirmTimeoutSec, label, req.Note, "apply", username, lang)
+}
+
+func buildApplyCommand(req ApplyRequest, cur *model.FirewallState, sshPort int, lang string) (cmd string, autoLabel string, err error) {
+	switch req.Plane {
+	case "firewalld":
+		if !cur.FirewalldActive {
+			return "", "", fmt.Errorf("%s", i18n.L(lang, "目标主机未运行 firewalld", "firewalld is not active on this host"))
+		}
+		zone := strings.TrimSpace(req.Zone)
+		if zone == "" {
+			zone = "public"
+			for _, z := range cur.Zones {
+				if z.Default {
+					zone = z.Name
+					break
+				}
+			}
+		}
+		if err := validateIdent(zone, "zone"); err != nil {
+			return "", "", err
+		}
+		runBoth := func(flag string) string {
+			c := fmt.Sprintf("firewall-cmd --zone=%s %s", shellQuote(zone), flag)
+			if req.Permanent {
+				c += fmt.Sprintf(" && firewall-cmd --permanent --zone=%s %s", shellQuote(zone), flag)
+			}
+			return c
+		}
+
+		switch req.Action {
+		case "add_port", "remove_port":
+			if err := validatePortSpec(req.Port); err != nil {
+				return "", "", err
+			}
+			proto, err := validateProtocol(req.Protocol, false)
+			if err != nil {
+				return "", "", err
+			}
+			portSpec := strings.ReplaceAll(strings.TrimSpace(req.Port), ":", "-") + "/" + proto
+			if req.Action == "remove_port" && !req.ForceOverride && portMatchesSpec(sshPort, req.Port) && proto == "tcp" {
+				return "", "", fmt.Errorf("%s", i18n.L(lang, fmt.Sprintf("防锁死保护：禁止直接关闭当前 SSH 端口 %d/tcp（如确需操作请勾选强制覆写）", sshPort), fmt.Sprintf("Anti-lockout guard: refusing to remove current SSH port %d/tcp", sshPort)))
+			}
+			opFlag := "--add-port=" + shellQuote(portSpec)
+			lbl := fmt.Sprintf("firewalld[%s] +%s", zone, portSpec)
+			if req.Action == "remove_port" {
+				opFlag = "--remove-port=" + shellQuote(portSpec)
+				lbl = fmt.Sprintf("firewalld[%s] -%s", zone, portSpec)
+			}
+			return runBoth(opFlag), lbl, nil
+
+		case "add_service", "remove_service":
+			svc := strings.TrimSpace(req.Service)
+			if err := validateIdent(svc, "service"); err != nil {
+				return "", "", err
+			}
+			if req.Action == "remove_service" && !req.ForceOverride && svc == "ssh" && sshPort == 22 {
+				return "", "", fmt.Errorf("%s", i18n.L(lang, "防锁死保护：禁止直接移除 ssh 服务", "Anti-lockout guard: refusing to remove ssh service"))
+			}
+			opFlag := "--add-service=" + shellQuote(svc)
+			lbl := fmt.Sprintf("firewalld[%s] +svc:%s", zone, svc)
+			if req.Action == "remove_service" {
+				opFlag = "--remove-service=" + shellQuote(svc)
+				lbl = fmt.Sprintf("firewalld[%s] -svc:%s", zone, svc)
+			}
+			return runBoth(opFlag), lbl, nil
+
+		case "add_source", "remove_source":
+			src := strings.TrimSpace(req.Source)
+			if src == "" {
+				return "", "", fmt.Errorf("source IP/CIDR is required")
+			}
+			if err := validateCIDRorIP(src); err != nil {
+				return "", "", err
+			}
+			opFlag := "--add-source=" + shellQuote(src)
+			lbl := fmt.Sprintf("firewalld[%s] +src:%s", zone, src)
+			if req.Action == "remove_source" {
+				opFlag = "--remove-source=" + shellQuote(src)
+				lbl = fmt.Sprintf("firewalld[%s] -src:%s", zone, src)
+			}
+			return runBoth(opFlag), lbl, nil
+
+		case "add_rich_rule", "remove_rich_rule":
+			rr := strings.TrimSpace(req.RichRule)
+			if rr == "" {
+				// Build rich rule from visual form fields
+				parts := []string{"rule", `family="ipv4"`}
+				if strings.TrimSpace(req.Source) != "" {
+					if err := validateCIDRorIP(req.Source); err != nil {
+						return "", "", err
+					}
+					parts = append(parts, fmt.Sprintf(`source address="%s"`, strings.TrimSpace(req.Source)))
+				}
+				if strings.TrimSpace(req.Port) != "" {
+					if err := validatePortSpec(req.Port); err != nil {
+						return "", "", err
+					}
+					proto, err := validateProtocol(req.Protocol, false)
+					if err != nil {
+						return "", "", err
+					}
+					parts = append(parts, fmt.Sprintf(`port port="%s" protocol="%s"`, strings.ReplaceAll(strings.TrimSpace(req.Port), ":", "-"), proto))
+				}
+				act := strings.ToLower(strings.TrimSpace(req.Target))
+				if act != "accept" && act != "drop" && act != "reject" {
+					act = "accept"
+				}
+				parts = append(parts, act)
+				rr = strings.Join(parts, " ")
+			}
+			if !safeRichRuleRe.MatchString(rr) {
+				return "", "", fmt.Errorf("invalid rich rule syntax")
+			}
+			opFlag := "--add-rich-rule=" + shellQuote(rr)
+			lbl := fmt.Sprintf("firewalld[%s] +rich", zone)
+			if req.Action == "remove_rich_rule" {
+				opFlag = "--remove-rich-rule=" + shellQuote(rr)
+				lbl = fmt.Sprintf("firewalld[%s] -rich", zone)
+			}
+			return runBoth(opFlag), lbl, nil
+
+		case "set_masquerade":
+			opFlag := "--remove-masquerade"
+			lbl := fmt.Sprintf("firewalld[%s] masquerade=off", zone)
+			if req.Masquerade {
+				opFlag = "--add-masquerade"
+				lbl = fmt.Sprintf("firewalld[%s] masquerade=on", zone)
+			}
+			return runBoth(opFlag), lbl, nil
+
+		case "set_default_zone":
+			return "firewall-cmd --set-default-zone=" + shellQuote(zone), "firewalld default=" + zone, nil
+
+		case "runtime_to_permanent":
+			return "firewall-cmd --runtime-to-permanent", "firewalld runtime->permanent", nil
+
+		default:
+			return "", "", fmt.Errorf("unsupported firewalld action: %s", req.Action)
+		}
+
+	case "nftables":
+		if !cur.NFTablesAvailable {
+			return "", "", fmt.Errorf("%s", i18n.L(lang, "目标主机未安装 nftables (nft)", "nftables (nft) is not available on this host"))
+		}
+		switch req.Action {
+		case "init_table":
+			// Safely initialize a dedicated inet webops table with policy accept and SSH protection
+			script := fmt.Sprintf(`nft add table inet webops
+nft add chain inet webops input '{ type filter hook input priority 0; policy accept; }'
+nft list chain inet webops input | grep -q 'established,related' || nft add rule inet webops input ct state established,related counter accept
+nft list chain inet webops input | grep -q 'iifname "lo"' || nft add rule inet webops input iifname "lo" counter accept
+nft list chain inet webops input | grep -q 'tcp dport %d ' || nft add rule inet webops input tcp dport %d counter accept comment "webops-ssh"`, sshPort, sshPort)
+			return script, "nftables init inet/webops", nil
+
+		case "persist_ruleset":
+			script := `[ -f /etc/nftables.conf ] && cp -a /etc/nftables.conf /etc/nftables.conf.webops.bak || true
+printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+nft list ruleset >> /etc/nftables.conf
+if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/null || true; fi`
+			return script, "nftables persist /etc/nftables.conf", nil
+
+		case "add_rule":
+			fam, err := validateNFTFamily(req.Family)
+			if err != nil {
+				return "", "", err
+			}
+			tbl := strings.TrimSpace(req.Table)
+			ch := strings.TrimSpace(req.Chain)
+			if err := validateIdent(tbl, "table"); err != nil {
+				return "", "", err
+			}
+			if err := validateIdent(ch, "chain"); err != nil {
+				return "", "", err
+			}
+			for _, t := range cur.NFTablesTables {
+				if t.Family == fam && t.Name == tbl && t.ManagedBy != "" {
+					return "", "", fmt.Errorf("%s", i18n.L(lang,
+						fmt.Sprintf("表 %s/%s 由 %s 自动托管，禁止直接修改", fam, tbl, t.ManagedBy),
+						fmt.Sprintf("Table %s/%s is auto-managed by %s (read-only)", fam, tbl, t.ManagedBy)))
+				}
+			}
+			expr, verdict, err := buildNFTRuleExpr(req, fam, sshPort, ch, lang)
+			if err != nil {
+				return "", "", err
+			}
+			op := "add"
+			if req.Position == 1 {
+				op = "insert"
+			}
+			cmd = fmt.Sprintf("nft %s rule %s %s %s %s", op, fam, shellQuote(tbl), shellQuote(ch), expr)
+			return cmd, fmt.Sprintf("nft[%s/%s/%s] +%s", fam, tbl, ch, verdict), nil
+
+		case "delete_rule":
+			fam, err := validateNFTFamily(req.Family)
+			if err != nil {
+				return "", "", err
+			}
+			tbl := strings.TrimSpace(req.Table)
+			ch := strings.TrimSpace(req.Chain)
+			if err := validateIdent(tbl, "table"); err != nil {
+				return "", "", err
+			}
+			if err := validateIdent(ch, "chain"); err != nil {
+				return "", "", err
+			}
+			if req.Handle <= 0 {
+				return "", "", fmt.Errorf("valid nft rule handle is required")
+			}
+			for _, t := range cur.NFTablesTables {
+				if t.Family == fam && t.Name == tbl {
+					if t.ManagedBy != "" {
+						return "", "", fmt.Errorf("%s", i18n.L(lang,
+							fmt.Sprintf("表 %s/%s 由 %s 自动托管，禁止直接修改", fam, tbl, t.ManagedBy),
+							fmt.Sprintf("Table %s/%s is auto-managed by %s (read-only)", fam, tbl, t.ManagedBy)))
+					}
+					if !req.ForceOverride {
+						for _, c := range t.Chains {
+							if c.Name == ch && strings.EqualFold(c.Hook, "input") && strings.EqualFold(c.Policy, "drop") {
+								for _, r := range c.Rules {
+									if r.Handle == req.Handle && strings.EqualFold(r.Action, "accept") && r.DPort != "" && portMatchesSpec(sshPort, r.DPort) {
+										return "", "", fmt.Errorf("%s", i18n.L(lang,
+											fmt.Sprintf("防锁死保护：input 链默认策略为 drop，禁止直接删除 SSH(%d) 放行规则", sshPort),
+											fmt.Sprintf("Anti-lockout guard: input chain policy is drop, refusing to delete SSH(%d) accept rule", sshPort)))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			cmd = fmt.Sprintf("nft delete rule %s %s %s handle %d", fam, shellQuote(tbl), shellQuote(ch), req.Handle)
+			return cmd, fmt.Sprintf("nft[%s/%s/%s] -handle#%d", fam, tbl, ch, req.Handle), nil
+
+		default:
+			return "", "", fmt.Errorf("unsupported nftables action: %s", req.Action)
+		}
+
+	case "iptables":
+		table, err := validateTable(req.Table)
+		if err != nil {
+			return "", "", err
+		}
+		chain := strings.TrimSpace(req.Chain)
+		if chain == "" {
+			chain = "INPUT"
+		}
+		if err := validateIdent(chain, "chain"); err != nil {
+			return "", "", err
+		}
+		if mgr := ClassifyManagedChain(chain); mgr != "" {
+			switch mgr {
+			case "docker":
+				return "", "", fmt.Errorf("%s", i18n.L(lang, "DOCKER 链由 Docker 引擎自动维护，请使用 DOCKER-USER 链配置容器策略", "DOCKER chain is managed by Docker daemon; manage container policies in DOCKER-USER"))
+			default:
+				return "", "", fmt.Errorf("%s", i18n.L(lang, fmt.Sprintf("%s 链由 K8s/CNI (%s) 自动托管，禁止手工修改", chain, mgr), fmt.Sprintf("Chain %s is auto-managed by K8s/CNI (%s) and read-only", chain, mgr)))
+			}
+		}
+
+		switch req.Action {
+		case "add_rule":
+			args, err := buildIPTablesRuleArgs(req, sshPort, chain, lang)
+			if err != nil {
+				return "", "", err
+			}
+			op := "-A " + shellQuote(chain)
+			if req.Position > 0 {
+				op = fmt.Sprintf("-I %s %d", shellQuote(chain), req.Position)
+			}
+			cmd = fmt.Sprintf("iptables -t %s %s %s", table, op, args)
+			return cmd, fmt.Sprintf("iptables[%s/%s] +%s", table, chain, strings.ToUpper(req.Target)), nil
+
+		case "delete_rule":
+			if req.Position <= 0 {
+				return "", "", fmt.Errorf("valid rule position is required")
+			}
+			// Anti-lockout guard on INPUT chain
+			if !req.ForceOverride && table == "filter" && chain == "INPUT" {
+				for _, ch := range cur.IPTablesChains {
+					if ch.Table == "filter" && ch.Name == "INPUT" && req.Position <= len(ch.Rules) {
+						r := ch.Rules[req.Position-1]
+						if r.Target == "ACCEPT" && r.DPort != "" && portMatchesSpec(sshPort, r.DPort) && ch.Policy != "ACCEPT" {
+							return "", "", fmt.Errorf("%s", i18n.L(lang, fmt.Sprintf("防锁死保护：当前 INPUT 默认策略为 %s，禁止直接删除 SSH(%d) 放行规则", ch.Policy, sshPort), fmt.Sprintf("Anti-lockout guard: INPUT policy is %s, refusing to delete SSH(%d) ACCEPT rule", ch.Policy, sshPort)))
+						}
+					}
+				}
+			}
+			return fmt.Sprintf("iptables -t %s -D %s %d", table, shellQuote(chain), req.Position), fmt.Sprintf("iptables[%s/%s] -rule#%d", table, chain, req.Position), nil
+
+		case "move_rule":
+			if req.Position <= 0 || req.NewPosition <= 0 {
+				return "", "", fmt.Errorf("valid position and newPosition are required")
+			}
+			var targetRule *model.IPTablesRule
+			for _, ch := range cur.IPTablesChains {
+				if ch.Table == table && ch.Name == chain && req.Position <= len(ch.Rules) {
+					r := ch.Rules[req.Position-1]
+					targetRule = &r
+					break
+				}
+			}
+			if targetRule == nil {
+				return "", "", fmt.Errorf("rule #%d not found in %s/%s", req.Position, table, chain)
+			}
+			// Delete at old position, insert at new position atomically in one shell call
+			cmd = fmt.Sprintf("iptables -t %s -D %s %d && iptables -t %s -I %s %d %s",
+				table, shellQuote(chain), req.Position, table, shellQuote(chain), req.NewPosition, targetRule.RawSpec)
+			return cmd, fmt.Sprintf("iptables[%s/%s] move #%d->#%d", table, chain, req.Position, req.NewPosition), nil
+
+		case "zero_counters":
+			return fmt.Sprintf("iptables -t %s -Z %s", table, shellQuote(chain)), fmt.Sprintf("iptables[%s/%s] zero counters", table, chain), nil
+
+		default:
+			return "", "", fmt.Errorf("unsupported iptables action: %s", req.Action)
+		}
+
+	case "docker_user":
+		if !cur.IPTablesAvailable {
+			return "", "", fmt.Errorf("iptables is not available on this host")
+		}
+		ensureDU := "iptables -N DOCKER-USER 2>/dev/null || true; (iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)"
+
+		switch req.Action {
+		case "add_docker_rule":
+			args, err := buildIPTablesRuleArgs(req, sshPort, "DOCKER-USER", lang)
+			if err != nil {
+				return "", "", err
+			}
+			pos := req.Position
+			if pos <= 0 {
+				pos = 1 // Always insert before trailing RETURN
+			}
+			cmd = fmt.Sprintf("%s; iptables -I DOCKER-USER %d %s", ensureDU, pos, args)
+			return cmd, fmt.Sprintf("DOCKER-USER +%s %s", strings.ToUpper(req.Target), req.Port), nil
+
+		case "delete_docker_rule":
+			if req.Position <= 0 {
+				return "", "", fmt.Errorf("valid rule position is required")
+			}
+			if req.Position <= len(cur.DockerUserRules) && cur.DockerUserRules[req.Position-1].Target == "RETURN" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang, "防中断保护：DOCKER-USER 末尾的 RETURN 规则不可删除", "Safety guard: cannot delete trailing RETURN rule in DOCKER-USER"))
+			}
+			cmd = fmt.Sprintf("iptables -D DOCKER-USER %d; (iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)", req.Position)
+			return cmd, fmt.Sprintf("DOCKER-USER -rule#%d", req.Position), nil
+
+		case "restrict_docker_port":
+			// One-click restrict a Docker published port:
+			// 1. Insert DROP for all other traffic to this port (optional inIface)
+			// 2. Insert ACCEPT rules ABOVE it for each allowed CIDR + established connections
+			if err := validatePortSpec(req.Port); err != nil {
+				return "", "", err
+			}
+			proto, err := validateProtocol(req.Protocol, false)
+			if err != nil {
+				return "", "", err
+			}
+			portArg := strings.ReplaceAll(strings.TrimSpace(req.Port), "-", ":")
+			ifaceFlag := ""
+			if strings.TrimSpace(req.InIface) != "" {
+				if err := validateIdent(req.InIface, "inIface"); err != nil {
+					return "", "", err
+				}
+				ifaceFlag = " -i " + shellQuote(strings.TrimSpace(req.InIface))
+			}
+			comment := fmt.Sprintf("webops-docker-%s-%s", portArg, proto)
+			var cmds []string
+			cmds = append(cmds, ensureDU)
+			// Insert DROP first (will be pushed below the ACCEPT rules inserted at pos 1)
+			cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -p %s --dport %s -m conntrack --ctstate NEW -m comment --comment %s -j DROP",
+				ifaceFlag, proto, portArg, shellQuote(comment+"-deny")))
+			// Insert ACCEPT for each allowed CIDR (in reverse so final order matches input)
+			for i := len(req.AllowedCIDRs) - 1; i >= 0; i-- {
+				cidr := strings.TrimSpace(req.AllowedCIDRs[i])
+				if cidr == "" {
+					continue
+				}
+				if err := validateCIDRorIP(cidr); err != nil {
+					return "", "", err
+				}
+				cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -s %s -p %s --dport %s -m comment --comment %s -j ACCEPT",
+					ifaceFlag, shellQuote(cidr), proto, portArg, shellQuote(comment+"-allow")))
+			}
+			// Always allow established/related return traffic at top
+			cmds = append(cmds, "iptables -C DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT")
+			return strings.Join(cmds, " && "), fmt.Sprintf("DOCKER-USER restrict %s/%s", req.Port, proto), nil
+
+		case "install_docker_persist":
+			script := `mkdir -p /etc/webops
+iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules
+cat > /usr/local/sbin/webops-restore-docker-user.sh << 'EOF'
+#!/bin/sh
+set -e
+[ -f /etc/webops/docker-user.rules ] || exit 0
+iptables -N DOCKER-USER 2>/dev/null || true
+iptables -F DOCKER-USER
+while IFS= read -r line; do
+  case "$line" in
+    -A\ DOCKER-USER\ *)
+      eval "iptables $line"
+      ;;
+  esac
+done < /etc/webops/docker-user.rules
+iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN
+EOF
+chmod 755 /usr/local/sbin/webops-restore-docker-user.sh
+cat > /etc/systemd/system/webops-docker-firewall.service << 'EOF'
+[Unit]
+Description=WebOps DOCKER-USER Firewall Persistence
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/webops-restore-docker-user.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl enable webops-docker-firewall.service`
+			return script, "DOCKER-USER systemd persistence", nil
+
+		default:
+			return "", "", fmt.Errorf("unsupported docker_user action: %s", req.Action)
+		}
+
+	case "quick_ban":
+		ip := strings.TrimSpace(req.Source)
+		if ip == "" {
+			return "", "", fmt.Errorf("source IP is required")
+		}
+		if err := validateCIDRorIP(ip); err != nil {
+			return "", "", err
+		}
+		switch req.Action {
+		case "ban_ip":
+			if cur.FirewalldActive {
+				rr := fmt.Sprintf(`rule family="ipv4" source address="%s" drop`, ip)
+				c := fmt.Sprintf("firewall-cmd --add-rich-rule=%s", shellQuote(rr))
+				if req.Permanent {
+					c += fmt.Sprintf(" && firewall-cmd --permanent --add-rich-rule=%s", shellQuote(rr))
+				}
+				if cur.DockerRunning {
+					c += fmt.Sprintf(" && (iptables -C DOCKER-USER -s %s -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s %s -m comment --comment 'webops-ban' -j DROP)", shellQuote(ip), shellQuote(ip))
+				}
+				return c, "Ban IP " + ip, nil
+			}
+			if cur.PrimaryEngine == "nftables" && cur.NFTablesAvailable {
+				ipExpr := "ip saddr " + ip
+				if strings.Contains(ip, ":") {
+					ipExpr = "ip6 saddr " + ip
+				}
+				c := fmt.Sprintf("nft add table inet webops && nft add chain inet webops input '{ type filter hook input priority 0; policy accept; }' && nft insert rule inet webops input %s counter drop comment '\"webops-ban\"'", ipExpr)
+				if cur.DockerRunning && cur.IPTablesAvailable {
+					c += fmt.Sprintf(" && (iptables -C DOCKER-USER -s %s -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s %s -m comment --comment 'webops-ban' -j DROP)", shellQuote(ip), shellQuote(ip))
+				}
+				return c, "Ban IP " + ip, nil
+			}
+			c := fmt.Sprintf("iptables -C INPUT -s %s -j DROP 2>/dev/null || iptables -I INPUT 1 -s %s -m comment --comment 'webops-ban' -j DROP", shellQuote(ip), shellQuote(ip))
+			if cur.DockerRunning {
+				c += fmt.Sprintf(" && (iptables -C DOCKER-USER -s %s -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s %s -m comment --comment 'webops-ban' -j DROP)", shellQuote(ip), shellQuote(ip))
+			}
+			return c, "Ban IP " + ip, nil
+
+		case "unban_ip":
+			if cur.FirewalldActive {
+				rr := fmt.Sprintf(`rule family="ipv4" source address="%s" drop`, ip)
+				c := fmt.Sprintf("firewall-cmd --remove-rich-rule=%s 2>/dev/null || true", shellQuote(rr))
+				if req.Permanent {
+					c += fmt.Sprintf("; firewall-cmd --permanent --remove-rich-rule=%s 2>/dev/null || true", shellQuote(rr))
+				}
+				if cur.DockerRunning {
+					c += fmt.Sprintf("; iptables -D DOCKER-USER -s %s -m comment --comment 'webops-ban' -j DROP 2>/dev/null || iptables -D DOCKER-USER -s %s -j DROP 2>/dev/null || true", shellQuote(ip), shellQuote(ip))
+				}
+				return c, "Unban IP " + ip, nil
+			}
+			c := fmt.Sprintf("iptables -D INPUT -s %s -m comment --comment 'webops-ban' -j DROP 2>/dev/null || iptables -D INPUT -s %s -j DROP 2>/dev/null || true", shellQuote(ip), shellQuote(ip))
+			if cur.DockerRunning {
+				c += fmt.Sprintf("; iptables -D DOCKER-USER -s %s -m comment --comment 'webops-ban' -j DROP 2>/dev/null || iptables -D DOCKER-USER -s %s -j DROP 2>/dev/null || true", shellQuote(ip), shellQuote(ip))
+			}
+			return c, "Unban IP " + ip, nil
+		}
+	}
+	return "", "", fmt.Errorf("unsupported firewall plane: %s", req.Plane)
+}
+
+func buildIPTablesRuleArgs(req ApplyRequest, sshPort int, chain, lang string) (string, error) {
+	proto, err := validateProtocol(req.Protocol, true)
+	if err != nil {
+		return "", err
+	}
+	target, err := validateTarget(req.Target)
+	if err != nil {
+		return "", err
+	}
+	if err := validateCIDRorIP(req.Source); err != nil {
+		return "", err
+	}
+	if err := validateCIDRorIP(req.Dest); err != nil {
+		return "", err
+	}
+
+	var args []string
+	if strings.TrimSpace(req.InIface) != "" {
+		if err := validateIdent(req.InIface, "inIface"); err != nil {
+			return "", err
+		}
+		args = append(args, "-i", shellQuote(strings.TrimSpace(req.InIface)))
+	}
+	if strings.TrimSpace(req.OutIface) != "" {
+		if err := validateIdent(req.OutIface, "outIface"); err != nil {
+			return "", err
+		}
+		args = append(args, "-o", shellQuote(strings.TrimSpace(req.OutIface)))
+	}
+	if src := strings.TrimSpace(req.Source); src != "" && src != "0.0.0.0/0" {
+		args = append(args, "-s", shellQuote(src))
+	}
+	if dst := strings.TrimSpace(req.Dest); dst != "" && dst != "0.0.0.0/0" {
+		args = append(args, "-d", shellQuote(dst))
+	}
+	if proto != "all" {
+		args = append(args, "-p", proto)
+	}
+	if strings.TrimSpace(req.Port) != "" {
+		if proto != "tcp" && proto != "udp" {
+			return "", fmt.Errorf("port requires tcp or udp protocol")
+		}
+		if err := validatePortSpec(req.Port); err != nil {
+			return "", err
+		}
+		// Anti-lockout check when blocking SSH port on INPUT from all sources
+		if !req.ForceOverride && chain == "INPUT" && (target == "DROP" || target == "REJECT") &&
+			(strings.TrimSpace(req.Source) == "" || strings.TrimSpace(req.Source) == "0.0.0.0/0") &&
+			proto == "tcp" && portMatchesSpec(sshPort, req.Port) {
+			return "", fmt.Errorf("%s", i18n.L(lang, fmt.Sprintf("防锁死保护：禁止对所有来源封禁当前 SSH 端口 %d/tcp", sshPort), fmt.Sprintf("Anti-lockout guard: refusing to block SSH port %d/tcp for all sources", sshPort)))
+		}
+		portVal := strings.ReplaceAll(strings.TrimSpace(req.Port), "-", ":")
+		args = append(args, "--dport", portVal)
+	}
+	if st := strings.TrimSpace(req.State); st != "" {
+		if err := validateIdent(strings.ReplaceAll(st, ",", "_"), "state"); err != nil {
+			return "", err
+		}
+		args = append(args, "-m", "conntrack", "--ctstate", shellQuote(st))
+	}
+	if cmt := strings.TrimSpace(req.Comment); cmt != "" {
+		if !safeCommentRe.MatchString(cmt) {
+			return "", fmt.Errorf("invalid comment characters")
+		}
+		args = append(args, "-m", "comment", "--comment", shellQuote(cmt))
+	}
+	args = append(args, "-j", target)
+	return strings.Join(args, " "), nil
+}
+
+func validateNFTFamily(fam string) (string, error) {
+	fam = strings.ToLower(strings.TrimSpace(fam))
+	if fam == "" {
+		return "inet", nil
+	}
+	switch fam {
+	case "inet", "ip", "ip6", "arp", "bridge":
+		return fam, nil
+	}
+	return "", fmt.Errorf("invalid nftables family: %s", fam)
+}
+
+func buildNFTRuleExpr(req ApplyRequest, fam string, sshPort int, chain, lang string) (string, string, error) {
+	proto, err := validateProtocol(req.Protocol, true)
+	if err != nil {
+		return "", "", err
+	}
+	verdict := strings.ToLower(strings.TrimSpace(req.Target))
+	switch verdict {
+	case "accept", "drop", "reject", "return":
+	default:
+		return "", "", fmt.Errorf("invalid nftables action: %s", req.Target)
+	}
+	if err := validateCIDRorIP(req.Source); err != nil {
+		return "", "", err
+	}
+	if err := validateCIDRorIP(req.Dest); err != nil {
+		return "", "", err
+	}
+
+	var parts []string
+	if inIface := strings.TrimSpace(req.InIface); inIface != "" {
+		if err := validateIdent(inIface, "inIface"); err != nil {
+			return "", "", err
+		}
+		parts = append(parts, fmt.Sprintf(`iifname %s`, shellQuote(`"`+inIface+`"`)))
+	}
+	if outIface := strings.TrimSpace(req.OutIface); outIface != "" {
+		if err := validateIdent(outIface, "outIface"); err != nil {
+			return "", "", err
+		}
+		parts = append(parts, fmt.Sprintf(`oifname %s`, shellQuote(`"`+outIface+`"`)))
+	}
+	if src := strings.TrimSpace(req.Source); src != "" && src != "0.0.0.0/0" && src != "::/0" {
+		ipFamily := "ip"
+		if strings.Contains(src, ":") || fam == "ip6" {
+			ipFamily = "ip6"
+		}
+		parts = append(parts, ipFamily+" saddr "+src)
+	}
+	if dst := strings.TrimSpace(req.Dest); dst != "" && dst != "0.0.0.0/0" && dst != "::/0" {
+		ipFamily := "ip"
+		if strings.Contains(dst, ":") || fam == "ip6" {
+			ipFamily = "ip6"
+		}
+		parts = append(parts, ipFamily+" daddr "+dst)
+	}
+
+	portRaw := strings.TrimSpace(req.Port)
+	if portRaw != "" {
+		if proto != "tcp" && proto != "udp" {
+			return "", "", fmt.Errorf("port requires tcp or udp protocol")
+		}
+		segs := strings.Split(portRaw, ",")
+		cleanSegs := make([]string, 0, len(segs))
+		for _, s := range segs {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if err := validatePortSpec(s); err != nil {
+				return "", "", err
+			}
+			s = strings.ReplaceAll(s, ":", "-")
+			cleanSegs = append(cleanSegs, s)
+		}
+		if len(cleanSegs) == 0 {
+			return "", "", fmt.Errorf("invalid port specification")
+		}
+		// Anti-lockout guard when blocking SSH port on input from all sources
+		if !req.ForceOverride && strings.EqualFold(chain, "input") && (verdict == "drop" || verdict == "reject") &&
+			(strings.TrimSpace(req.Source) == "" || strings.TrimSpace(req.Source) == "0.0.0.0/0") &&
+			proto == "tcp" && portMatchesSpec(sshPort, strings.Join(cleanSegs, ",")) {
+			return "", "", fmt.Errorf("%s", i18n.L(lang,
+				fmt.Sprintf("防锁死保护：禁止对所有来源封禁当前 SSH 端口 %d/tcp", sshPort),
+				fmt.Sprintf("Anti-lockout guard: refusing to block SSH port %d/tcp for all sources", sshPort)))
+		}
+		if len(cleanSegs) == 1 {
+			parts = append(parts, fmt.Sprintf("%s dport %s", proto, cleanSegs[0]))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s dport '{ %s }'", proto, strings.Join(cleanSegs, ", ")))
+		}
+	} else if proto == "icmp" {
+		parts = append(parts, "ip protocol icmp")
+	} else if proto == "tcp" || proto == "udp" {
+		parts = append(parts, "meta l4proto "+proto)
+	}
+
+	parts = append(parts, "counter", verdict)
+	if cmt := strings.TrimSpace(req.Comment); cmt != "" {
+		if !safeCommentRe.MatchString(cmt) {
+			return "", "", fmt.Errorf("invalid comment characters")
+		}
+		parts = append(parts, "comment", shellQuote(`"`+cmt+`"`))
+	}
+	return strings.Join(parts, " "), verdict, nil
+}
+
+func (m *Manager) executeWithCommitConfirm(
+	ctx context.Context,
+	host *model.Host,
+	curState *model.FirewallState,
+	applyCmd string,
+	confirmTimeoutSec int,
+	label, note, source, username, lang string,
+) (*ApplyResult, error) {
+	if confirmTimeoutSec < 0 {
+		confirmTimeoutSec = 0
+	}
+	if confirmTimeoutSec > 300 {
+		confirmTimeoutSec = 300
+	}
+
+	var script string
+	var token string
+	var remoteDir string
+
+	if confirmTimeoutSec > 0 {
+		token = uuid.NewString()[:12]
+		remoteDir = "/tmp/.webops-fw-" + token
+		// Backup current state on host, arm background auto-rollback watchdog, then apply change
+		backupCmd := "iptables-save > \"$DIR/iptables.bak\" 2>/dev/null || true"
+		restoreCmd := "if [ -s \"$DIR/iptables.bak\" ]; then iptables-restore < \"$DIR/iptables.bak\" 2>/dev/null || true; fi"
+		if curState.FirewalldActive {
+			restoreCmd = "firewall-cmd --reload 2>/dev/null || true; " + restoreCmd
+		} else if curState.PrimaryEngine == "nftables" && curState.NFTablesAvailable {
+			if curState.DockerRunning || curState.K8sDetected {
+				safeBak := BuildSafeNFTUserTableRestore(curState.RawNFTablesRuleset, curState.NFTablesTables)
+				if safeBak != "" {
+					b64 := base64.StdEncoding.EncodeToString([]byte(safeBak + "\n"))
+					backupCmd = fmt.Sprintf("printf '%%s' %s | base64 -d > \"$DIR/nft.bak\"", shellQuote(b64))
+					restoreCmd = "if [ -s \"$DIR/nft.bak\" ]; then nft -f \"$DIR/nft.bak\" 2>/dev/null || true; fi"
+				}
+			} else {
+				backupCmd = "printf 'flush ruleset\\n' > \"$DIR/nft.bak\" && nft -s list ruleset >> \"$DIR/nft.bak\" 2>/dev/null || true"
+				restoreCmd = "if [ -s \"$DIR/nft.bak\" ]; then nft -f \"$DIR/nft.bak\" 2>/dev/null || true; fi"
+			}
+		}
+		script = fmt.Sprintf(`set -e
+DIR=%s
+umask 077
+mkdir -p "$DIR"
+%s
+touch "$DIR/pending"
+cat > "$DIR/rollback.sh" << 'WEBOPS_RB_EOF'
+#!/bin/sh
+DIR=%s
+if [ -f "$DIR/pending" ]; then
+  %s
+  rm -rf "$DIR"
+fi
+WEBOPS_RB_EOF
+chmod 700 "$DIR/rollback.sh"
+nohup sh -c "sleep %d && '$DIR/rollback.sh'" >/dev/null 2>&1 </dev/null &
+%s
+echo "__WEBOPS_APPLIED__"`,
+			shellQuote(remoteDir), backupCmd, shellQuote(remoteDir), restoreCmd, confirmTimeoutSec, applyCmd)
+	} else {
+		script = "set -e\n" + applyCmd + "\necho \"__WEBOPS_APPLIED__\""
+	}
+
+	ectx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	stdout, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ectx, host, script, true)
+	if err != nil || exitCode != 0 {
+		return nil, fmt.Errorf("apply firewall rule failed (exit %d): %s %s", exitCode, strings.TrimSpace(stderr), strings.TrimSpace(stdout))
+	}
+
+	// Re-inspect live state to verify SSH still works & capture the new version
+	newState, err := m.InspectFirewall(ctx, host, lang)
+	if err != nil {
+		return nil, fmt.Errorf("post-apply verification failed: %w", err)
+	}
+
+	isActive := confirmTimeoutSec == 0
+	snap := m.buildSnapshotRecord(host.ID, newState, combineRawBackup(newState), label, note, source, username, isActive)
+	if err := m.store.CreateFirewallSnapshot(snap); err != nil {
+		return nil, err
+	}
+
+	var pendingState *model.PendingConfirmState
+	if confirmTimeoutSec > 0 {
+		expires := time.Now().UTC().Add(time.Duration(confirmTimeoutSec) * time.Second)
+		m.mu.Lock()
+		m.pending[host.ID] = &pendingConfirmJob{
+			HostID:     host.ID,
+			Token:      token,
+			SnapshotID: snap.ID,
+			RemoteDir:  remoteDir,
+			Engine:     newState.PrimaryEngine,
+			ExpiresAt:  expires,
+		}
+		m.mu.Unlock()
+		pendingState = &model.PendingConfirmState{
+			Token:       token,
+			SnapshotID:  snap.ID,
+			ExpiresAt:   expires,
+			SecondsLeft: confirmTimeoutSec,
+		}
+		newState.PendingConfirm = pendingState
+	} else {
+		newState.ActiveVersion = snap.Version
+		newState.ActiveSnapshotID = snap.ID
+		newState.Drifted = false
+	}
+
+	return &ApplyResult{
+		State:          newState,
+		Snapshot:       snap,
+		PendingConfirm: pendingState,
+		Output:         strings.TrimSpace(stdout),
+	}, nil
+}
+
+// ConfirmPending disarms the remote Commit-Confirm rollback timer and marks the snapshot active.
+func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, lang string) (*model.FirewallState, error) {
+	m.mu.Lock()
+	job, ok := m.pending[host.ID]
+	if ok && token != "" && job.Token != token {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("confirm token mismatch")
+	}
+	if ok {
+		delete(m.pending, host.ID)
+	}
+	m.mu.Unlock()
+
+	if !ok {
+		return nil, fmt.Errorf("%s", i18n.L(lang, "没有待确认的防火墙变更或已超时回滚", "No pending firewall change to confirm or already rolled back"))
+	}
+
+	// Remove remote pending marker & persist DOCKER-USER rules if persistence unit exists
+	cmd := fmt.Sprintf(`rm -rf %s
+if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
+  iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules 2>/dev/null || true
+fi`, shellQuote(job.RemoteDir))
+	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, true)
+
+	if job.SnapshotID != "" {
+		_ = m.store.SetActiveFirewallSnapshot(host.ID, job.SnapshotID)
+	}
+	return m.InspectFirewall(ctx, host, lang)
+}
+
+// RollbackPending immediately triggers the remote backup rollback and clears the pending change.
+func (m *Manager) RollbackPending(ctx context.Context, host *model.Host, token, lang string) (*model.FirewallState, error) {
+	m.mu.Lock()
+	job, ok := m.pending[host.ID]
+	if ok && token != "" && job.Token != token {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("rollback token mismatch")
+	}
+	if ok {
+		delete(m.pending, host.ID)
+	}
+	m.mu.Unlock()
+
+	if !ok {
+		return nil, fmt.Errorf("%s", i18n.L(lang, "没有待回滚的变更", "No pending change to roll back"))
+	}
+	cmd := fmt.Sprintf(`if [ -x %s/rollback.sh ]; then %s/rollback.sh; fi`, shellQuote(job.RemoteDir), shellQuote(job.RemoteDir))
+	_, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, true)
+	if err != nil || exitCode != 0 {
+		return nil, fmt.Errorf("rollback failed: %v %s", err, strings.TrimSpace(stderr))
+	}
+	return m.InspectFirewall(ctx, host, lang)
+}
+
+// SwitchVersion restores a previously saved FirewallSnapshot (with optional Commit-Confirm).
+func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotID string, confirmTimeoutSec int, username, lang string) (*ApplyResult, error) {
+	snap, err := m.store.GetFirewallSnapshot(snapshotID)
+	if err != nil || snap.HostID != host.ID {
+		return nil, fmt.Errorf("%s", i18n.L(lang, "目标版本快照不存在", "Target firewall snapshot not found"))
+	}
+	curState, err := m.InspectFirewall(ctx, host, lang)
+	if err != nil {
+		return nil, err
+	}
+
+	var payload snapshotPayload
+	_ = json.Unmarshal([]byte(snap.ParsedJSON), &payload)
+
+	var restoreCmds []string
+	// Restore firewalld zones if firewalld is active and snapshot contains zones
+	if curState.FirewalldActive && len(payload.Zones) > 0 {
+		curZoneMap := make(map[string]model.FirewalldZone)
+		for _, z := range curState.Zones {
+			curZoneMap[z.Name] = z
+		}
+		for _, targetZone := range payload.Zones {
+			curZ, exists := curZoneMap[targetZone.Name]
+			if !exists {
+				continue
+			}
+			// Sync ports
+			curPorts := sliceToSet(curZ.Ports)
+			tgtPorts := sliceToSet(targetZone.Ports)
+			for p := range tgtPorts {
+				if !curPorts[p] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --add-port=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(p)))
+				}
+			}
+			for p := range curPorts {
+				if !tgtPorts[p] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --remove-port=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(p)))
+				}
+			}
+			// Sync services
+			curSvcs := sliceToSet(curZ.Services)
+			tgtSvcs := sliceToSet(targetZone.Services)
+			for s := range tgtSvcs {
+				if !curSvcs[s] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --add-service=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(s)))
+				}
+			}
+			for s := range curSvcs {
+				if !tgtSvcs[s] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --remove-service=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(s)))
+				}
+			}
+			// Sync rich rules
+			curRich := sliceToSet(curZ.RichRules)
+			tgtRich := sliceToSet(targetZone.RichRules)
+			for rr := range tgtRich {
+				if !curRich[rr] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --add-rich-rule=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(rr)))
+				}
+			}
+			for rr := range curRich {
+				if !tgtRich[rr] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --remove-rich-rule=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(rr)))
+				}
+			}
+			// Sync sources
+			curSrcs := sliceToSet(curZ.Sources)
+			tgtSrcs := sliceToSet(targetZone.Sources)
+			for src := range tgtSrcs {
+				if !curSrcs[src] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --add-source=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(src)))
+				}
+			}
+			for src := range curSrcs {
+				if !tgtSrcs[src] {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --remove-source=%s 2>/dev/null || true", shellQuote(targetZone.Name), shellQuote(src)))
+				}
+			}
+			if targetZone.Masquerade != curZ.Masquerade {
+				if targetZone.Masquerade {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --add-masquerade 2>/dev/null || true", shellQuote(targetZone.Name)))
+				} else {
+					restoreCmds = append(restoreCmds, fmt.Sprintf("firewall-cmd --zone=%s --remove-masquerade 2>/dev/null || true", shellQuote(targetZone.Name)))
+				}
+			}
+		}
+	}
+
+	// Restore native nftables per editable user table (never flushing Docker/K8s/firewalld tables)
+	if !curState.FirewalldActive && curState.PrimaryEngine == "nftables" && curState.NFTablesAvailable && strings.TrimSpace(payload.NFTablesRaw) != "" {
+		safeNFT := BuildSafeNFTUserTableRestore(payload.NFTablesRaw, curState.NFTablesTables)
+		if safeNFT != "" {
+			b64 := base64.StdEncoding.EncodeToString([]byte(safeNFT + "\n"))
+			restoreCmds = append(restoreCmds, fmt.Sprintf("printf '%%s' %s | base64 -d | nft -f -", shellQuote(b64)))
+		}
+		if curState.DockerRunning && len(payload.DockerUser) > 0 {
+			restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "iptables -F DOCKER-USER")
+			for _, r := range payload.DockerUser {
+				if strings.TrimSpace(r.RawSpec) != "" {
+					restoreCmds = append(restoreCmds, "iptables -A DOCKER-USER "+r.RawSpec)
+				}
+			}
+			restoreCmds = append(restoreCmds, "(iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)")
+		}
+	} else if !curState.FirewalldActive && strings.TrimSpace(payload.IPTablesRaw) != "" {
+		if curState.K8sDetected || curState.DockerRunning {
+			// Safe partial restore: preserve live KUBE-* / CNI / DOCKER dynamic chains and only restore user INPUT & DOCKER-USER rules
+			snapChains := ParseIPTablesSave(payload.IPTablesRaw)
+			for _, ch := range snapChains {
+				if ch.Table == "filter" && (ch.Name == "INPUT" || ch.Name == "DOCKER-USER") {
+					if ch.Name == "DOCKER-USER" {
+						restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true")
+					}
+					restoreCmds = append(restoreCmds, fmt.Sprintf("iptables -t filter -F %s", ch.Name))
+					for _, r := range ch.Rules {
+						if strings.TrimSpace(r.RawSpec) != "" {
+							restoreCmds = append(restoreCmds, fmt.Sprintf("iptables -t filter -A %s %s", ch.Name, r.RawSpec))
+						}
+					}
+					if ch.Name == "DOCKER-USER" {
+						restoreCmds = append(restoreCmds, "(iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)")
+					}
+				}
+			}
+		} else {
+			b64 := base64.StdEncoding.EncodeToString([]byte(payload.IPTablesRaw))
+			restoreCmds = append(restoreCmds, fmt.Sprintf("printf '%%s' %s | base64 -d | iptables-restore", shellQuote(b64)))
+		}
+	} else if curState.DockerRunning && len(payload.DockerUser) > 0 {
+		restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "iptables -F DOCKER-USER")
+		for _, r := range payload.DockerUser {
+			if strings.TrimSpace(r.RawSpec) != "" {
+				restoreCmds = append(restoreCmds, "iptables -A DOCKER-USER "+r.RawSpec)
+			}
+		}
+		restoreCmds = append(restoreCmds, "(iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)")
+	}
+
+	if len(restoreCmds) == 0 {
+		// Nothing differed on wire; just mark snapshot active
+		_ = m.store.SetActiveFirewallSnapshot(host.ID, snap.ID)
+		st, _ := m.InspectFirewall(ctx, host, lang)
+		return &ApplyResult{State: st, Snapshot: snap}, nil
+	}
+
+	label := fmt.Sprintf(i18n.L(lang, "切换至 v%d (%s)", "Switched to v%d (%s)"), snap.Version, snap.Label)
+	return m.executeWithCommitConfirm(ctx, host, curState, strings.Join(restoreCmds, "\n"), confirmTimeoutSec, label, snap.Note, "rollback", username, lang)
+}
+
+func sliceToSet(in []string) map[string]bool {
+	m := make(map[string]bool, len(in))
+	for _, s := range in {
+		if strings.TrimSpace(s) != "" {
+			m[strings.TrimSpace(s)] = true
+		}
+	}
+	return m
+}
+
+// RunConnectivityMatrix tests N x N TCP port reachability across a list of hosts concurrently.
+func (m *Manager) RunConnectivityMatrix(ctx context.Context, hosts []*model.Host, port int) (*model.ConnectivityMatrixResult, error) {
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid port")
+	}
+	cells := make([]model.ConnectivityCell, 0, len(hosts)*len(hosts))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+
+	for _, src := range hosts {
+		src := src
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			// Probe all target hosts in a single SSH session from `src`
+			var script strings.Builder
+			for _, dst := range hosts {
+				if dst.ID == src.ID {
+					continue
+				}
+				// Safe pure-POSIX / python3 / bash TCP check with ms timing
+				script.WriteString(fmt.Sprintf(`t0=$(date +%%s%%3N 2>/dev/null || date +%%s000)
+if command -v python3 >/dev/null 2>&1; then
+  out=$(python3 -c 'import socket,time,sys; s=socket.socket(); s.settimeout(2.5); t=time.time();
+try: s.connect((sys.argv[1], int(sys.argv[2]))); print("OK %%.1f" %% ((time.time()-t)*1000))
+except Exception as e: print("ERR", str(e))
+finally: s.close()' %s %d 2>&1)
+elif command -v nc >/dev/null 2>&1; then
+  if nc -z -w 2 %s %d >/dev/null 2>&1; then
+    t1=$(date +%%s%%3N 2>/dev/null || date +%%s000)
+    out="OK $((t1 - t0))"
+  else
+    out="ERR connection refused or timed out"
+  fi
+else
+  if timeout 2 sh -c "exec 3<>/dev/tcp/%s/%d" 2>/dev/null; then
+    out="OK 1"
+  else
+    out="ERR unreachable"
+  fi
+fi
+printf 'CELL\t%s\t%%s\n' "$out"
+`, shellQuote(dst.Host), port, shellQuote(dst.Host), port, dst.Host, port, dst.ID))
+			}
+
+			stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(ctx, src, script.String(), false)
+			parsed := make(map[string]struct {
+				ok  bool
+				ms  float64
+				err string
+			})
+			if err == nil {
+				for _, line := range strings.Split(stdout, "\n") {
+					if !strings.HasPrefix(line, "CELL\t") {
+						continue
+					}
+					parts := strings.SplitN(line, "\t", 3)
+					if len(parts) < 3 {
+						continue
+					}
+					tid := parts[1]
+					res := strings.TrimSpace(parts[2])
+					if strings.HasPrefix(res, "OK ") {
+						ms, _ := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(res, "OK ")), 64)
+						parsed[tid] = struct {
+							ok  bool
+							ms  float64
+							err string
+						}{ok: true, ms: ms}
+					} else {
+						parsed[tid] = struct {
+							ok  bool
+							ms  float64
+							err string
+						}{ok: false, err: strings.TrimSpace(strings.TrimPrefix(res, "ERR"))}
+					}
+				}
+			}
+
+			mu.Lock()
+			for _, dst := range hosts {
+				if dst.ID == src.ID {
+					cells = append(cells, model.ConnectivityCell{
+						FromHostID:   src.ID,
+						FromHostName: src.Name,
+						ToHostID:     dst.ID,
+						ToHostName:   dst.Name,
+						ToAddr:       dst.Host,
+						Port:         port,
+						Reachable:    true,
+						LatencyMs:    0,
+					})
+					continue
+				}
+				c := model.ConnectivityCell{
+					FromHostID:   src.ID,
+					FromHostName: src.Name,
+					ToHostID:     dst.ID,
+					ToHostName:   dst.Name,
+					ToAddr:       dst.Host,
+					Port:         port,
+				}
+				if err != nil {
+					c.Error = fmt.Sprintf("SSH to %s failed: %v %s", src.Name, err, strings.TrimSpace(stderr))
+				} else if r, ok := parsed[dst.ID]; ok {
+					c.Reachable = r.ok
+					c.LatencyMs = r.ms
+					c.Error = r.err
+				} else {
+					c.Error = "no probe result"
+				}
+				cells = append(cells, c)
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	return &model.ConnectivityMatrixResult{
+		Port:  port,
+		Cells: cells,
+	}, nil
+}

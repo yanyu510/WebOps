@@ -139,8 +139,20 @@ func (m *Manager) GetClient(ctx context.Context, host *model.Host) (*ssh.Client,
 	if ok {
 		pc.mu.Lock()
 		if !pc.closed {
-			// Verify connection is alive
-			_, _, err := pc.client.SendRequest("keepalive@openssh.com", true, nil)
+			// Verify connection is alive with a bounded 5s timeout so half-open sockets never block forever
+			kaErrC := make(chan error, 1)
+			go func(c *ssh.Client) {
+				_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+				kaErrC <- err
+			}(pc.client)
+			var err error
+			select {
+			case err = <-kaErrC:
+			case <-time.After(5 * time.Second):
+				err = errors.New("ssh keepalive timeout")
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
 			if err == nil {
 				pc.lastUsed = time.Now()
 				c := pc.client

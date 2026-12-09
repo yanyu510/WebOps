@@ -989,6 +989,148 @@ func (s *Store) ClearTerminalHistory() error {
 	return err
 }
 
+// ---- Firewall Snapshots (Versioning) ----
+
+func (s *Store) NextFirewallSnapshotVersion(hostID string) (int, error) {
+	var maxVer sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MAX(version) FROM firewall_snapshots WHERE host_id = ?`, hostID).Scan(&maxVer); err != nil {
+		return 1, err
+	}
+	if !maxVer.Valid {
+		return 1, nil
+	}
+	return int(maxVer.Int64) + 1, nil
+}
+
+func (s *Store) CreateFirewallSnapshot(snap *model.FirewallSnapshot) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if snap.Version <= 0 {
+		var maxVer sql.NullInt64
+		_ = tx.QueryRow(`SELECT MAX(version) FROM firewall_snapshots WHERE host_id = ?`, snap.HostID).Scan(&maxVer)
+		if maxVer.Valid {
+			snap.Version = int(maxVer.Int64) + 1
+		} else {
+			snap.Version = 1
+		}
+	}
+	if snap.CreatedAt.IsZero() {
+		snap.CreatedAt = time.Now().UTC()
+	}
+	if snap.IsActive {
+		if _, err := tx.Exec(`UPDATE firewall_snapshots SET is_active = 0 WHERE host_id = ?`, snap.HostID); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`
+		INSERT INTO firewall_snapshots
+		(id, host_id, version, label, note, engine, has_docker, is_active, config_hash, raw_backup, parsed_json, docker_user_json, source, created_by, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snap.ID, snap.HostID, snap.Version, snap.Label, snap.Note, snap.Engine,
+		boolToInt(snap.HasDocker), boolToInt(snap.IsActive), snap.ConfigHash,
+		snap.RawBackup, snap.ParsedJSON, snap.DockerUserJSON, snap.Source, snap.CreatedBy, snap.CreatedAt.UTC(),
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetActiveFirewallSnapshot(hostID, snapshotID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`UPDATE firewall_snapshots SET is_active = 0 WHERE host_id = ?`, hostID); err != nil {
+		return err
+	}
+	res, err := tx.Exec(`UPDATE firewall_snapshots SET is_active = 1 WHERE id = ? AND host_id = ?`, snapshotID, hostID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListFirewallSnapshots(hostID string, limit int) ([]*model.FirewallSnapshot, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`
+		SELECT id, host_id, version, label, note, engine, has_docker, is_active, config_hash,
+		       raw_backup, parsed_json, docker_user_json, source, created_by, created_at
+		FROM firewall_snapshots
+		WHERE host_id = ?
+		ORDER BY version DESC
+		LIMIT ?`, hostID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := make([]*model.FirewallSnapshot, 0)
+	for rows.Next() {
+		sn, err := scanFirewallSnapshot(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, sn)
+	}
+	return list, rows.Err()
+}
+
+func (s *Store) GetFirewallSnapshot(id string) (*model.FirewallSnapshot, error) {
+	row := s.db.QueryRow(`
+		SELECT id, host_id, version, label, note, engine, has_docker, is_active, config_hash,
+		       raw_backup, parsed_json, docker_user_json, source, created_by, created_at
+		FROM firewall_snapshots WHERE id = ?`, id)
+	return scanFirewallSnapshot(row)
+}
+
+func (s *Store) GetActiveFirewallSnapshot(hostID string) (*model.FirewallSnapshot, error) {
+	row := s.db.QueryRow(`
+		SELECT id, host_id, version, label, note, engine, has_docker, is_active, config_hash,
+		       raw_backup, parsed_json, docker_user_json, source, created_by, created_at
+		FROM firewall_snapshots WHERE host_id = ? AND is_active = 1 ORDER BY version DESC LIMIT 1`, hostID)
+	return scanFirewallSnapshot(row)
+}
+
+func (s *Store) DeleteFirewallSnapshot(hostID, id string) error {
+	res, err := s.db.Exec(`DELETE FROM firewall_snapshots WHERE id = ? AND host_id = ?`, id, hostID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanFirewallSnapshot(r scannable) (*model.FirewallSnapshot, error) {
+	sn := &model.FirewallSnapshot{}
+	var hasDocker, isActive int
+	err := r.Scan(
+		&sn.ID, &sn.HostID, &sn.Version, &sn.Label, &sn.Note, &sn.Engine,
+		&hasDocker, &isActive, &sn.ConfigHash, &sn.RawBackup,
+		&sn.ParsedJSON, &sn.DockerUserJSON, &sn.Source, &sn.CreatedBy, &sn.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sn.HasDocker = hasDocker != 0
+	sn.IsActive = isActive != 0
+	return sn, nil
+}
+
 func nonNilSlice(in []string) []string {
 	if in == nil {
 		return []string{}

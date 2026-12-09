@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { create } from 'zustand';
 import { enUS } from './en';
 import { zhCN, type TranslationKey } from './zh';
@@ -77,9 +78,12 @@ export function useI18n() {
   const toggleLocale = useI18nStore((s) => s.toggleLocale);
 
   const isEn = locale === 'en';
-  const t = (key: TranslationKey, vars?: Record<string, string | number>) =>
-    translate(locale, key, vars);
-  const L = (zh: string, en: string) => (isEn ? en : zh);
+  const t = useCallback(
+    (key: TranslationKey, vars?: Record<string, string | number>) =>
+      translate(locale, key, vars),
+    [locale]
+  );
+  const L = useCallback((zh: string, en: string) => (isEn ? en : zh), [isEn]);
 
   return { locale, isEn, setLocale, toggleLocale, t, L };
 }

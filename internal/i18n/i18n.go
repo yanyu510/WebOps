@@ -179,6 +179,10 @@ var zhCatalog = map[string]string{
 	"playbook.cannot_delete":      "内置副本无法删除，或副本不存在",
 	"task.not_found":              "任务不存在",
 	"task.clear_summary":          "清空 %d 条执行记录",
+
+	// Network & Firewall
+	"firewall.snapshot_not_found": "防火墙版本快照不存在",
+	"network.matrix_min_hosts":    "请至少选择 2 台主机进行连通性矩阵检测",
 }
 
 var enCatalog = map[string]string{
@@ -242,4 +246,8 @@ var enCatalog = map[string]string{
 	"playbook.cannot_delete":      "Cannot delete built-in or missing playbook",
 	"task.not_found":              "Task not found",
 	"task.clear_summary":          "Cleared %d task runs",
+
+	// Network & Firewall
+	"firewall.snapshot_not_found": "Firewall version snapshot not found",
+	"network.matrix_min_hosts":    "Please select at least 2 hosts for connectivity matrix check",
 }

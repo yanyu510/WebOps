@@ -621,3 +621,106 @@ func TestBackendI18nFollowsLanguageHeader(t *testing.T) {
 		t.Fatalf("expected zh port error, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestFirewallVersioningAndRBAC(t *testing.T) {
+	srv, router := setupTestServer(t)
+
+	rr := doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
+		"username": "admin",
+		"password": "adminPassword123",
+	})
+	var adminInit struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &adminInit)
+
+	// Create viewer user
+	_ = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
+		"username": "net-viewer",
+		"password": "password123",
+		"role":     "viewer",
+	})
+	rr = doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
+		"username": "net-viewer",
+		"password": "password123",
+	})
+	var viewerLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &viewerLogin)
+
+	// Create host
+	rr = doJSON(t, router, http.MethodPost, "/api/hosts", adminInit.Token, map[string]any{
+		"name":     "fw-node-1",
+		"host":     "10.1.0.10",
+		"port":     22,
+		"username": "root",
+		"authType": "password",
+		"password": "pw",
+	})
+	var host model.Host
+	_ = json.Unmarshal(rr.Body.Bytes(), &host)
+
+	// Seed two snapshots in SQLite and verify list, diff, delete, and viewer RBAC
+	snap1 := &model.FirewallSnapshot{
+		ID:         "snap-v1",
+		HostID:     host.ID,
+		Label:      "Baseline",
+		Engine:     "iptables",
+		IsActive:   false,
+		ConfigHash: "hash1",
+		RawBackup:  "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\nCOMMIT\n",
+		Source:     "auto_capture",
+		CreatedBy:  "admin",
+	}
+	snap2 := &model.FirewallSnapshot{
+		ID:         "snap-v2",
+		HostID:     host.ID,
+		Label:      "Open 443",
+		Engine:     "iptables",
+		IsActive:   true,
+		ConfigHash: "hash2",
+		RawBackup:  "*filter\n:INPUT DROP [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\n-A INPUT -p tcp --dport 443 -j ACCEPT\nCOMMIT\n",
+		Source:     "apply",
+		CreatedBy:  "admin",
+	}
+	if err := srv.store.CreateFirewallSnapshot(snap1); err != nil {
+		t.Fatalf("CreateFirewallSnapshot 1: %v", err)
+	}
+	if err := srv.store.CreateFirewallSnapshot(snap2); err != nil {
+		t.Fatalf("CreateFirewallSnapshot 2: %v", err)
+	}
+
+	// Viewer can list versions & diff them
+	rr = doJSON(t, router, http.MethodGet, "/api/network/"+host.ID+"/firewall/versions", viewerLogin.Token, nil)
+	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte("Open 443")) {
+		t.Fatalf("viewer list versions expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSON(t, router, http.MethodGet, "/api/network/"+host.ID+"/firewall/diff?from=snap-v1&to=snap-v2", viewerLogin.Token, nil)
+	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte(`"added":1`)) {
+		t.Fatalf("viewer diff expected added=1, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Viewer is forbidden (403) from applying or switching firewall versions
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/network/" + host.ID + "/firewall/apply", map[string]any{"plane": "iptables", "action": "zero_counters"}},
+		{http.MethodPost, "/api/network/" + host.ID + "/firewall/versions/snap-v1/switch", map[string]any{}},
+		{http.MethodDelete, "/api/network/" + host.ID + "/firewall/versions/snap-v1", nil},
+		{http.MethodPost, "/api/network/connectivity-matrix", map[string]any{"hostIds": []string{host.ID, host.ID}, "port": 22}},
+	} {
+		rr := doJSON(t, router, tc.method, tc.path, viewerLogin.Token, tc.body)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("viewer %s %s expected 403, got %d: %s", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Admin can delete inactive snapshot
+	rr = doJSON(t, router, http.MethodDelete, "/api/network/"+host.ID+"/firewall/versions/snap-v1", adminInit.Token, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("admin delete snapshot expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+}

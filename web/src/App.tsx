@@ -8,6 +8,7 @@ import { FilesPage } from './pages/Files';
 import { Hosts } from './pages/Hosts';
 import { Login } from './pages/Login';
 import { MonitorPage } from './pages/Monitor';
+import { NetworkPage } from './pages/Network';
 import { SetupWizard } from './pages/SetupWizard';
 import { SSHKeys } from './pages/SSHKeys';
 import { TasksPage } from './pages/Tasks';
@@ -110,6 +111,7 @@ export const App: React.FC = () => {
           <Route path="terminal" element={<TerminalPage />} />
           <Route path="files" element={<FilesPage />} />
           <Route path="monitor" element={<MonitorPage />} />
+          <Route path="network" element={<NetworkPage />} />
           <Route path="tasks" element={<TasksPage />} />
           <Route path="audit" element={<AuditLogsPage />} />
         </Route>

@@ -237,6 +237,26 @@ CREATE TABLE IF NOT EXISTS terminal_history (
 	created_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_term_hist_created ON terminal_history(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS firewall_snapshots (
+	id TEXT PRIMARY KEY,
+	host_id TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	engine TEXT NOT NULL DEFAULT '',
+	has_docker INTEGER NOT NULL DEFAULT 0,
+	is_active INTEGER NOT NULL DEFAULT 0,
+	config_hash TEXT NOT NULL DEFAULT '',
+	raw_backup TEXT NOT NULL DEFAULT '',
+	parsed_json TEXT NOT NULL DEFAULT '{}',
+	docker_user_json TEXT NOT NULL DEFAULT '[]',
+	source TEXT NOT NULL DEFAULT 'manual',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	FOREIGN KEY(host_id) REFERENCES hosts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_fw_snap_host_ver ON firewall_snapshots(host_id, version DESC);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {

@@ -13,6 +13,7 @@ import {
   PlaySquare,
   ScrollText,
   Server,
+  Shield,
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -27,6 +28,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any
   { to: '/terminal', key: 'nav.terminal', icon: TerminalIcon },
   { to: '/files', key: 'nav.files', icon: FolderUp },
   { to: '/monitor', key: 'nav.monitor', icon: Activity },
+  { to: '/network', key: 'nav.network', icon: Shield },
   { to: '/tasks', key: 'nav.tasks', icon: PlaySquare },
   { to: '/audit', key: 'nav.audit', icon: ScrollText },
 ];

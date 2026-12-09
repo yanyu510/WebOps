@@ -312,3 +312,263 @@ export interface AIChatMessage {
   blockedCmd?: string;
 }
 
+// ---- Network & Firewall ----
+
+export interface NetInterfaceInfo {
+  name: string;
+  state: string;
+  mac?: string;
+  mtu?: number;
+  ipv4: string[];
+  ipv6: string[];
+}
+
+export interface NetRouteInfo {
+  destination: string;
+  gateway?: string;
+  device?: string;
+  protocol?: string;
+  metric?: number;
+}
+
+export interface ListeningPortInfo {
+  protocol: string;
+  bindAddr: string;
+  port: number;
+  process?: string;
+  pid?: number;
+  isDocker?: boolean;
+  container?: string;
+  exposure: 'loopback' | 'protected' | 'public' | 'docker_bypass' | string;
+  firewallRef: string;
+  riskLevel: 'ok' | 'warn' | 'danger' | string;
+  riskReason?: string;
+}
+
+export interface DockerPortMapping {
+  containerId: string;
+  containerName: string;
+  image: string;
+  hostIp: string;
+  hostPort: number;
+  containerPort: number;
+  protocol: string;
+  publicBypass: boolean;
+}
+
+export interface TopConnectionPeer {
+  remoteIp: string;
+  count: number;
+  ports: number[];
+}
+
+export interface FirewalldZone {
+  name: string;
+  active: boolean;
+  default: boolean;
+  target: string;
+  interfaces: string[];
+  sources: string[];
+  services: string[];
+  ports: string[];
+  forwardPorts: string[];
+  richRules: string[];
+  masquerade: boolean;
+  permanentDiff?: boolean;
+}
+
+export interface IPTablesRule {
+  index: number;
+  table: string;
+  chain: string;
+  packets: number;
+  bytes: number;
+  target: string;
+  protocol: string;
+  inIface?: string;
+  outIface?: string;
+  source: string;
+  dest: string;
+  dport?: string;
+  sport?: string;
+  state?: string;
+  comment?: string;
+  extra?: string;
+  rawSpec: string;
+}
+
+export interface IPTablesChain {
+  table: string;
+  name: string;
+  policy?: string;
+  packets: number;
+  bytes: number;
+  isDockerManaged?: boolean;
+  managedBy?: 'docker' | 'k8s' | 'cni' | '' | string;
+  rules: IPTablesRule[];
+}
+
+export interface NFTablesRule {
+  handle: number;
+  family: string;
+  table: string;
+  chain: string;
+  action: string;
+  protocol: string;
+  source: string;
+  dest: string;
+  dport?: string;
+  inIface?: string;
+  outIface?: string;
+  state?: string;
+  comment?: string;
+  packets: number;
+  bytes: number;
+  rawExpr: string;
+}
+
+export interface NFTablesChain {
+  family: string;
+  table: string;
+  name: string;
+  type?: string;
+  hook?: string;
+  priority?: string;
+  policy?: string;
+  rules: NFTablesRule[];
+}
+
+export interface NFTablesSet {
+  name: string;
+  type?: string;
+  elements: string[];
+}
+
+export interface NFTablesTable {
+  family: string;
+  name: string;
+  managedBy?: 'firewalld' | 'k8s' | 'cni' | 'docker' | '' | string;
+  chains: NFTablesChain[];
+  sets: NFTablesSet[];
+}
+
+export interface PendingConfirmState {
+  token: string;
+  snapshotId?: string;
+  expiresAt: string;
+  secondsLeft: number;
+}
+
+export interface FirewallState {
+  hostId: string;
+  hostName: string;
+  sshPort: number;
+  primaryEngine: 'firewalld' | 'nftables' | 'iptables' | 'none' | string;
+  firewalldActive: boolean;
+  firewalldBackend?: string;
+  nftablesAvailable: boolean;
+  nftablesActive: boolean;
+  iptablesAvailable: boolean;
+  iptablesVariant?: string;
+  ufwActive: boolean;
+  dockerRunning: boolean;
+  dockerPersistUnit: boolean;
+  k8sDetected: boolean;
+  zones: FirewalldZone[];
+  nftablesTables: NFTablesTable[];
+  iptablesChains: IPTablesChain[];
+  dockerPorts: DockerPortMapping[];
+  dockerUserRules: IPTablesRule[];
+  rawIptablesSave?: string;
+  rawFirewalldText?: string;
+  rawNftablesRuleset?: string;
+  configHash: string;
+  activeVersion: number;
+  activeSnapshotId?: string;
+  drifted: boolean;
+  pendingConfirm?: PendingConfirmState | null;
+  collectedAt: string;
+  warnings?: string[];
+}
+
+export interface NetworkOverview {
+  hostId: string;
+  hostName: string;
+  interfaces: NetInterfaceInfo[];
+  routes: NetRouteInfo[];
+  listeningPorts: ListeningPortInfo[];
+  dockerPorts: DockerPortMapping[];
+  topPeers: TopConnectionPeer[];
+  firewall: FirewallState;
+  collectedAt: string;
+}
+
+export interface FirewallSnapshot {
+  id: string;
+  hostId: string;
+  version: number;
+  label: string;
+  note?: string;
+  engine: string;
+  hasDocker: boolean;
+  isActive: boolean;
+  configHash: string;
+  rawBackup: string;
+  parsedJson?: string;
+  dockerUserJson?: string;
+  source: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface FirewallDiffItem {
+  section: string;
+  changeType: 'added' | 'removed' | 'modified' | string;
+  rule: string;
+}
+
+export interface FirewallDiffResult {
+  fromLabel: string;
+  toLabel: string;
+  identical: boolean;
+  added: number;
+  removed: number;
+  items: FirewallDiffItem[];
+  fromRaw: string;
+  toRaw: string;
+}
+
+export interface PacketSimStep {
+  stage: string;
+  matched: boolean;
+  rule?: string;
+  action: string;
+  detail: string;
+}
+
+export interface PacketSimResult {
+  finalAction: string;
+  matchedRule: string;
+  pathType: string;
+  summary: string;
+  steps: PacketSimStep[];
+}
+
+export interface ConnectivityCell {
+  fromHostId: string;
+  fromHostName: string;
+  toHostId: string;
+  toHostName: string;
+  toAddr: string;
+  port: number;
+  reachable: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface ConnectivityMatrixResult {
+  port: number;
+  cells: ConnectivityCell[];
+}
+
+

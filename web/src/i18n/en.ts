@@ -12,6 +12,7 @@ export const enUS: Record<TranslationKey, string> = {
   'nav.terminal': 'Sync Web Terminal',
   'nav.files': 'Files & Sync Upload',
   'nav.monitor': 'Cluster Monitor',
+  'nav.network': 'Network & Firewall',
   'nav.tasks': 'Batch Tasks & Playbooks',
   'nav.audit': 'Audit & Security',
   'nav.nodesOnline': 'Nodes Online',
