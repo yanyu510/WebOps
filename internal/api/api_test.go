@@ -520,3 +520,104 @@ func TestSecurityHardening(t *testing.T) {
 		t.Fatalf("11th login attempt expected 429 Too Many Requests, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func doJSONWithLang(t *testing.T, h http.Handler, method, path, token, acceptLang string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	if acceptLang != "" {
+		req.Header.Set("Accept-Language", acceptLang)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestBackendI18nFollowsLanguageHeader(t *testing.T) {
+	_, router := setupTestServer(t)
+
+	// Unauthenticated error switches between zh-CN and en
+	rrZH := doJSONWithLang(t, router, http.MethodGet, "/api/hosts", "", "zh-CN", nil)
+	if rrZH.Code != http.StatusUnauthorized || !bytes.Contains(rrZH.Body.Bytes(), []byte("缺少认证令牌")) {
+		t.Fatalf("expected zh missing token error, got %d: %s", rrZH.Code, rrZH.Body.String())
+	}
+	rrEN := doJSONWithLang(t, router, http.MethodGet, "/api/hosts", "", "en", nil)
+	if rrEN.Code != http.StatusUnauthorized || !bytes.Contains(rrEN.Body.Bytes(), []byte("Missing authorization token")) {
+		t.Fatalf("expected en missing token error, got %d: %s", rrEN.Code, rrEN.Body.String())
+	}
+
+	// Setup with Accept-Language: en creates English default cluster name
+	rr := doJSONWithLang(t, router, http.MethodPost, "/api/setup/init", "", "en", map[string]any{
+		"username": "admin",
+		"password": "adminPassword123",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var initResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &initResp)
+
+	rr = doJSONWithLang(t, router, http.MethodGet, "/api/clusters", initResp.Token, "en", nil)
+	if !bytes.Contains(rr.Body.Bytes(), []byte("Default Cluster")) {
+		t.Fatalf("expected English default cluster name, got: %s", rr.Body.String())
+	}
+
+	// Login failure follows Accept-Language
+	rr = doJSONWithLang(t, router, http.MethodPost, "/api/auth/login", "", "en-US,en;q=0.9", map[string]any{
+		"username": "admin",
+		"password": "wrong",
+	})
+	if rr.Code != http.StatusUnauthorized || !bytes.Contains(rr.Body.Bytes(), []byte("Invalid username or password")) {
+		t.Fatalf("expected en login error, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONWithLang(t, router, http.MethodPost, "/api/auth/login", "", "zh-CN", map[string]any{
+		"username": "admin",
+		"password": "wrong",
+	})
+	if rr.Code != http.StatusUnauthorized || !bytes.Contains(rr.Body.Bytes(), []byte("用户名或密码错误")) {
+		t.Fatalf("expected zh login error, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Built-in playbooks dynamically follow Accept-Language / ?lang=
+	rr = doJSONWithLang(t, router, http.MethodGet, "/api/playbooks", initResp.Token, "en", nil)
+	var enPbs []model.Playbook
+	_ = json.Unmarshal(rr.Body.Bytes(), &enPbs)
+	if rr.Code != http.StatusOK || len(enPbs) == 0 || enPbs[0].Name != "System Health & Environment Inspection" {
+		t.Fatalf("expected English built-in playbooks, got %d: %+v", rr.Code, enPbs)
+	}
+	rr = doJSONWithLang(t, router, http.MethodGet, "/api/playbooks", initResp.Token, "zh-CN", nil)
+	var zhPbs []model.Playbook
+	_ = json.Unmarshal(rr.Body.Bytes(), &zhPbs)
+	if rr.Code != http.StatusOK || len(zhPbs) == 0 || zhPbs[0].Name != "系统健康与环境巡检" {
+		t.Fatalf("expected Chinese built-in playbooks, got %d: %+v", rr.Code, zhPbs)
+	}
+
+	// Host validation error follows Accept-Language
+	badHost := map[string]any{
+		"name":     "bad",
+		"host":     "10.0.0.1",
+		"port":     70000,
+		"username": "root",
+		"authType": "password",
+		"password": "pw",
+	}
+	rr = doJSONWithLang(t, router, http.MethodPost, "/api/hosts", initResp.Token, "en", badHost)
+	if rr.Code != http.StatusBadRequest || !bytes.Contains(rr.Body.Bytes(), []byte("SSH port must be between 1 and 65535")) {
+		t.Fatalf("expected en port error, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSONWithLang(t, router, http.MethodPost, "/api/hosts", initResp.Token, "zh-CN", badHost)
+	if rr.Code != http.StatusBadRequest || !bytes.Contains(rr.Body.Bytes(), []byte("SSH 端口必须在 1 到 65535 之间")) {
+		t.Fatalf("expected zh port error, got %d: %s", rr.Code, rr.Body.String())
+	}
+}

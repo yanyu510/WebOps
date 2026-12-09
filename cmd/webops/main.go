@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -83,6 +84,7 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Router(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ErrorLog:          log.New(&tlsNoiseFilterWriter{dst: os.Stderr}, "", log.LstdFlags),
 	}
 
 	var certFile, keyFile string
@@ -130,4 +132,23 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+}
+
+// tlsNoiseFilterWriter suppresses expected self-signed TLS handshake noise from browsers
+// (e.g. preconnect/favicon/WebSocket probes that reject an untrusted self-signed cert)
+// while preserving all other HTTP server errors.
+type tlsNoiseFilterWriter struct {
+	dst *os.File
+}
+
+func (w *tlsNoiseFilterWriter) Write(p []byte) (int, error) {
+	msg := string(p)
+	if strings.Contains(msg, "http: TLS handshake error") &&
+		(strings.Contains(msg, "tls: unknown certificate") ||
+			strings.Contains(msg, "tls: bad certificate") ||
+			strings.Contains(msg, "tls: certificate unknown") ||
+			strings.Contains(msg, "EOF")) {
+		return len(p), nil
+	}
+	return w.dst.Write(p)
 }

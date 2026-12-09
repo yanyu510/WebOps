@@ -32,7 +32,7 @@ export const TasksPage: React.FC = () => {
     pendingPlaybook,
     setPendingPlaybook,
   } = useAppStore();
-  const { L } = useI18n();
+  const { locale, L } = useI18n();
 
   const [playbooks, setPlaybooks] = useState<Playbook[]>([]);
   const [selectedPlaybook, setSelectedPlaybook] = useState<Playbook | null>(null);
@@ -58,13 +58,17 @@ export const TasksPage: React.FC = () => {
       api.get<Playbook[]>('/api/playbooks'),
       api.get<TaskRun[]>('/api/tasks'),
     ]);
-    setPlaybooks(pbs || []);
+    const list = pbs || [];
+    setPlaybooks(list);
+    setSelectedPlaybook((prev) =>
+      prev ? list.find((p) => p.id === prev.id) || prev : null
+    );
     setTasks(tks || []);
   };
 
   useEffect(() => {
     void loadData();
-  }, []);
+  }, [locale]);
 
   useEffect(() => {
     if (preselectedHostIds.length > 0) {

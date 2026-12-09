@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"webops/internal/crypto"
+	"webops/internal/i18n"
 	"webops/internal/model"
 	"webops/internal/sshmgr"
 )
@@ -100,7 +101,7 @@ func (s *Server) handleListHosts(c *gin.Context) {
 func (s *Server) handleGetHost(c *gin.Context) {
 	h, err := s.store.GetHost(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	c.JSON(http.StatusOK, h)
@@ -118,34 +119,34 @@ type hostUpsertReq struct {
 	Tags      []string `json:"tags"`
 }
 
-func validateHostInput(host, username string, port int) error {
+func validateHostInput(lang, host, username string, port int) error {
 	host = strings.TrimSpace(host)
 	username = strings.TrimSpace(username)
 	if host == "" || len(host) > 253 {
-		return fmt.Errorf("invalid host address")
+		return fmt.Errorf("%s", i18n.T(lang, "host.invalid_addr"))
 	}
 	if strings.HasPrefix(host, "-") {
-		return fmt.Errorf("host address cannot start with '-'")
+		return fmt.Errorf("%s", i18n.T(lang, "host.addr_leading_dash"))
 	}
 	// Accept valid IPv4/IPv6 (with optional brackets) or strict DNS hostname characters.
 	unbracketed := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
 	if net.ParseIP(unbracketed) == nil {
 		for _, r := range host {
 			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_') {
-				return fmt.Errorf("invalid character in host address")
+				return fmt.Errorf("%s", i18n.T(lang, "host.addr_invalid_char"))
 			}
 		}
 	}
 	if username == "" || len(username) > 64 || strings.HasPrefix(username, "-") {
-		return fmt.Errorf("invalid SSH username")
+		return fmt.Errorf("%s", i18n.T(lang, "host.invalid_username"))
 	}
 	for _, r := range username {
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_') {
-			return fmt.Errorf("invalid character in SSH username")
+			return fmt.Errorf("%s", i18n.T(lang, "host.username_invalid_char"))
 		}
 	}
 	if port < 1 || port > 65535 {
-		return fmt.Errorf("SSH port must be between 1 and 65535")
+		return fmt.Errorf("%s", i18n.T(lang, "host.invalid_port"))
 	}
 	return nil
 }
@@ -162,7 +163,7 @@ func (s *Server) handleCreateHost(c *gin.Context) {
 	if req.Username == "" {
 		req.Username = "root"
 	}
-	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+	if err := validateHostInput(reqLang(c), req.Host, req.Username, req.Port); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -206,7 +207,7 @@ func (s *Server) handleCreateHost(c *gin.Context) {
 func (s *Server) handleUpdateHost(c *gin.Context) {
 	existing, err := s.store.GetHost(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req hostUpsertReq
@@ -220,7 +221,7 @@ func (s *Server) handleUpdateHost(c *gin.Context) {
 	if req.Username == "" {
 		req.Username = "root"
 	}
-	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+	if err := validateHostInput(reqLang(c), req.Host, req.Username, req.Port); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -356,7 +357,7 @@ func (s *Server) handleBatchImportHosts(c *gin.Context) {
 			}
 		}
 
-		if err := validateHostInput(hostAddr, user, port); err != nil {
+		if err := validateHostInput(reqLang(c), hostAddr, user, port); err != nil {
 			errs = append(errs, fmt.Sprintf("line %d (%s): %v", lineNo+1, hostAddr, err))
 			continue
 		}
@@ -395,7 +396,7 @@ func (s *Server) handleBatchImportHosts(c *gin.Context) {
 	if len(created) > 0 {
 		s.monitor.TriggerNow()
 	}
-	s.recordAudit(c, "host.batch_import", "host", fmt.Sprintf("导入 %d 台主机", len(created)), gin.H{"errors": errs}, "success")
+	s.recordAudit(c, "host.batch_import", "host", tr(c, "host.batch_import_summary", len(created)), gin.H{"errors": errs}, "success")
 	c.JSON(http.StatusOK, gin.H{
 		"created": created,
 		"errors":  errs,
@@ -405,7 +406,7 @@ func (s *Server) handleBatchImportHosts(c *gin.Context) {
 func (s *Server) handleTestHost(c *gin.Context) {
 	h, err := s.store.GetHost(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	res := s.sshMgr.TestConnection(c.Request.Context(), h)
@@ -432,7 +433,7 @@ func (s *Server) handleTestAdHocHost(c *gin.Context) {
 	if strings.TrimSpace(req.Username) == "" {
 		req.Username = "root"
 	}
-	if err := validateHostInput(req.Host, req.Username, req.Port); err != nil {
+	if err := validateHostInput(reqLang(c), req.Host, req.Username, req.Port); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -489,7 +490,7 @@ func (s *Server) handleTrustHostKey(c *gin.Context) {
 func (s *Server) handleListServices(c *gin.Context) {
 	h, err := s.store.GetHost(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	svcs, err := s.sshMgr.ListSystemdServices(c.Request.Context(), h)
@@ -503,7 +504,7 @@ func (s *Server) handleListServices(c *gin.Context) {
 func (s *Server) handleControlService(c *gin.Context) {
 	h, err := s.store.GetHost(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	svcName := c.Param("name")
@@ -630,7 +631,7 @@ func (s *Server) handleDeleteSSHKey(c *gin.Context) {
 func (s *Server) handleDistributeSSHKey(c *gin.Context) {
 	key, err := s.store.GetSSHKey(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "SSH key not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "sshkey.not_found")})
 		return
 	}
 	var req struct {
@@ -643,7 +644,7 @@ func (s *Server) handleDistributeSSHKey(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(req.HostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no valid hosts selected"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "host.no_valid_selected")})
 		return
 	}
 	results := s.sshMgr.DistributePublicKey(c.Request.Context(), key, hosts, req.SwitchHostAuth)
@@ -664,7 +665,7 @@ func (s *Server) handleClusterMesh(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(req.HostIDs)
 	if err != nil || len(hosts) < 2 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择 2 台主机配置集群互信"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "sshkey.mesh_min_hosts")})
 		return
 	}
 	res, err := s.sshMgr.SetupClusterMesh(c.Request.Context(), hosts, sshmgr.ClusterMeshOptions{

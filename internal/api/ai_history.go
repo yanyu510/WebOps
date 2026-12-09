@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"webops/internal/ai"
+	"webops/internal/i18n"
 	"webops/internal/model"
 )
 
@@ -88,7 +89,7 @@ func (s *Server) handleAddTerminalHistory(c *gin.Context) {
 	}
 	cmd := strings.TrimSpace(req.Command)
 	if cmd == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "empty command"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "terminal.empty_command")})
 		return
 	}
 	item, err := s.store.AddTerminalHistory(req.HostID, req.HostName, cmd)
@@ -102,7 +103,7 @@ func (s *Server) handleAddTerminalHistory(c *gin.Context) {
 func (s *Server) handleDeleteTerminalHistory(c *gin.Context) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "terminal.invalid_id")})
 		return
 	}
 	if err := s.store.DeleteTerminalHistory(id); err != nil {
@@ -124,12 +125,9 @@ func (s *Server) handleClearTerminalHistory(c *gin.Context) {
 
 func requestLang(c *gin.Context, explicit string) string {
 	if strings.TrimSpace(explicit) != "" {
-		return explicit
+		return i18n.Normalize(explicit)
 	}
-	if q := strings.TrimSpace(c.Query("lang")); q != "" {
-		return q
-	}
-	return c.GetHeader("Accept-Language")
+	return reqLang(c)
 }
 
 func (s *Server) handleAIStatus(c *gin.Context) {
@@ -146,7 +144,7 @@ func (s *Server) handleUpdateAIConfig(c *gin.Context) {
 	if raw := strings.TrimSpace(cfg.BaseURL); raw != "" {
 		u, err := url.Parse(raw)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "baseUrl must be a valid http:// or https:// URL"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "ai.invalid_base_url")})
 			return
 		}
 		cfg.BaseURL = raw

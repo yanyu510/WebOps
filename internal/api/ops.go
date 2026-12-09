@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"webops/internal/i18n"
 	"webops/internal/model"
 	"webops/internal/sshmgr"
 )
@@ -26,7 +27,7 @@ import (
 func (s *Server) handleTerminalWS(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	cols, _ := strconv.Atoi(c.DefaultQuery("cols", "100"))
@@ -47,7 +48,7 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 func (s *Server) handleListFiles(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	curPath, entries, err := s.sshMgr.ListDir(c.Request.Context(), host, c.Query("path"))
@@ -64,12 +65,12 @@ func (s *Server) handleListFiles(c *gin.Context) {
 func (s *Server) handleReadFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	filePath := c.Query("path")
 	if filePath == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.path_required")})
 		return
 	}
 	content, err := s.sshMgr.ReadTextFile(c.Request.Context(), host, filePath, 2*1024*1024)
@@ -83,7 +84,7 @@ func (s *Server) handleReadFile(c *gin.Context) {
 func (s *Server) handleWriteFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req struct {
@@ -126,12 +127,12 @@ func setAttachmentHeader(c *gin.Context, filename string) {
 func (s *Server) handleDownloadFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	filePath := strings.TrimSpace(c.Query("path"))
 	if filePath == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "path is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.path_required")})
 		return
 	}
 
@@ -167,7 +168,7 @@ func (s *Server) handleDownloadFile(c *gin.Context) {
 func (s *Server) handleDownloadArchive(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req struct {
@@ -179,7 +180,7 @@ func (s *Server) handleDownloadArchive(c *gin.Context) {
 		return
 	}
 	if len(req.Paths) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one path is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.paths_required")})
 		return
 	}
 
@@ -215,12 +216,12 @@ func (s *Server) handleMultiHostDownload(c *gin.Context) {
 	}
 	req.RemotePath = strings.TrimSpace(req.RemotePath)
 	if req.RemotePath == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "remotePath is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.remote_path_required")})
 		return
 	}
 	hosts, err := s.store.GetHostsByIDs(req.HostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no valid hosts found"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "host.no_valid_selected")})
 		return
 	}
 
@@ -240,7 +241,7 @@ func (s *Server) handleMultiHostDownload(c *gin.Context) {
 func (s *Server) handleUploadSingleFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	targetDir := c.PostForm("path")
@@ -254,7 +255,7 @@ func (s *Server) handleUploadSingleFile(c *gin.Context) {
 		files = form.File["file"]
 	}
 	if len(files) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no file provided"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.no_file_provided")})
 		return
 	}
 	uploaded := make([]string, 0, len(files))
@@ -279,7 +280,7 @@ func (s *Server) handleUploadSingleFile(c *gin.Context) {
 func (s *Server) handleMkdir(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req struct {
@@ -299,7 +300,7 @@ func (s *Server) handleMkdir(c *gin.Context) {
 func (s *Server) handleRenameFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req struct {
@@ -320,12 +321,12 @@ func (s *Server) handleRenameFile(c *gin.Context) {
 func (s *Server) handleRemoveFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	target := c.Query("path")
 	if target == "" || target == "/" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid path"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.invalid_path")})
 		return
 	}
 	if err := s.sshMgr.Remove(c.Request.Context(), host, target); err != nil {
@@ -339,7 +340,7 @@ func (s *Server) handleRemoveFile(c *gin.Context) {
 func (s *Server) handleChmodFile(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "host not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
 	var req struct {
@@ -403,11 +404,11 @@ func (s *Server) handleInitResumableTransfer(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(req.HostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one valid target host is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "host.select_at_least_one")})
 		return
 	}
 	if len(req.Files) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one file is required"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.min_one_file")})
 		return
 	}
 
@@ -521,26 +522,26 @@ func (s *Server) handleInitResumableTransfer(c *gin.Context) {
 func (s *Server) handleUploadTransferChunk(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	if job.Status == "stopped" {
-		c.JSON(http.StatusConflict, gin.H{"error": "transfer job has been stopped"})
+		c.JSON(http.StatusConflict, gin.H{"error": tr(c, "transfer.stopped")})
 		return
 	}
 	if job.Status == "paused" {
-		c.JSON(http.StatusConflict, gin.H{"error": "transfer job is paused"})
+		c.JSON(http.StatusConflict, gin.H{"error": tr(c, "transfer.paused")})
 		return
 	}
 
 	fileIndex, err := strconv.Atoi(c.DefaultQuery("fileIndex", "0"))
 	if err != nil || fileIndex < 0 || fileIndex >= len(job.Files) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid fileIndex"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.invalid_file_index")})
 		return
 	}
 	offset, err := strconv.ParseInt(c.DefaultQuery("offset", "0"), 10, 64)
 	if err != nil || offset < 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid offset"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.invalid_offset")})
 		return
 	}
 
@@ -631,7 +632,7 @@ func (s *Server) syncJobStagingProgress(job *model.TransferJob) bool {
 func (s *Server) handleGetTransferUploadState(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	complete := s.syncJobStagingProgress(job)
@@ -646,7 +647,7 @@ func (s *Server) handleGetTransferUploadState(c *gin.Context) {
 func (s *Server) handleStartTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	if s.sshMgr.IsTransferActive(job.ID) {
@@ -654,7 +655,7 @@ func (s *Server) handleStartTransfer(c *gin.Context) {
 		return
 	}
 	if !s.syncJobStagingProgress(job) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "staged files are incomplete, continue uploading remaining chunks first"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.staging_incomplete")})
 		return
 	}
 	_ = s.store.UpdateTransferJobFiles(job.ID, job.Files, job.UploadedBytes)
@@ -667,7 +668,7 @@ func (s *Server) handleStartTransfer(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(hostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no pending target hosts to distribute"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.no_pending_hosts")})
 		return
 	}
 
@@ -680,7 +681,7 @@ func (s *Server) handleStartTransfer(c *gin.Context) {
 func (s *Server) handlePauseTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	wasActive := s.sshMgr.PauseTransfer(job.ID)
@@ -703,7 +704,7 @@ func (s *Server) handlePauseTransfer(c *gin.Context) {
 func (s *Server) handleResumeTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	if s.sshMgr.IsTransferActive(job.ID) {
@@ -748,7 +749,7 @@ func (s *Server) handleResumeTransfer(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(pendingIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no resumable target hosts found"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.no_resumable_hosts")})
 		return
 	}
 
@@ -762,7 +763,7 @@ func (s *Server) handleResumeTransfer(c *gin.Context) {
 func (s *Server) handleStopTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	wasActive := s.sshMgr.StopTransfer(job.ID)
@@ -788,7 +789,7 @@ func (s *Server) handleStopTransfer(c *gin.Context) {
 func (s *Server) handleDeleteTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	_ = s.sshMgr.StopTransfer(job.ID)
@@ -818,13 +819,13 @@ func (s *Server) handleMultiHostUpload(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(hostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择一台目标主机"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "host.select_at_least_one")})
 		return
 	}
 
 	fileHeaders := form.File["files"]
 	if len(fileHeaders) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择一个上传文件"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.min_one_file")})
 		return
 	}
 
@@ -955,7 +956,7 @@ func (s *Server) handleListTransfers(c *gin.Context) {
 func (s *Server) handleGetTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	c.JSON(http.StatusOK, job)
@@ -964,11 +965,11 @@ func (s *Server) handleGetTransfer(c *gin.Context) {
 func (s *Server) handleRetryTransfer(c *gin.Context) {
 	job, err := s.store.GetTransferJob(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "transfer job not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "transfer.not_found")})
 		return
 	}
 	if job.StagingDir == "" || !s.syncJobStagingProgress(job) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "staging files expired or incomplete, please re-upload"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.staging_expired")})
 		return
 	}
 	failedIDs := make([]string, 0)
@@ -978,7 +979,7 @@ func (s *Server) handleRetryTransfer(c *gin.Context) {
 		}
 	}
 	if len(failedIDs) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "no unfinished hosts to retry"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "transfer.no_retry_hosts")})
 		return
 	}
 	hosts, err := s.store.GetHostsByIDs(failedIDs)
@@ -1114,6 +1115,15 @@ func (s *Server) handleListPlaybooks(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	lang := reqLang(c)
+	for _, pb := range list {
+		if pb.IsBuiltin {
+			if name, desc, ok := i18n.BuiltinPlaybookText(lang, pb.ID); ok {
+				pb.Name = name
+				pb.Description = desc
+			}
+		}
+	}
 	c.JSON(http.StatusOK, list)
 }
 
@@ -1174,7 +1184,7 @@ func (s *Server) handleUpdatePlaybook(c *gin.Context) {
 
 func (s *Server) handleDeletePlaybook(c *gin.Context) {
 	if err := s.store.DeletePlaybook(c.Param("id")); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "cannot delete builtin or missing playbook"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "playbook.cannot_delete")})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -1196,7 +1206,7 @@ func (s *Server) handleExecTask(c *gin.Context) {
 	}
 	hosts, err := s.store.GetHostsByIDs(req.HostIDs)
 	if err != nil || len(hosts) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请至少选择一台目标主机"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "host.select_at_least_one")})
 		return
 	}
 	name := strings.TrimSpace(req.Name)
@@ -1255,7 +1265,7 @@ func (s *Server) handleListTasks(c *gin.Context) {
 func (s *Server) handleGetTask(c *gin.Context) {
 	task, err := s.store.GetTaskRun(c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "task.not_found")})
 		return
 	}
 	c.JSON(http.StatusOK, task)
@@ -1264,7 +1274,7 @@ func (s *Server) handleGetTask(c *gin.Context) {
 func (s *Server) handleDeleteTask(c *gin.Context) {
 	id := c.Param("id")
 	if err := s.store.DeleteTaskRun(id); err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "task not found"})
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "task.not_found")})
 		return
 	}
 	s.recordAudit(c, "task.delete", "task", id, nil, "success")
@@ -1277,7 +1287,7 @@ func (s *Server) handleClearTasks(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.recordAudit(c, "task.clear", "task", fmt.Sprintf("清空 %d 条执行记录", deleted), nil, "success")
+	s.recordAudit(c, "task.clear", "task", tr(c, "task.clear_summary", deleted), nil, "success")
 	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": deleted})
 }
 

@@ -31,7 +31,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 		return
 	}
 	if n > 0 {
-		c.JSON(http.StatusConflict, gin.H{"error": "WebOps is already initialized"})
+		c.JSON(http.StatusConflict, gin.H{"error": tr(c, "auth.already_initialized")})
 		return
 	}
 
@@ -47,7 +47,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	if len(req.Username) < 2 || len(req.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username must be >= 2 chars and password >= 6 chars"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.setup_credentials_len")})
 		return
 	}
 
@@ -70,12 +70,12 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 
 	clusterName := strings.TrimSpace(req.DefaultClusterName)
 	if clusterName == "" {
-		clusterName = "默认集群"
+		clusterName = tr(c, "setup.default_cluster_name")
 	}
 	_ = s.store.CreateCluster(&model.Cluster{
 		ID:          uuid.NewString(),
 		Name:        clusterName,
-		Description: "默认服务器分组",
+		Description: tr(c, "setup.default_cluster_desc"),
 		Tags:        []string{"default"},
 		CreatedAt:   time.Now().UTC(),
 	})
@@ -111,7 +111,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 		Username:      user.Username,
 		Action:        "system.setup",
 		TargetType:    "system",
-		TargetSummary: "初始化 WebOps 控制节点",
+		TargetSummary: tr(c, "setup.audit_summary"),
 		ClientIP:      c.ClientIP(),
 		Status:        "success",
 		CreatedAt:     time.Now().UTC(),
@@ -127,7 +127,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 func (s *Server) handleLogin(c *gin.Context) {
 	clientIP := c.ClientIP()
 	if s.loginLimiter != nil && !s.loginLimiter.Allow(clientIP) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "登录失败次数过多，请 5 分钟后再试"})
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
 		return
 	}
 	var req struct {
@@ -152,7 +152,7 @@ func (s *Server) handleLogin(c *gin.Context) {
 			Status:        "failed",
 			CreatedAt:     time.Now().UTC(),
 		})
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "用户名或密码错误"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_credentials")})
 		return
 	}
 	if s.loginLimiter != nil {
@@ -185,7 +185,7 @@ func (s *Server) handleLogin(c *gin.Context) {
 func (s *Server) handleMe(c *gin.Context) {
 	u, err := s.store.GetUserByID(c.GetString("userId"))
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "user not found"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.user_not_found")})
 		return
 	}
 	c.JSON(http.StatusOK, u)
@@ -201,12 +201,12 @@ func (s *Server) handleChangePassword(c *gin.Context) {
 		return
 	}
 	if len(req.NewPassword) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "新密码长度不能少于 6 位"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.new_password_short")})
 		return
 	}
 	u, err := s.store.GetUserByID(c.GetString("userId"))
 	if err != nil || !crypto.CheckPassword(u.PasswordHash, req.OldPassword) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "原密码不正确"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
 		return
 	}
 	hash, err := crypto.HashPassword(req.NewPassword)
@@ -233,7 +233,7 @@ func (s *Server) handleListUsers(c *gin.Context) {
 
 func (s *Server) handleCreateUser(c *gin.Context) {
 	if c.GetString("role") != "admin" {
-		c.JSON(http.StatusForbidden, gin.H{"error": "仅管理员可创建用户"})
+		c.JSON(http.StatusForbidden, gin.H{"error": tr(c, "auth.admin_only_user")})
 		return
 	}
 	var req struct {
@@ -251,11 +251,11 @@ func (s *Server) handleCreateUser(c *gin.Context) {
 	switch req.Role {
 	case "admin", "operator", "viewer":
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid role: must be admin, operator, or viewer"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.invalid_role")})
 		return
 	}
 	if len(req.Password) < 6 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "密码长度不能少于 6 位"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.password_short")})
 		return
 	}
 	hash, err := crypto.HashPassword(req.Password)

@@ -18,6 +18,7 @@ import (
 	"webops/internal/crypto"
 	"webops/internal/db"
 	"webops/internal/embed"
+	"webops/internal/i18n"
 	"webops/internal/model"
 	"webops/internal/monitor"
 	"webops/internal/sshmgr"
@@ -156,6 +157,7 @@ func (s *Server) Router() *gin.Engine {
 	r.Use(gin.Recovery())
 	r.Use(securityHeadersMiddleware())
 	r.Use(s.corsMiddleware())
+	r.Use(localeMiddleware())
 	// Allow large file uploads (streamed to disk)
 	r.MaxMultipartMemory = 32 << 20 // 32MB in memory, rest spills to temp files
 
@@ -284,7 +286,7 @@ func (s *Server) Router() *gin.Engine {
 			r.NoRoute(func(c *gin.Context) {
 				reqPath := c.Request.URL.Path
 				if strings.HasPrefix(reqPath, "/api/") {
-					c.JSON(http.StatusNotFound, gin.H{"error": "API endpoint not found"})
+					c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "api.not_found")})
 					return
 				}
 				clean := strings.TrimPrefix(reqPath, "/")
@@ -337,6 +339,32 @@ func (s *Server) corsMiddleware() gin.HandlerFunc {
 	}
 }
 
+func localeMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		raw := strings.TrimSpace(c.Query("lang"))
+		if raw == "" {
+			raw = c.GetHeader("Accept-Language")
+		}
+		c.Set("lang", i18n.Normalize(raw))
+		c.Next()
+	}
+}
+
+func reqLang(c *gin.Context) string {
+	if v := c.GetString("lang"); v != "" {
+		return v
+	}
+	raw := strings.TrimSpace(c.Query("lang"))
+	if raw == "" {
+		raw = c.GetHeader("Accept-Language")
+	}
+	return i18n.Normalize(raw)
+}
+
+func tr(c *gin.Context, key string, args ...any) string {
+	return i18n.T(reqLang(c), key, args...)
+}
+
 func requireRole(allowed ...string) gin.HandlerFunc {
 	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, r := range allowed {
@@ -345,7 +373,7 @@ func requireRole(allowed ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		role := c.GetString("role")
 		if _, ok := allowedSet[role]; !ok {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "insufficient permissions for this operation"})
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": tr(c, "auth.forbidden")})
 			return
 		}
 		c.Next()
@@ -384,7 +412,7 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 			rawToken = c.Query("token")
 		}
 		if rawToken == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing authorization token"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.missing_token")})
 			return
 		}
 
@@ -398,7 +426,7 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
 		)
 		if err != nil || !tok.Valid {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
 			return
 		}
 

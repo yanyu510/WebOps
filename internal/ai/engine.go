@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"webops/internal/db"
+	"webops/internal/i18n"
 )
 
 const (
@@ -201,8 +202,7 @@ func (e *Engine) SaveConfig(cfg Config) error {
 }
 
 func isEnglish(lang string) bool {
-	l := strings.ToLower(strings.TrimSpace(lang))
-	return strings.HasPrefix(l, "en")
+	return i18n.IsEnglish(lang)
 }
 
 func recommendedModelsForLang(lang string) []RecommendedModel {
