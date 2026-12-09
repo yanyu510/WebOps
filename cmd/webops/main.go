@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,6 +20,12 @@ import (
 	"webops/internal/sshmgr"
 )
 
+var (
+	version   = "dev"
+	commit    = "none"
+	buildTime = "unknown"
+)
+
 func main() {
 	listen := flag.String("listen", "", "HTTP/HTTPS listen address (default :8080 or WEBOPS_LISTEN)")
 	dataDir := flag.String("data-dir", "", "Data directory path (default ./data or WEBOPS_DATA_DIR)")
@@ -26,7 +33,13 @@ func main() {
 	tlsFlag := flag.Bool("tls", true, "Enable HTTPS with auto-generated self-signed certificate (default true)")
 	tlsCert := flag.String("tls-cert", "", "Custom TLS certificate file path (optional)")
 	tlsKey := flag.String("tls-key", "", "Custom TLS private key file path (optional)")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("webops %s (commit: %s, built: %s)\n", version, commit, buildTime)
+		return
+	}
 
 	cfg, err := config.Load(*listen, *dataDir, *devMode)
 	if err != nil {
@@ -97,12 +110,12 @@ func main() {
 			displayAddr = "localhost" + displayAddr
 		}
 		if cfg.TLSEnabled {
-			log.Printf("WebOps control plane listening on https://%s (TLS cert: %s, data: %s)", displayAddr, certFile, cfg.DataDir)
+			log.Printf("WebOps %s control plane listening on https://%s (TLS cert: %s, data: %s)", version, displayAddr, certFile, cfg.DataDir)
 			if err := httpServer.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 				log.Fatalf("listen tls: %v", err)
 			}
 		} else {
-			log.Printf("WebOps control plane listening on http://%s (TLS disabled, data: %s)", displayAddr, cfg.DataDir)
+			log.Printf("WebOps %s control plane listening on http://%s (TLS disabled, data: %s)", version, displayAddr, cfg.DataDir)
 			if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Fatalf("listen: %v", err)
 			}

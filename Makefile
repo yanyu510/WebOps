@@ -1,7 +1,10 @@
 .PHONY: all build build-web build-go build-linux build-linux-go build-macos build-macos-go build-all test clean dev-backend dev-frontend test-cluster-up test-cluster-down
 
 BINARY := bin/webops
-LDFLAGS := -s -w
+VERSION ?= dev
+COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime=$(BUILD_TIME)
 
 all: build
 
