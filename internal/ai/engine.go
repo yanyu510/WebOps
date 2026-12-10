@@ -588,19 +588,19 @@ func extractiveCompact(prevSummary string, msgs []ChatMessage, lang string) stri
 		if len(r) > 100 {
 			line = string(r[:100]) + "..."
 		}
+		prefix := "- 答: "
 		if en {
 			if m.Role == "user" {
-				b.WriteString("- Q: " + line + "\n")
+				prefix = "- Q: "
 			} else {
-				b.WriteString("- A: " + line + "\n")
+				prefix = "- A: "
 			}
-		} else {
-			if m.Role == "user" {
-				b.WriteString("- 问: " + line + "\n")
-			} else {
-				b.WriteString("- 答: " + line + "\n")
-			}
+		} else if m.Role == "user" {
+			prefix = "- 问: "
 		}
+		b.WriteString(prefix)
+		b.WriteString(line)
+		b.WriteByte('\n')
 	}
 	return truncateTail(strings.TrimSpace(b.String()), 700, lang)
 }

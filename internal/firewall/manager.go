@@ -28,12 +28,16 @@ var (
 )
 
 type pendingConfirmJob struct {
-	HostID     string
-	Token      string
-	SnapshotID string
-	RemoteDir  string
-	Engine     string
-	ExpiresAt  time.Time
+	HostID           string
+	Token            string
+	TargetSnapshotID string // non-empty when switching to an existing snapshot (moves active pointer, no duplicate copy)
+	Label            string // metadata for creating a new snapshot ONLY upon confirmation (for rule edits)
+	Note             string
+	Source           string
+	Username         string
+	RemoteDir        string
+	Engine           string
+	ExpiresAt        time.Time
 }
 
 // Manager orchestrates agentless SSH firewall inspection, visual edits,
@@ -206,7 +210,7 @@ func (m *Manager) getPending(hostID string) *model.PendingConfirmState {
 	}
 	return &model.PendingConfirmState{
 		Token:       job.Token,
-		SnapshotID:  job.SnapshotID,
+		SnapshotID:  job.TargetSnapshotID,
 		ExpiresAt:   job.ExpiresAt,
 		SecondsLeft: rem,
 	}
@@ -533,7 +537,16 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 	if err == nil && activeSnap != nil {
 		fw.ActiveVersion = activeSnap.Version
 		fw.ActiveSnapshotID = activeSnap.ID
-		fw.Drifted = activeSnap.ConfigHash != "" && activeSnap.ConfigHash != fw.ConfigHash
+		if fw.PendingConfirm != nil {
+			// Pending WebOps Commit-Confirm change is not external drift
+			fw.Drifted = false
+		} else {
+			expectedHash := activeSnap.ConfigHash
+			if activeSnap.RawBackup != "" {
+				expectedHash = ComputeConfigHash(activeSnap.RawBackup)
+			}
+			fw.Drifted = expectedHash != "" && expectedHash != fw.ConfigHash
+		}
 	} else if autoCaptureBaseline {
 		// First time inspecting this host: capture initial baseline v1 automatically
 		snaps, _ := m.store.ListFirewallSnapshots(host.ID, 1)
@@ -607,15 +620,29 @@ func (m *Manager) buildSnapshotRecord(hostID string, fw *model.FirewallState, co
 }
 
 // CaptureSnapshot creates a new versioned snapshot of the host's live firewall state.
+// If the live effective config is identical to the active snapshot and no custom label/note was given,
+// returns the existing active snapshot instead of creating a redundant duplicate.
 func (m *Manager) CaptureSnapshot(ctx context.Context, host *model.Host, label, note, source, username, lang string) (*model.FirewallSnapshot, error) {
 	fw, err := m.InspectFirewall(ctx, host, lang)
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(label) == "" {
-		label = i18n.L(lang, "手动快照", "Manual Snapshot")
+	trimmedLabel := strings.TrimSpace(label)
+	trimmedNote := strings.TrimSpace(note)
+	if activeSnap, err := m.store.GetActiveFirewallSnapshot(host.ID); err == nil && activeSnap != nil {
+		activeHash := activeSnap.ConfigHash
+		if activeSnap.RawBackup != "" {
+			activeHash = ComputeConfigHash(activeSnap.RawBackup)
+		}
+		isDefaultLabel := trimmedLabel == "" || trimmedLabel == "手动快照" || trimmedLabel == "Manual Snapshot"
+		if activeHash == fw.ConfigHash && isDefaultLabel && trimmedNote == "" {
+			return activeSnap, nil
+		}
 	}
-	snap := m.buildSnapshotRecord(host.ID, fw, combineRawBackup(fw), strings.TrimSpace(label), strings.TrimSpace(note), source, username, true)
+	if trimmedLabel == "" {
+		trimmedLabel = i18n.L(lang, "手动快照", "Manual Snapshot")
+	}
+	snap := m.buildSnapshotRecord(host.ID, fw, combineRawBackup(fw), trimmedLabel, trimmedNote, source, username, true)
 	if err := m.store.CreateFirewallSnapshot(snap); err != nil {
 		return nil, err
 	}
@@ -671,7 +698,7 @@ func (m *Manager) ApplyOperation(ctx context.Context, host *model.Host, req Appl
 		label = autoLabel
 	}
 
-	return m.executeWithCommitConfirm(ctx, host, curState, applyCmd, req.ConfirmTimeoutSec, label, req.Note, "apply", username, lang)
+	return m.executeWithCommitConfirm(ctx, host, curState, applyCmd, req.ConfirmTimeoutSec, "", label, req.Note, "apply", username, lang)
 }
 
 func buildApplyCommand(req ApplyRequest, cur *model.FirewallState, sshPort int, lang string) (cmd string, autoLabel string, err error) {
@@ -1357,6 +1384,7 @@ func (m *Manager) executeWithCommitConfirm(
 	curState *model.FirewallState,
 	applyCmd string,
 	confirmTimeoutSec int,
+	targetSnapshotID string, // non-empty when switching to an existing version (reuses it, never creates a duplicate)
 	label, note, source, username, lang string,
 ) (*ApplyResult, error) {
 	if confirmTimeoutSec < 0 {
@@ -1421,53 +1449,98 @@ echo "__WEBOPS_APPLIED__"`,
 		return nil, fmt.Errorf("apply firewall rule failed (exit %d): %s %s", exitCode, strings.TrimSpace(stderr), strings.TrimSpace(stdout))
 	}
 
-	// Re-inspect live state to verify SSH still works & capture the new version
+	// Re-inspect live state to verify SSH still works
 	newState, err := m.InspectFirewall(ctx, host, lang)
 	if err != nil {
 		return nil, fmt.Errorf("post-apply verification failed: %w", err)
 	}
 
-	isActive := confirmTimeoutSec == 0
-	snap := m.buildSnapshotRecord(host.ID, newState, combineRawBackup(newState), label, note, source, username, isActive)
-	if err := m.store.CreateFirewallSnapshot(snap); err != nil {
-		return nil, err
-	}
-
-	var pendingState *model.PendingConfirmState
+	// When Commit-Confirm is enabled, defer persisting a new snapshot (or moving active pointer)
+	// until ConfirmPending so rollback/timeout never leaves ghost or duplicate snapshots.
 	if confirmTimeoutSec > 0 {
 		expires := time.Now().UTC().Add(time.Duration(confirmTimeoutSec) * time.Second)
 		m.mu.Lock()
 		m.pending[host.ID] = &pendingConfirmJob{
-			HostID:     host.ID,
-			Token:      token,
-			SnapshotID: snap.ID,
-			RemoteDir:  remoteDir,
-			Engine:     newState.PrimaryEngine,
-			ExpiresAt:  expires,
+			HostID:           host.ID,
+			Token:            token,
+			TargetSnapshotID: targetSnapshotID,
+			Label:            label,
+			Note:             note,
+			Source:           source,
+			Username:         username,
+			RemoteDir:        remoteDir,
+			Engine:           newState.PrimaryEngine,
+			ExpiresAt:        expires,
 		}
 		m.mu.Unlock()
-		pendingState = &model.PendingConfirmState{
+		pendingState := &model.PendingConfirmState{
 			Token:       token,
-			SnapshotID:  snap.ID,
+			SnapshotID:  targetSnapshotID,
 			ExpiresAt:   expires,
 			SecondsLeft: confirmTimeoutSec,
 		}
 		newState.PendingConfirm = pendingState
-	} else {
-		newState.ActiveVersion = snap.Version
-		newState.ActiveSnapshotID = snap.ID
 		newState.Drifted = false
+		var targetSnap *model.FirewallSnapshot
+		if targetSnapshotID != "" {
+			targetSnap, _ = m.store.GetFirewallSnapshot(targetSnapshotID)
+		}
+		return &ApplyResult{
+			State:          newState,
+			Snapshot:       targetSnap,
+			PendingConfirm: pendingState,
+			Output:         strings.TrimSpace(stdout),
+		}, nil
+	}
+
+	// Immediate mode (confirmTimeoutSec == 0):
+	var snap *model.FirewallSnapshot
+	if targetSnapshotID != "" {
+		// Switching to an existing version: move ACTIVE pointer directly without creating a duplicate copy!
+		if err := m.store.SetActiveFirewallSnapshot(host.ID, targetSnapshotID); err != nil {
+			return nil, err
+		}
+		snap, _ = m.store.GetFirewallSnapshot(targetSnapshotID)
+		if snap != nil {
+			newState.ActiveVersion = snap.Version
+			newState.ActiveSnapshotID = snap.ID
+		}
+		newState.Drifted = false
+	} else {
+		// New rule mutation: skip creating a duplicate if effective config did not change
+		if activeSnap, aerr := m.store.GetActiveFirewallSnapshot(host.ID); aerr == nil && activeSnap != nil {
+			activeHash := activeSnap.ConfigHash
+			if activeSnap.RawBackup != "" {
+				activeHash = ComputeConfigHash(activeSnap.RawBackup)
+			}
+			if activeHash == newState.ConfigHash {
+				snap = activeSnap
+				newState.ActiveVersion = activeSnap.Version
+				newState.ActiveSnapshotID = activeSnap.ID
+				newState.Drifted = false
+			}
+		}
+		if snap == nil {
+			snap = m.buildSnapshotRecord(host.ID, newState, combineRawBackup(newState), label, note, source, username, true)
+			if err := m.store.CreateFirewallSnapshot(snap); err != nil {
+				return nil, err
+			}
+			newState.ActiveVersion = snap.Version
+			newState.ActiveSnapshotID = snap.ID
+			newState.Drifted = false
+		}
 	}
 
 	return &ApplyResult{
 		State:          newState,
 		Snapshot:       snap,
-		PendingConfirm: pendingState,
+		PendingConfirm: nil,
 		Output:         strings.TrimSpace(stdout),
 	}, nil
 }
 
-// ConfirmPending disarms the remote Commit-Confirm rollback timer and marks the snapshot active.
+// ConfirmPending disarms the remote Commit-Confirm rollback timer and commits the active version
+// (either moving the active pointer to TargetSnapshotID on version switch, or creating a new snapshot on rule edit).
 func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, lang string) (*model.FirewallState, error) {
 	m.mu.Lock()
 	job, ok := m.pending[host.ID]
@@ -1491,10 +1564,41 @@ if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
 fi`, shellQuote(job.RemoteDir))
 	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, true)
 
-	if job.SnapshotID != "" {
-		_ = m.store.SetActiveFirewallSnapshot(host.ID, job.SnapshotID)
+	if job.TargetSnapshotID != "" {
+		// Version switch confirmed: simply move ACTIVE pointer to the chosen snapshot (no duplicate copy!)
+		_ = m.store.SetActiveFirewallSnapshot(host.ID, job.TargetSnapshotID)
+		st, err := m.InspectFirewall(ctx, host, lang)
+		if err != nil {
+			return nil, err
+		}
+		st.Drifted = false
+		return st, nil
 	}
-	return m.InspectFirewall(ctx, host, lang)
+
+	// Rule edit confirmed: inspect live state and commit a new snapshot (skip if effective hash unchanged)
+	st, err := m.InspectFirewall(ctx, host, lang)
+	if err != nil {
+		return nil, err
+	}
+	if activeSnap, aerr := m.store.GetActiveFirewallSnapshot(host.ID); aerr == nil && activeSnap != nil {
+		activeHash := activeSnap.ConfigHash
+		if activeSnap.RawBackup != "" {
+			activeHash = ComputeConfigHash(activeSnap.RawBackup)
+		}
+		if activeHash == st.ConfigHash {
+			st.ActiveVersion = activeSnap.Version
+			st.ActiveSnapshotID = activeSnap.ID
+			st.Drifted = false
+			return st, nil
+		}
+	}
+	snap := m.buildSnapshotRecord(host.ID, st, combineRawBackup(st), job.Label, job.Note, job.Source, job.Username, true)
+	if cerr := m.store.CreateFirewallSnapshot(snap); cerr == nil {
+		st.ActiveVersion = snap.Version
+		st.ActiveSnapshotID = snap.ID
+		st.Drifted = false
+	}
+	return st, nil
 }
 
 // RollbackPending immediately triggers the remote backup rollback and clears the pending change.
@@ -1616,8 +1720,8 @@ func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotI
 			b64 := base64.StdEncoding.EncodeToString([]byte(safeNFT + "\n"))
 			restoreCmds = append(restoreCmds, fmt.Sprintf("printf '%%s' %s | base64 -d | nft -f -", shellQuote(b64)))
 		}
-		if curState.DockerRunning && len(payload.DockerUser) > 0 {
-			restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "iptables -F DOCKER-USER")
+		if curState.DockerRunning && (len(payload.DockerUser) > 0 || len(curState.DockerUserRules) > 0) {
+			restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "(iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER)", "iptables -F DOCKER-USER")
 			for _, r := range payload.DockerUser {
 				if strings.TrimSpace(r.RawSpec) != "" {
 					restoreCmds = append(restoreCmds, "iptables -A DOCKER-USER "+r.RawSpec)
@@ -1649,8 +1753,8 @@ func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotI
 			b64 := base64.StdEncoding.EncodeToString([]byte(payload.IPTablesRaw))
 			restoreCmds = append(restoreCmds, fmt.Sprintf("printf '%%s' %s | base64 -d | iptables-restore", shellQuote(b64)))
 		}
-	} else if curState.DockerRunning && len(payload.DockerUser) > 0 {
-		restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "iptables -F DOCKER-USER")
+	} else if curState.DockerRunning && (len(payload.DockerUser) > 0 || len(curState.DockerUserRules) > 0) {
+		restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "(iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER)", "iptables -F DOCKER-USER")
 		for _, r := range payload.DockerUser {
 			if strings.TrimSpace(r.RawSpec) != "" {
 				restoreCmds = append(restoreCmds, "iptables -A DOCKER-USER "+r.RawSpec)
@@ -1667,7 +1771,7 @@ func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotI
 	}
 
 	label := fmt.Sprintf(i18n.L(lang, "切换至 v%d (%s)", "Switched to v%d (%s)"), snap.Version, snap.Label)
-	return m.executeWithCommitConfirm(ctx, host, curState, strings.Join(restoreCmds, "\n"), confirmTimeoutSec, label, snap.Note, "rollback", username, lang)
+	return m.executeWithCommitConfirm(ctx, host, curState, strings.Join(restoreCmds, "\n"), confirmTimeoutSec, snap.ID, label, snap.Note, "rollback", username, lang)
 }
 
 func sliceToSet(in []string) map[string]bool {

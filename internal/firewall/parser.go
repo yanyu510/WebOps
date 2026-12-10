@@ -1181,9 +1181,102 @@ func NormalizeRawBackup(raw string) string {
 	return strings.Join(lines, "\n")
 }
 
-// ComputeConfigHash produces a stable SHA-256 hash of effective firewall rules.
+// NormalizeForDriftHash filters out ephemeral auto-managed dynamic tables/chains
+// (Docker container nat/DOCKER chains, K8s/CNI chains and tables) from a normalized backup
+// so routine container or pod churn never triggers false external-drift warnings.
+func NormalizeForDriftHash(raw string) string {
+	norm := NormalizeRawBackup(raw)
+	hasFirewalldSection := strings.Contains(norm, "===FIREWALLD===")
+	hasIPTablesSection := strings.Contains(norm, "===IPTABLES===")
+
+	var out []string
+	section := ""
+	iptTable := ""
+	skipNFTTable := false
+	nftDepth := 0
+
+	for _, line := range strings.Split(norm, "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "===") && strings.HasSuffix(line, "===") {
+			section = strings.TrimSpace(strings.Trim(line, "="))
+			iptTable = ""
+			skipNFTTable = false
+			nftDepth = 0
+			out = append(out, line)
+			continue
+		}
+
+		switch section {
+		case "IPTABLES", "":
+			if strings.HasPrefix(line, "*") {
+				iptTable = strings.TrimPrefix(line, "*")
+				if iptTable == "nat" {
+					continue
+				}
+				out = append(out, line)
+				continue
+			}
+			if iptTable == "nat" {
+				continue
+			}
+			if line == "COMMIT" {
+				out = append(out, line)
+				continue
+			}
+			if strings.HasPrefix(line, ":") {
+				fields := strings.Fields(line[1:])
+				if len(fields) > 0 && ClassifyManagedChain(fields[0]) != "" {
+					continue
+				}
+			} else if strings.HasPrefix(line, "-A ") {
+				fields := strings.Fields(strings.TrimPrefix(line, "-A "))
+				if len(fields) > 0 && ClassifyManagedChain(fields[0]) != "" {
+					continue
+				}
+			}
+			out = append(out, line)
+
+		case "NFTABLES":
+			if nftDepth == 0 {
+				if m := nftTableRe.FindStringSubmatch(line); len(m) == 3 {
+					mgr := classifyNFTTable(model.NFTablesTable{Family: m[1], Name: m[2]})
+					isIPTablesShadow := hasIPTablesSection && (m[1] == "ip" || m[1] == "ip6") && (m[2] == "nat" || m[2] == "filter" || m[2] == "mangle" || m[2] == "raw")
+					skipNFTTable = isIPTablesShadow || mgr == "docker" || mgr == "k8s" || mgr == "cni" || (mgr == "firewalld" && hasFirewalldSection)
+					nftDepth = strings.Count(line, "{") - strings.Count(line, "}")
+					if !skipNFTTable {
+						out = append(out, line)
+					}
+					continue
+				}
+			} else {
+				nftDepth += strings.Count(line, "{") - strings.Count(line, "}")
+				if nftDepth < 0 {
+					nftDepth = 0
+				}
+				if !skipNFTTable {
+					out = append(out, line)
+				}
+				if nftDepth == 0 {
+					skipNFTTable = false
+				}
+				continue
+			}
+			if !skipNFTTable {
+				out = append(out, line)
+			}
+
+		default:
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// ComputeConfigHash produces a stable SHA-256 hash of user-managed effective firewall rules.
 func ComputeConfigHash(rawCombined string) string {
-	norm := NormalizeRawBackup(rawCombined)
+	norm := NormalizeForDriftHash(rawCombined)
 	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:8])
 }

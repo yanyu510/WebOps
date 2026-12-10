@@ -462,7 +462,9 @@ func TestParseActivePeersFormatsAndTop50(t *testing.T) {
 	sb.WriteString("tcp 0 0 10.0.0.5:22 192.168.10.4:50004 ESTABLISHED\n")
 	sb.WriteString("tcp 0 0 127.0.0.1:22 [::ffff:127.0.0.1]:50005\n")
 	for i := 10; i < 70; i++ {
-		sb.WriteString("tcp 0 0 10.0.0.5:80 10.1.0." + strconv.Itoa(i) + ":40000\n")
+		sb.WriteString("tcp 0 0 10.0.0.5:80 10.1.0.")
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(":40000\n")
 	}
 
 	_, peers := ParseListeningAndPeers("", sb.String())
@@ -476,5 +478,56 @@ func TestParseActivePeersFormatsAndTop50(t *testing.T) {
 		if p.RemoteIP == "127.0.0.1" {
 			t.Fatalf("expected ::ffff:127.0.0.1 loopback to be filtered out")
 		}
+	}
+}
+
+func TestDriftHashIgnoresDynamicDockerAndK8sChurn(t *testing.T) {
+	base := `===IPTABLES===
+*nat
+:DOCKER - [0:0]
+[0:0] -A DOCKER -p tcp --dport 8001 -j DNAT --to-destination 172.17.0.2:80
+COMMIT
+*filter
+:INPUT ACCEPT [10:500]
+:FORWARD DROP [0:0]
+:DOCKER - [0:0]
+:DOCKER-USER - [0:0]
+:KUBE-SERVICES - [0:0]
+[1:60] -A DOCKER -d 172.17.0.2/32 -p tcp --dport 80 -j ACCEPT
+[0:0] -A KUBE-SERVICES -d 10.96.0.1/32 -j ACCEPT
+[0:0] -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 8001 --ctstate NEW -j DROP
+[0:0] -A DOCKER-USER -j RETURN
+COMMIT
+`
+	// Container restarted with a new IP & a new K8s service appeared, but user DOCKER-USER rules are unchanged
+	churned := `===IPTABLES===
+*nat
+:DOCKER - [0:0]
+[9:999] -A DOCKER -p tcp --dport 8001 -j DNAT --to-destination 172.17.0.9:80
+COMMIT
+*filter
+:INPUT ACCEPT [999:88888]
+:FORWARD DROP [0:0]
+:DOCKER - [0:0]
+:DOCKER-USER - [0:0]
+:KUBE-SERVICES - [0:0]
+[50:3000] -A DOCKER -d 172.17.0.9/32 -p tcp --dport 80 -j ACCEPT
+[12:720] -A KUBE-SERVICES -d 10.96.0.99/32 -j ACCEPT
+[42:2520] -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 8001 --ctstate NEW -j DROP
+[0:0] -A DOCKER-USER -j RETURN
+COMMIT
+`
+	// User actually changed a DOCKER-USER rule
+	edited := strings.Replace(churned, "--ctorigdstport 8001", "--ctorigdstport 8002", 1)
+
+	hBase := ComputeConfigHash(base)
+	hChurned := ComputeConfigHash(churned)
+	hEdited := ComputeConfigHash(edited)
+
+	if hBase != hChurned {
+		t.Fatalf("expected dynamic Docker/nat/K8s churn to keep same drift hash: %s != %s", hBase, hChurned)
+	}
+	if hBase == hEdited {
+		t.Fatalf("expected real DOCKER-USER rule change to change drift hash, both=%s", hBase)
 	}
 }
