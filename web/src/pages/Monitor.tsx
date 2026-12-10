@@ -18,12 +18,14 @@ import {
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { useTheme } from '../stores/themeStore';
 import type { MetricSample } from '../types';
 import { formatBps, formatBytes, formatUptime, pct } from '../utils/format';
 
 export const MonitorPage: React.FC = () => {
   const { overview, hosts } = useAppStore();
   const { locale, L } = useI18n();
+  const { isDark } = useTheme();
   const [selectedHostId, setSelectedHostId] = useState<string>('');
   const [minutes, setMinutes] = useState(30);
   const [history, setHistory] = useState<MetricSample[]>([]);
@@ -71,100 +73,123 @@ export const MonitorPage: React.FC = () => {
     try {
       await api.post('/api/monitor/refresh');
     } finally {
-      setTimeout(() => setRefreshing(false), 600);
+      setTimeout(() => setRefreshing(false), 500);
     }
   };
 
+  const gridStroke = isDark ? '#1e293b' : '#e2e8f0';
+  const axisStroke = isDark ? '#8b9bb4' : '#64748b';
+  const tooltipStyle = {
+    backgroundColor: isDark ? '#121824' : '#ffffff',
+    borderColor: isDark ? '#31415a' : '#cbd5e1',
+    color: isDark ? '#f1f5f9' : '#0f172a',
+    fontSize: 13,
+    borderRadius: 8,
+  };
+
   return (
-    <div className="flex-1 overflow-y-auto p-6">
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+    <div className="ops-canvas flex-1 overflow-y-auto p-6">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-white">{L('多机实时状态监控', 'Multi-Host Live Monitoring')}</h1>
-          <p className="text-xs text-slate-400">
+          <h1 style={{ color: 'var(--text-primary)' }} className="text-[20px] font-bold tracking-tight">
+            {L('多机实时状态监控', 'Multi-Host Live Monitoring')}
+          </h1>
+          <p style={{ color: 'var(--text-muted)' }} className="mt-0.5 text-[13.5px]">
             {L(
-              '无 Agent 轻量探针实时采集集群 CPU、内存、磁盘、网络吞吐、负载、进程与 NVIDIA GPU 状态',
-              'Agentless lightweight SSH probes collecting CPU, RAM, disk, network throughput, load, processes, and NVIDIA GPU telemetry'
+              '无 Agent 探针采集集群 CPU、内存、磁盘、网络吞吐、负载、进程与 NVIDIA GPU 状态',
+              'Agentless SSH probes for CPU, memory, disk, network throughput, load, processes, and NVIDIA GPUs'
             )}
           </p>
         </div>
         <button
           onClick={handleRefresh}
-          className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-secondary)',
+          }}
+          className="flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-[13px] font-medium hover:border-sky-500/50"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-cyan-400' : ''}`} />
+          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
           {L('立即采样', 'Sample Now')}
         </button>
       </div>
 
       {/* All Hosts Real-Time Table */}
-      <div className="mb-6 overflow-x-auto rounded-xl border border-slate-800 bg-[#101725]">
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-800 bg-[#0d1320] text-[11px] text-slate-400">
-            <tr>
-              <th className="px-4 py-2.5">{L('主机', 'Host')}</th>
-              <th className="px-3 py-2.5">CPU</th>
-              <th className="px-3 py-2.5">{L('内存', 'Memory')}</th>
-              <th className="px-3 py-2.5">{L('磁盘', 'Disk')}</th>
-              <th className="px-3 py-2.5">{L('网络 ↓/↑', 'Net ↓/↑')}</th>
-              <th className="px-3 py-2.5">Load (1/5/15)</th>
-              <th className="px-3 py-2.5">GPU</th>
-              <th className="px-3 py-2.5">{L('运行时长', 'Uptime')}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/60">
-            {hostRows.map(({ host, metric }) => {
-              const mPct = metric ? pct(metric.memUsedBytes, metric.memTotalBytes) : 0;
-              const dPct = metric ? pct(metric.diskUsedBytes, metric.diskTotalBytes) : 0;
-              const isSelected = host.id === selectedHostId;
-              return (
-                <tr
-                  key={host.id}
-                  onClick={() => setSelectedHostId(host.id)}
-                  className={`cursor-pointer transition-colors ${
-                    isSelected ? 'bg-cyan-500/10' : 'hover:bg-slate-800/40'
-                  }`}
-                >
-                  <td className="px-4 py-2.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          host.status === 'online' ? 'bg-emerald-400' : 'bg-rose-500'
-                        }`}
-                      />
-                      <div>
-                        <div className="font-semibold text-white">{host.name}</div>
-                        <div className="font-mono text-[10px] text-slate-500">{host.host}</div>
+      <div className="ops-card mb-6 overflow-hidden rounded-xl">
+        <div className="max-h-[300px] overflow-auto">
+          <table className="w-full text-left text-[13px]">
+            <thead className="ops-table-head sticky top-0 z-10 border-b text-[12.5px] font-medium">
+              <tr>
+                <th className="px-4 py-2.5">{L('主机', 'Host')}</th>
+                <th className="px-3 py-2.5">CPU</th>
+                <th className="px-3 py-2.5">{L('内存', 'Memory')}</th>
+                <th className="px-3 py-2.5">{L('磁盘', 'Disk')}</th>
+                <th className="px-3 py-2.5">{L('网络 ↓/↑', 'Net ↓/↑')}</th>
+                <th className="px-3 py-2.5">Load (1/5/15)</th>
+                <th className="px-3 py-2.5">GPU</th>
+                <th className="px-3 py-2.5">{L('运行时长', 'Uptime')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {hostRows.map(({ host, metric }) => {
+                const mPct = metric ? pct(metric.memUsedBytes, metric.memTotalBytes) : 0;
+                const dPct = metric ? pct(metric.diskUsedBytes, metric.diskTotalBytes) : 0;
+                const isSelected = host.id === selectedHostId;
+                return (
+                  <tr
+                    key={host.id}
+                    onClick={() => setSelectedHostId(host.id)}
+                    className={`cursor-pointer ${
+                      isSelected ? 'bg-sky-500/10' : 'hover:bg-slate-800/30'
+                    }`}
+                  >
+                    <td className="px-4 py-2.5">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                            host.status === 'online' ? 'bg-emerald-500' : 'bg-rose-500'
+                          }`}
+                        />
+                        <div>
+                          <div style={{ color: 'var(--text-primary)' }} className="font-semibold">
+                            {host.name}
+                          </div>
+                          <div style={{ color: 'var(--text-muted)' }} className="font-mono text-[12px]">
+                            {host.host}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-cyan-300">
-                    {metric ? `${metric.cpuPercent.toFixed(1)}%` : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-indigo-300">
-                    {metric ? `${mPct}% (${formatBytes(metric.memUsedBytes)})` : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-slate-300">
-                    {metric ? `${dPct}%` : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-[11px] text-slate-300">
-                    {metric ? `${formatBps(metric.netRxBps)} / ${formatBps(metric.netTxBps)}` : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-[11px] text-slate-400">
-                    {metric
-                      ? `${metric.load1.toFixed(2)} ${metric.load5.toFixed(2)} ${metric.load15.toFixed(2)}`
-                      : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-amber-300">
-                    {metric?.gpus?.length ? L(`${metric.gpus.length} 卡`, `${metric.gpus.length} GPU`) : '-'}
-                  </td>
-                  <td className="px-3 py-2.5 font-mono text-slate-400">
-                    {metric ? formatUptime(metric.uptimeSeconds) : '-'}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                    </td>
+                    <td className="px-3 py-2.5 font-mono font-medium text-sky-400">
+                      {metric ? `${metric.cpuPercent.toFixed(1)}%` : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono" style={{ color: 'var(--text-secondary)' }}>
+                      {metric ? `${mPct}% (${formatBytes(metric.memUsedBytes)})` : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono" style={{ color: 'var(--text-secondary)' }}>
+                      {metric ? `${dPct}%` : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                      {metric ? `${formatBps(metric.netRxBps)} / ${formatBps(metric.netTxBps)}` : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+                      {metric
+                        ? `${metric.load1.toFixed(2)} ${metric.load5.toFixed(2)} ${metric.load15.toFixed(2)}`
+                        : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-amber-400">
+                      {metric?.gpus?.length ? L(`${metric.gpus.length} 卡`, `${metric.gpus.length} GPU`) : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono" style={{ color: 'var(--text-muted)' }}>
+                      {metric ? formatUptime(metric.uptimeSeconds) : '-'}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Selected Host Deep Telemetry */}
@@ -172,13 +197,16 @@ export const MonitorPage: React.FC = () => {
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Activity className="h-4 w-4 text-cyan-400" />
-              <h2 className="text-sm font-bold text-white">
+              <Activity className="h-4 w-4 text-sky-400" />
+              <h2 style={{ color: 'var(--text-primary)' }} className="text-[15px] font-semibold">
                 {L('节点详情', 'Node Details')} · {selectedEntry.host.name} (
                 {selectedEntry.host.osInfo || selectedEntry.host.host})
               </h2>
             </div>
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11px]">
+            <div
+              style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+              className="flex items-center gap-1 rounded-lg border p-1 text-[12.5px]"
+            >
               {[
                 { m: 15, label: L('15分钟', '15m') },
                 { m: 30, label: L('30分钟', '30m') },
@@ -188,8 +216,10 @@ export const MonitorPage: React.FC = () => {
                 <button
                   key={opt.m}
                   onClick={() => setMinutes(opt.m)}
-                  className={`rounded px-2.5 py-1 ${
-                    minutes === opt.m ? 'bg-cyan-600 text-white' : 'text-slate-400 hover:text-white'
+                  className={`rounded-md px-2.5 py-1 font-medium ${
+                    minutes === opt.m
+                      ? 'ops-btn-primary'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   {opt.label}
@@ -200,53 +230,49 @@ export const MonitorPage: React.FC = () => {
 
           {/* Charts */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div className="rounded-xl border border-slate-800 bg-[#101725] p-4">
-              <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                <Cpu className="h-3.5 w-3.5 text-cyan-400" />
+            <div className="ops-card rounded-xl p-4">
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <Cpu className="h-4 w-4 text-sky-400" />
                 {L('CPU & 内存使用率趋势 (%)', 'CPU & Memory Usage (%)')}
               </div>
-              <div className="h-52">
+              <div className="h-56">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="time" stroke="#64748b" fontSize={10} />
-                    <YAxis domain={[0, 100]} stroke="#64748b" fontSize={10} />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }}
-                    />
-                    <Area type="monotone" dataKey="cpu" name="CPU %" stroke="#22d3ee" fill="#22d3ee25" strokeWidth={2} />
-                    <Area type="monotone" dataKey="mem" name={L('内存 %', 'RAM %')} stroke="#818cf8" fill="#818cf825" strokeWidth={2} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                    <XAxis dataKey="time" stroke={axisStroke} fontSize={11} />
+                    <YAxis domain={[0, 100]} stroke={axisStroke} fontSize={11} />
+                    <Tooltip contentStyle={tooltipStyle} />
+                    <Area type="monotone" dataKey="cpu" name="CPU %" stroke="#0ea5e9" fill="#0ea5e925" strokeWidth={2} />
+                    <Area type="monotone" dataKey="mem" name={L('内存 %', 'RAM %')} stroke="#6366f1" fill="#6366f120" strokeWidth={2} />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#101725] p-4">
-              <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                <Activity className="h-3.5 w-3.5 text-emerald-400" />
+            <div className="ops-card rounded-xl p-4">
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <Activity className="h-4 w-4 text-emerald-500" />
                 {L('网络实时吞吐 (KB/s)', 'Network Throughput (KB/s)')}
               </div>
-              <div className="h-52">
+              <div className="h-56">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                    <XAxis dataKey="time" stroke="#64748b" fontSize={10} />
-                    <YAxis stroke="#64748b" fontSize={10} />
-                    <Tooltip
-                      contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }}
-                    />
-                    <Area type="monotone" dataKey="rxKB" name={L('下行 RX (KB/s)', 'RX (KB/s)')} stroke="#34d399" fill="#34d39925" strokeWidth={2} />
-                    <Area type="monotone" dataKey="txKB" name={L('上行 TX (KB/s)', 'TX (KB/s)')} stroke="#f59e0b" fill="#f59e0b25" strokeWidth={2} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} />
+                    <XAxis dataKey="time" stroke={axisStroke} fontSize={11} />
+                    <YAxis stroke={axisStroke} fontSize={11} />
+                    <Tooltip contentStyle={tooltipStyle} />
+                    <Area type="monotone" dataKey="rxKB" name={L('下行 RX (KB/s)', 'RX (KB/s)')} stroke="#10b981" fill="#10b98122" strokeWidth={2} />
+                    <Area type="monotone" dataKey="txKB" name={L('上行 TX (KB/s)', 'TX (KB/s)')} stroke="#f59e0b" fill="#f59e0b22" strokeWidth={2} />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
             </div>
           </div>
 
-          {/* GPU Cards (when detected) */}
+          {/* GPU Cards */}
           {latestMetric?.gpus && latestMetric.gpus.length > 0 && (
-            <div className="rounded-xl border border-amber-500/30 bg-[#101725] p-4">
-              <div className="mb-3 flex items-center gap-2 text-xs font-semibold text-amber-300">
+            <div className="ops-card rounded-xl border-amber-500/30 p-4">
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold text-amber-400">
                 <Zap className="h-4 w-4" />
                 {L(
                   `NVIDIA GPU 实时遥测 (${latestMetric.gpus.length} 卡)`,
@@ -255,11 +281,15 @@ export const MonitorPage: React.FC = () => {
               </div>
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
                 {latestMetric.gpus.map((g) => (
-                  <div key={g.index} className="rounded-lg border border-slate-800 bg-slate-900/70 p-3 text-xs">
-                    <div className="font-semibold text-white">
+                  <div
+                    key={g.index}
+                    style={{ backgroundColor: 'var(--bg-surface-subtle)', borderColor: 'var(--border-subtle)' }}
+                    className="rounded-lg border p-3.5 text-[13px]"
+                  >
+                    <div style={{ color: 'var(--text-primary)' }} className="font-semibold">
                       GPU {g.index} · {g.name}
                     </div>
-                    <div className="mt-2 space-y-1 font-mono text-[11px] text-slate-300">
+                    <div style={{ color: 'var(--text-secondary)' }} className="mt-2 space-y-1 font-mono text-[12.5px]">
                       <div>
                         {L('利用率', 'Util')}: {g.utilPercent}%
                       </div>
@@ -278,51 +308,61 @@ export const MonitorPage: React.FC = () => {
 
           {/* Mounts & Top Processes */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <div className="rounded-xl border border-slate-800 bg-[#101725] p-4">
-              <div className="mb-2.5 flex items-center gap-2 text-xs font-semibold text-slate-200">
-                <HardDrive className="h-3.5 w-3.5 text-slate-400" />
+            <div className="ops-card rounded-xl p-4">
+              <div className="mb-3 flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <HardDrive className="h-4 w-4 text-sky-400" />
                 {L('磁盘挂载点', 'Disk Mounts')}
               </div>
-              <div className="space-y-2 text-xs">
+              <div className="max-h-60 space-y-2.5 overflow-y-auto pr-1 text-[13px]">
                 {(latestMetric?.mounts || []).map((m) => (
-                  <div key={`${m.device}-${m.mountPoint}`} className="rounded-lg bg-slate-900/60 p-2.5">
-                    <div className="mb-1 flex justify-between font-mono text-[11px]">
-                      <span className="text-slate-200">{m.mountPoint}</span>
-                      <span className="text-slate-400">
+                  <div
+                    key={`${m.device}-${m.mountPoint}`}
+                    style={{ backgroundColor: 'var(--bg-surface-subtle)' }}
+                    className="rounded-lg p-3"
+                  >
+                    <div className="mb-1.5 flex justify-between font-mono text-[12.5px]">
+                      <span style={{ color: 'var(--text-primary)' }}>{m.mountPoint}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>
                         {formatBytes(m.usedBytes)} / {formatBytes(m.totalBytes)} ({m.usedPct.toFixed(1)}%)
                       </span>
                     </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-slate-800">
-                      <div className="h-full bg-cyan-500" style={{ width: `${Math.min(100, m.usedPct)}%` }} />
+                    <div
+                      style={{ backgroundColor: 'var(--bg-surface)' }}
+                      className="h-1.5 overflow-hidden rounded-full"
+                    >
+                      <div
+                        className={`h-full rounded-full ${m.usedPct > 85 ? 'bg-rose-500' : 'bg-sky-500'}`}
+                        style={{ width: `${Math.min(100, m.usedPct)}%` }}
+                      />
                     </div>
                   </div>
                 ))}
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-800 bg-[#101725] p-4">
-              <div className="mb-2.5 text-xs font-semibold text-slate-200">
+            <div className="ops-card rounded-xl p-4">
+              <div className="mb-3 text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {L('Top 进程快照', 'Top Processes')}
               </div>
-              <div className="max-h-56 overflow-auto">
-                <table className="w-full text-left font-mono text-[11px]">
-                  <thead className="text-slate-500">
+              <div className="max-h-60 overflow-auto">
+                <table className="w-full text-left font-mono text-[12.5px]">
+                  <thead className="ops-table-head sticky top-0">
                     <tr>
-                      <th className="py-1">PID</th>
-                      <th className="py-1">USER</th>
-                      <th className="py-1">CPU%</th>
-                      <th className="py-1">MEM%</th>
-                      <th className="py-1">CMD</th>
+                      <th className="py-1.5 pr-2">PID</th>
+                      <th className="py-1.5 pr-2">USER</th>
+                      <th className="py-1.5 pr-2">CPU%</th>
+                      <th className="py-1.5 pr-2">MEM%</th>
+                      <th className="py-1.5">CMD</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/50 text-slate-300">
+                  <tbody className="divide-y divide-slate-800/50">
                     {(latestMetric?.topProcesses || []).map((p, idx) => (
                       <tr key={`${p.pid}-${idx}`}>
-                        <td className="py-1 text-slate-400">{p.pid}</td>
-                        <td className="py-1">{p.user}</td>
-                        <td className="py-1 text-cyan-300">{p.cpuPct.toFixed(1)}</td>
-                        <td className="py-1 text-indigo-300">{p.memPct.toFixed(1)}</td>
-                        <td className="max-w-[160px] truncate py-1">{p.command}</td>
+                        <td className="py-1.5 pr-2" style={{ color: 'var(--text-muted)' }}>{p.pid}</td>
+                        <td className="py-1.5 pr-2" style={{ color: 'var(--text-secondary)' }}>{p.user}</td>
+                        <td className="py-1.5 pr-2 text-sky-400">{p.cpuPct.toFixed(1)}</td>
+                        <td className="py-1.5 pr-2" style={{ color: 'var(--text-secondary)' }}>{p.memPct.toFixed(1)}</td>
+                        <td className="max-w-[180px] truncate py-1.5" style={{ color: 'var(--text-primary)' }}>{p.command}</td>
                       </tr>
                     ))}
                   </tbody>

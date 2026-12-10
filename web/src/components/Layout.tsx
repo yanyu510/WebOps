@@ -1,24 +1,29 @@
 import React, { useEffect, useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   FolderUp,
   Globe,
   KeyRound,
   LayoutDashboard,
   LogOut,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Menu,
+  Moon,
   PlaySquare,
   ScrollText,
   Server,
   Shield,
+  Sun,
   Terminal as TerminalIcon,
+  X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { TranslationKey } from '../i18n/zh';
 import { useAppStore } from '../stores/appStore';
+import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
 
 const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any>; end?: boolean }[] = [
@@ -40,16 +45,11 @@ export const Layout: React.FC = () => {
   const transferJobs = useTransferStore((s) => s.jobs);
   const fetchTransfers = useTransferStore((s) => s.fetchJobs);
   const { locale, toggleLocale, t } = useI18n();
-
-  useEffect(() => {
-    void fetchTransfers();
-  }, [fetchTransfers]);
-
-  const activeTransfers = transferJobs.filter(
-    (j) => j.status === 'uploading_client' || j.status === 'running' || j.status === 'paused'
-  );
-  const runningTransferCount = activeTransfers.filter((j) => j.status !== 'paused').length;
+  const { isDark, toggleTheme } = useTheme();
+  const location = useLocation();
   const navigate = useNavigate();
+
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
@@ -57,6 +57,20 @@ export const Layout: React.FC = () => {
       return false;
     }
   });
+
+  useEffect(() => {
+    void fetchTransfers();
+  }, [fetchTransfers]);
+
+  // Close mobile drawer on route change
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname]);
+
+  const activeTransfers = transferJobs.filter(
+    (j) => j.status === 'uploading_client' || j.status === 'running' || j.status === 'paused'
+  );
+  const runningTransferCount = activeTransfers.filter((j) => j.status !== 'paused').length;
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -73,50 +87,53 @@ export const Layout: React.FC = () => {
   const onlineCount = overview ? overview.onlineHosts : hosts.filter((h) => h.status === 'online').length;
   const totalCount = overview ? overview.totalHosts : hosts.length;
 
-  return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0b0f17] text-slate-100">
-      {/* Collapsible Sidebar */}
-      <aside
-        className={`flex shrink-0 flex-col border-r border-slate-800/80 bg-[#0e1420] transition-all duration-200 ${
-          collapsed ? 'w-16' : 'w-60'
-        }`}
-      >
+  const currentNav = navItems.find((n) => (n.end ? location.pathname === n.to : location.pathname.startsWith(n.to)));
+
+  const sidebarContent = (isMobile: boolean) => {
+    const isCompact = !isMobile && collapsed;
+    return (
+      <>
+        {/* Brand Masthead */}
         <div
-          className={`flex h-14 items-center border-b border-slate-800/80 ${
-            collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
+          className={`flex h-14 shrink-0 items-center border-b border-[var(--border-subtle)] ${
+            isCompact ? 'justify-center px-2' : 'justify-between px-4'
           }`}
         >
-          {!collapsed ? (
+          {!isCompact ? (
             <>
               <div className="flex min-w-0 items-center gap-2.5">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-500 to-blue-600 shadow-lg shadow-cyan-500/20">
-                  <Cpu className="h-4 w-4 text-white" />
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                  <Cpu className="h-4 w-4" />
                 </div>
                 <div className="min-w-0 leading-tight">
-                  <div className="truncate text-sm font-bold tracking-wide text-white">WebOps</div>
-                  <div className="truncate text-[11px] text-slate-400">{t('appSubtitle')}</div>
+                  <div className="truncate text-[15px] font-bold tracking-tight text-[var(--text-primary)]">
+                    WebOps
+                  </div>
+                  <div className="truncate text-[12px] text-[var(--text-muted)]">{t('appSubtitle')}</div>
                 </div>
               </div>
-              <button
-                onClick={toggleCollapsed}
-                title={t('nav.collapseSidebar')}
-                className="shrink-0 rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-cyan-300"
-              >
-                <PanelLeftClose className="h-4 w-4" />
-              </button>
+              {isMobile && (
+                <button
+                  onClick={() => setMobileOpen(false)}
+                  className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </>
           ) : (
             <button
-              onClick={toggleCollapsed}
-              title={t('nav.expandSidebar')}
-              className="group flex h-9 w-9 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-500/20 to-blue-600/20 text-cyan-300 ring-1 ring-cyan-500/30 hover:from-cyan-500/30 hover:to-blue-600/30"
+              onClick={() => navigate('/')}
+              title="WebOps"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90"
             >
-              <PanelLeftOpen className="h-4 w-4" />
+              <Cpu className="h-4 w-4" />
             </button>
           )}
         </div>
 
-        <nav className={`flex-1 space-y-1 overflow-y-auto py-3 ${collapsed ? 'px-2' : 'px-2.5'}`}>
+        {/* Navigation Links */}
+        <nav className={`flex-1 space-y-0.5 overflow-y-auto py-3 ${isCompact ? 'px-2' : 'px-2.5'}`}>
           {navItems.map((item) => {
             const Icon = item.icon;
             const label = t(item.key);
@@ -125,75 +142,94 @@ export const Layout: React.FC = () => {
                 key={item.to}
                 to={item.to}
                 end={item.end}
-                title={collapsed ? label : undefined}
+                title={isCompact ? label : undefined}
                 className={({ isActive }) =>
-                  `group relative flex items-center rounded-lg py-2 text-[13px] font-medium transition-colors ${
-                    collapsed ? 'justify-center px-2' : 'justify-between px-3'
+                  `group relative flex items-center rounded-lg py-2 text-[13.5px] font-medium transition-colors ${
+                    isCompact ? 'justify-center px-2' : 'justify-between px-3'
                   } ${
                     isActive
-                      ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-inset ring-cyan-500/30'
-                      : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
                   }`
                 }
               >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {!collapsed && <span className="truncate">{label}</span>}
-                </span>
-                {item.to === '/terminal' && terminalPanes.length > 0 && (
-                  collapsed ? (
-                    <span className="absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-cyan-500 px-1 font-mono text-[9px] font-bold text-slate-950">
-                      {terminalPanes.length}
+                {({ isActive }) => (
+                  <>
+                    {isActive && !isCompact && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-1.5 left-0 top-1.5 w-[3px] rounded-r-full bg-[var(--accent)]"
+                      />
+                    )}
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Icon className="h-4 w-4 shrink-0" />
+                      {!isCompact && <span className="truncate">{label}</span>}
                     </span>
-                  ) : (
-                    <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-                      {terminalPanes.length}
-                    </span>
-                  )
-                )}
-                {item.to === '/files' && activeTransfers.length > 0 && (
-                  collapsed ? (
-                    <span
-                      className={`absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-bold text-slate-950 ${
-                        runningTransferCount > 0 ? 'animate-pulse bg-emerald-400' : 'bg-amber-400'
-                      }`}
-                    >
-                      {activeTransfers.length}
-                    </span>
-                  ) : (
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                        runningTransferCount > 0
-                          ? 'animate-pulse bg-emerald-500/20 text-emerald-300'
-                          : 'bg-amber-500/20 text-amber-300'
-                      }`}
-                    >
-                      {runningTransferCount > 0 ? `${runningTransferCount}↑` : `${activeTransfers.length}⏸`}
-                    </span>
-                  )
+
+                    {item.to === '/terminal' && terminalPanes.length > 0 && (
+                      isCompact ? (
+                        <span className="keep-white absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-sky-600 px-1 font-mono text-[10px] font-semibold text-white">
+                          {terminalPanes.length}
+                        </span>
+                      ) : (
+                        <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-text)]">
+                          {terminalPanes.length}
+                        </span>
+                      )
+                    )}
+
+                    {item.to === '/files' && activeTransfers.length > 0 && (
+                      isCompact ? (
+                        <span
+                          className={`keep-white absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[10px] font-semibold text-white ${
+                            runningTransferCount > 0 ? 'bg-emerald-600' : 'bg-amber-600'
+                          }`}
+                        >
+                          {activeTransfers.length}
+                        </span>
+                      ) : (
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                            runningTransferCount > 0
+                              ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok-text)]'
+                              : 'bg-[var(--status-warn-soft)] text-[var(--status-warn-text)]'
+                          }`}
+                        >
+                          {runningTransferCount > 0 ? `${runningTransferCount}↑` : `${activeTransfers.length}⏸`}
+                        </span>
+                      )
+                    )}
+                  </>
                 )}
               </NavLink>
             );
           })}
         </nav>
 
-        {/* Bottom Language, Status & User */}
-        <div className={`border-t border-slate-800/80 ${collapsed ? 'p-2' : 'p-3'}`}>
-          {collapsed ? (
+        {/* Bottom Controls: Cluster Status, Theme + Language Switcher, Account */}
+        <div className={`border-t border-[var(--border-subtle)] ${isCompact ? 'p-2' : 'p-3'}`}>
+          {isCompact ? (
             <div className="flex flex-col items-center gap-2">
+              <button
+                onClick={toggleTheme}
+                title={t('nav.switchTheme')}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+              >
+                {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+              </button>
               <button
                 onClick={toggleLocale}
                 title={t('nav.switchLang')}
-                className="flex h-7 w-9 items-center justify-center rounded-md border border-slate-800 bg-slate-900/70 font-mono text-[10px] font-semibold text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300"
+                className="flex h-7 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] font-mono text-[11px] font-semibold text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
               >
-                {locale === 'en' ? '中文' : 'EN'}
+                {locale === 'en' ? '中' : 'EN'}
               </button>
               <div
                 title={`${t('nav.nodesOnline')}: ${onlineCount} / ${totalCount}`}
-                className="flex flex-col items-center rounded-lg bg-slate-900/70 px-1.5 py-1.5 font-mono text-[10px]"
+                className="flex flex-col items-center rounded-lg bg-[var(--bg-surface-2)] px-1.5 py-1.5 font-mono text-[11px]"
               >
-                <span className="mb-0.5 h-2 w-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400/60" />
-                <span className="text-emerald-300">
+                <span className="mb-0.5 h-2 w-2 rounded-full bg-[var(--status-ok)]" />
+                <span className="text-[var(--status-ok-text)]">
                   {onlineCount}/{totalCount}
                 </span>
               </div>
@@ -203,38 +239,46 @@ export const Layout: React.FC = () => {
                   navigate('/login');
                 }}
                 title={`${t('nav.logout')} (${user?.username})`}
-                className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--status-danger-text)]"
               >
                 <LogOut className="h-4 w-4" />
               </button>
             </div>
           ) : (
             <>
-              <div className="mb-2 flex items-center justify-between rounded-lg bg-slate-900/70 px-3 py-2 text-xs">
-                <span className="text-slate-400">{t('nav.nodesOnline')}</span>
+              <div className="mb-2.5 flex items-center justify-between rounded-lg bg-[var(--bg-surface-2)] px-3 py-2 text-[13px]">
+                <span className="text-[var(--text-muted)]">{t('nav.nodesOnline')}</span>
                 <span className="flex items-center gap-1.5 font-mono">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400/60" />
-                  <span className="text-emerald-300">{onlineCount}</span>
-                  <span className="text-slate-500">/ {totalCount}</span>
+                  <span className="h-2 w-2 rounded-full bg-[var(--status-ok)]" />
+                  <span className="font-semibold text-[var(--status-ok-text)]">{onlineCount}</span>
+                  <span className="text-[var(--text-faint)]">/ {totalCount}</span>
                 </span>
               </div>
-              <button
-                onClick={toggleLocale}
-                title={t('nav.switchLang')}
-                className="mb-2.5 flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300"
-              >
-                <span className="flex items-center gap-2">
-                  <Globe className="h-3.5 w-3.5 text-cyan-400" />
-                  <span>{locale === 'en' ? 'Language' : '界面语言'}</span>
-                </span>
-                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-                  {locale === 'en' ? 'EN → 中文' : '中文 → EN'}
-                </span>
-              </button>
+
+              {/* Compact Theme + Language Dual Controls */}
+              <div className="mb-3 grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={toggleTheme}
+                  title={t('nav.switchTheme')}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                >
+                  {isDark ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-sky-600" />}
+                  <span>{isDark ? t('nav.themeLight') : t('nav.themeDark')}</span>
+                </button>
+                <button
+                  onClick={toggleLocale}
+                  title={t('nav.switchLang')}
+                  className="flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                >
+                  <Globe className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                  <span>{locale === 'en' ? '中文' : 'EN'}</span>
+                </button>
+              </div>
+
               <div className="flex items-center justify-between px-1">
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-medium text-slate-200">{user?.username}</div>
-                  <div className="text-[11px] uppercase tracking-wider text-slate-500">{user?.role}</div>
+                  <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">{user?.username}</div>
+                  <div className="text-[12px] text-[var(--text-muted)]">{user?.role}</div>
                 </div>
                 <button
                   onClick={() => {
@@ -242,7 +286,7 @@ export const Layout: React.FC = () => {
                     navigate('/login');
                   }}
                   title={t('nav.logout')}
-                  className="rounded-md p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
+                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--status-danger-text)]"
                 >
                   <LogOut className="h-4 w-4" />
                 </button>
@@ -250,10 +294,83 @@ export const Layout: React.FC = () => {
             </>
           )}
         </div>
+      </>
+    );
+  };
+
+  return (
+    <div className="ops-canvas flex h-screen w-screen overflow-hidden">
+      {/* Desktop Sidebar */}
+      <aside
+        className={`ops-sidebar relative hidden shrink-0 flex-col border-r transition-[width] duration-200 md:flex ${
+          collapsed ? 'w-16' : 'w-60'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={toggleCollapsed}
+          title={collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
+          aria-label={collapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
+          className="group absolute left-full top-1/2 z-30 -ml-px flex h-14 w-4 -translate-y-1/2 items-center justify-center text-[var(--text-muted)] hover:text-[var(--accent-text)] focus:outline-none"
+        >
+          <svg
+            viewBox="0 0 16 56"
+            className="pointer-events-none absolute inset-0 h-full w-full drop-shadow-[1px_0_2px_rgba(0,0,0,0.08)]"
+            aria-hidden="true"
+          >
+            <path
+              d="M0 0 H0.5 C0.5 6 15.5 9 15.5 16 V40 C15.5 47 0.5 50 0.5 56 H0 Z"
+              className="fill-[var(--bg-sidebar)] transition-colors group-hover:fill-[var(--bg-elevated)]"
+            />
+            <path
+              d="M0.5 0 C0.5 6 15.5 9 15.5 16 V40 C15.5 47 0.5 50 0.5 56"
+              fill="none"
+              strokeWidth="1"
+              className="stroke-[var(--border-subtle)] transition-colors group-hover:stroke-[var(--accent-border)]"
+            />
+          </svg>
+          <span className="relative z-10 -ml-0.5 flex items-center justify-center">
+            {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+          </span>
+        </button>
+        {sidebarContent(false)}
       </aside>
+
+      {/* Mobile Drawer */}
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 flex md:hidden">
+          <div
+            className="fixed inset-0 bg-black/50 backdrop-blur-[1px]"
+            onClick={() => setMobileOpen(false)}
+          />
+          <aside className="ops-sidebar relative z-10 flex w-64 max-w-[82vw] flex-col border-r shadow-2xl">
+            {sidebarContent(true)}
+          </aside>
+        </div>
+      )}
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Mobile Top Bar */}
+        <div className="ops-sidebar flex h-12 shrink-0 items-center justify-between border-b px-4 md:hidden">
+          <button
+            onClick={() => setMobileOpen(true)}
+            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <span className="text-[14px] font-semibold text-[var(--text-primary)]">
+            {currentNav ? t(currentNav.key) : 'WebOps'}
+          </span>
+          <button
+            onClick={toggleTheme}
+            title={t('nav.switchTheme')}
+            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+          >
+            {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+        </div>
+
         <Outlet />
       </main>
     </div>

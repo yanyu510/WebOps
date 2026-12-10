@@ -34,6 +34,7 @@ import { api } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { confirmDialog, toast as globalToast } from '../stores/feedbackStore';
 import type {
   ConnectivityMatrixResult,
   DockerPortMapping,
@@ -59,7 +60,7 @@ const TableFilterInput: React.FC<{
       value={value}
       onChange={(e) => onChange(e.target.value)}
       placeholder={placeholder}
-      className="w-44 rounded-lg border border-slate-700/80 bg-slate-900/90 py-1 pl-7 pr-6 text-[11px] text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none sm:w-56"
+      className="ops-input w-48 rounded-lg py-1.5 pl-7 pr-6 text-[13px] sm:w-60"
     />
     {value && (
       <button
@@ -87,7 +88,6 @@ export const NetworkPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState('');
-  const [toast, setToast] = useState('');
 
   // Commit-Confirm safety mode (Dead Man's Switch)
   const [safeConfirmMode, setSafeConfirmMode] = useState(true);
@@ -183,8 +183,7 @@ export const NetworkPage: React.FC = () => {
   const [peerFilter, setPeerFilter] = useState('');
 
   const notify = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 4000);
+    globalToast.success(msg);
   };
 
   // Auto-select first online host (or first host)
@@ -560,12 +559,15 @@ export const NetworkPage: React.FC = () => {
 
   const handleSwitchVersion = async (snap: FirewallSnapshot) => {
     if (!selectedHostId) return;
-    const ok = window.confirm(
-      L(
-        `确定要将防火墙切换至 v${snap.version} (${snap.label}) 吗？${safeConfirmMode ? '（已启用 60 秒自动回滚保护）' : ''}`,
-        `Switch firewall to v${snap.version} (${snap.label})?${safeConfirmMode ? ' (60s auto-rollback protection enabled)' : ''}`
-      )
-    );
+    const ok = await confirmDialog({
+      title: L('切换防火墙规则版本', 'Switch Firewall Version'),
+      message: L(
+        `确定要将防火墙切换至 v${snap.version} (${snap.label}) 吗？${safeConfirmMode ? '\n已启用 60 秒自动回滚保护，若连接中断将自动恢复。' : ''}`,
+        `Switch firewall to v${snap.version} (${snap.label})?${safeConfirmMode ? '\n60s auto-rollback protection is enabled.' : ''}`
+      ),
+      confirmText: L('切换版本', 'Switch Version'),
+      danger: !safeConfirmMode,
+    });
     if (!ok) return;
     setBusy(true);
     setErrMsg('');
@@ -588,9 +590,13 @@ export const NetworkPage: React.FC = () => {
 
   const handleDeleteVersion = async (snap: FirewallSnapshot) => {
     if (!selectedHostId) return;
-    if (!window.confirm(L(`删除快照 v${snap.version} (${snap.label})？`, `Delete snapshot v${snap.version} (${snap.label})?`))) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: L('删除版本快照', 'Delete Snapshot'),
+      message: L(`确定删除快照 v${snap.version} (${snap.label}) 吗？`, `Delete snapshot v${snap.version} (${snap.label})?`),
+      confirmText: L('删除', 'Delete'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.del(`/api/network/${selectedHostId}/firewall/versions/${snap.id}`);
       await loadAll(selectedHostId);
@@ -688,29 +694,20 @@ export const NetworkPage: React.FC = () => {
   const warnCount = (overview?.listeningPorts || []).filter((p) => p.riskLevel === 'warn').length;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#0b0f17] text-slate-100">
-      {/* Header & Host Selector */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-[#0e1420] px-6 py-3.5">
+    <div className="ops-canvas flex h-full flex-col overflow-hidden">
+      {/* Tier 1: Compact Unified Header & Controls */}
+      <div
+        style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+        className="flex flex-wrap items-center justify-between gap-3 border-b px-6 py-3"
+      >
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500/20 to-indigo-500/20 text-cyan-400 ring-1 ring-cyan-500/30">
-            <Shield className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-bold text-white">{L('网络与防火墙管理', 'Network & Firewall')}</h1>
-            <p className="text-[11px] text-slate-400">
-              {L(
-                '可视化管理 firewalld / nftables / iptables / Docker (DOCKER-USER)，支持 K8s 链保护、60s 防锁死回滚与版本切换',
-                'Visual firewalld / nftables / iptables / Docker (DOCKER-USER) manager with K8s protection, 60s commit-confirm & versioning'
-              )}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 style={{ color: 'var(--text-primary)' }} className="text-[18px] font-bold tracking-tight">
+            {L('网络与防火墙', 'Network & Firewall')}
+          </h1>
           <select
             value={selectedHostId}
             onChange={(e) => setSelectedHostId(e.target.value)}
-            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+            className="ops-input rounded-lg px-3 py-1.5 text-[13px] font-medium"
           >
             {hosts.length === 0 && <option value="">{L('暂无主机', 'No hosts')}</option>}
             {hosts.map((h) => (
@@ -720,7 +717,9 @@ export const NetworkPage: React.FC = () => {
               </option>
             ))}
           </select>
+        </div>
 
+        <div className="flex flex-wrap items-center gap-2">
           {canEdit && (
             <button
               onClick={() => setSafeConfirmMode((v) => !v)}
@@ -728,25 +727,30 @@ export const NetworkPage: React.FC = () => {
                 '开启后，每次下发或切换规则将在远端启动 60 秒自动回滚保护，防止误配锁死 SSH',
                 'When enabled, changes arm a 60s remote auto-rollback watchdog until you click Confirm'
               )}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium ${
                 safeConfirmMode
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-400'
               }`}
             >
               <ShieldCheck className="h-3.5 w-3.5" />
               {safeConfirmMode
-                ? L('60s 防锁死保护: 开', '60s Commit-Confirm: ON')
-                : L('60s 防锁死保护: 关', '60s Commit-Confirm: OFF')}
+                ? L('60s 防锁死: 开', '60s Commit-Confirm: ON')
+                : L('60s 防锁死: 关', '60s Commit-Confirm: OFF')}
             </button>
           )}
 
           <button
             onClick={() => selectedHostId && void loadAll(selectedHostId)}
             disabled={loading || !selectedHostId}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-secondary)',
+            }}
+            className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium hover:opacity-90 disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-sky-400' : ''}`} />
             {L('刷新', 'Refresh')}
           </button>
         </div>
@@ -754,17 +758,17 @@ export const NetworkPage: React.FC = () => {
 
       {/* Commit-Confirm Active Countdown Banner */}
       {pendingConfirm && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/15 px-6 py-3">
-          <div className="flex items-center gap-2.5 text-xs text-amber-200">
-            <Clock className="h-4 w-4 animate-pulse text-amber-400" />
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/40 bg-amber-500/12 px-6 py-2.5">
+          <div className="flex items-center gap-2.5 text-[13px] text-amber-300">
+            <Clock className="h-4 w-4 text-amber-400" />
             <div>
-              <span className="font-semibold text-amber-100">
+              <span className="font-semibold">
                 {L(
                   `防锁死倒计时：${countdown} 秒后若未确认将自动回滚！`,
                   `Commit-Confirm Watchdog: auto-rollback in ${countdown}s unless confirmed!`
                 )}
               </span>
-              <span className="ml-2 text-amber-200/80">
+              <span className="ml-2 opacity-85">
                 {L('SSH 探测已通过，确认业务正常后请点击保留变更。', 'SSH verified reachable. Confirm to keep changes permanently.')}
               </span>
             </div>
@@ -773,7 +777,7 @@ export const NetworkPage: React.FC = () => {
             <button
               onClick={() => void handleConfirmPending()}
               disabled={busy}
-              className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-[13px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               <Check className="h-3.5 w-3.5" />
               {L('确认保留变更', 'Confirm Keep')}
@@ -781,7 +785,7 @@ export const NetworkPage: React.FC = () => {
             <button
               onClick={() => void handleRollbackPending()}
               disabled={busy}
-              className="flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/20 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30 disabled:opacity-50"
+              className="flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 py-1.5 text-[13px] font-medium text-rose-400 hover:bg-rose-500/25 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               {L('立即回滚', 'Rollback Now')}
@@ -790,89 +794,153 @@ export const NetworkPage: React.FC = () => {
         </div>
       )}
 
-      {/* Engine Status Strip + Drift Banner */}
-      {fw && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 bg-[#0d121d] px-6 py-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`rounded-md px-2 py-0.5 font-medium ${
-                fw.firewalldActive
-                  ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
-                  : 'bg-slate-800 text-slate-400'
-              }`}
-            >
-              firewalld: {fw.firewalldActive ? `ON (${fw.firewalldBackend || 'nftables'})` : 'OFF'}
+      {/* Tier 2: Combined Tabs + Plain Typographic Engine Status Strip */}
+      <div
+        style={{ backgroundColor: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
+        className="flex flex-wrap items-center justify-between gap-2 border-b px-6"
+      >
+        <div className="flex items-center gap-1 overflow-x-auto">
+          {(
+            [
+              {
+                id: 'overview',
+                icon: ShieldAlert,
+                label: L('暴露面与网络', 'Exposure & Net'),
+                badge: dangerCount > 0 ? `${dangerCount}` : undefined,
+                badgeTone: 'rose',
+              },
+              {
+                id: 'rules',
+                icon: Shield,
+                label: L('防火墙规则', 'Rules'),
+              },
+              {
+                id: 'docker',
+                icon: Container,
+                label: L('Docker', 'Docker'),
+                badge: fw?.dockerPorts?.length ? `${fw.dockerPorts.length}` : undefined,
+                badgeTone: 'sky',
+              },
+              {
+                id: 'versions',
+                icon: History,
+                label: L('版本切换', 'Versions'),
+                badge: versions.length ? `${versions.length}` : undefined,
+                badgeTone: 'neutral',
+              },
+              {
+                id: 'diagnostics',
+                icon: NetworkIcon,
+                label: L('模拟与诊断', 'Diagnostics'),
+              },
+            ] as const
+          ).map((tItem) => {
+            const Icon = tItem.icon;
+            const active = tab === tItem.id;
+            return (
+              <button
+                key={tItem.id}
+                onClick={() => setTab(tItem.id)}
+                className={`flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2.5 text-[13.5px] font-medium ${
+                  active
+                    ? 'border-sky-500 text-sky-400'
+                    : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {tItem.label}
+                {'badge' in tItem && tItem.badge && (
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] font-semibold leading-none ${
+                      tItem.badgeTone === 'rose'
+                        ? 'bg-rose-500/15 text-rose-400'
+                        : tItem.badgeTone === 'sky'
+                        ? 'bg-sky-500/15 text-sky-400'
+                        : 'bg-slate-500/15 text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {tItem.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Plain Typographic Engine Metadata Strip (Zero Rainbow Capsule Clutter) */}
+        {fw && (
+          <div
+            style={{ color: 'var(--text-muted)' }}
+            className="hidden flex-wrap items-center gap-x-3 gap-y-1 py-2 font-mono text-[12px] xl:flex"
+          >
+            <span>
+              firewalld{' '}
+              <strong className={fw.firewalldActive ? 'text-emerald-400' : ''}>
+                {fw.firewalldActive ? 'ON' : 'OFF'}
+              </strong>
             </span>
-            <span
-              className={`rounded-md px-2 py-0.5 font-medium ${
-                fw.nftablesActive || fw.nftablesTables.length > 0
-                  ? 'bg-teal-500/15 text-teal-300 ring-1 ring-teal-500/30'
-                  : 'bg-slate-800 text-slate-400'
-              }`}
-            >
-              nftables: {fw.nftablesAvailable ? `${fw.nftablesTables.length} ${L('表', 'tables')}` : 'N/A'}
+            <span className="opacity-35">·</span>
+            <span>
+              nft{' '}
+              <strong style={{ color: 'var(--text-secondary)' }}>
+                {fw.nftablesAvailable ? `${fw.nftablesTables.length}t` : 'N/A'}
+              </strong>
             </span>
-            <span
-              className={`rounded-md px-2 py-0.5 font-medium ${
-                fw.iptablesAvailable
-                  ? 'bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30'
-                  : 'bg-slate-800 text-slate-400'
-              }`}
-            >
-              iptables: {fw.iptablesAvailable ? fw.iptablesVariant || 'available' : 'N/A'}
+            <span className="opacity-35">·</span>
+            <span>
+              ipt{' '}
+              <strong style={{ color: 'var(--text-secondary)' }}>
+                {fw.iptablesAvailable ? fw.iptablesVariant || 'ok' : 'N/A'}
+              </strong>
             </span>
-            <span
-              className={`rounded-md px-2 py-0.5 font-medium ${
-                fw.dockerRunning
-                  ? 'bg-blue-500/15 text-blue-300 ring-1 ring-blue-500/30'
-                  : 'bg-slate-800 text-slate-500'
-              }`}
-            >
-              Docker: {fw.dockerRunning ? `ON (${fw.dockerPorts.length} ${L('映射端口', 'ports')})` : 'OFF'}
+            <span className="opacity-35">·</span>
+            <span>
+              Docker{' '}
+              <strong className={fw.dockerRunning ? 'text-sky-400' : ''}>
+                {fw.dockerRunning ? 'ON' : 'OFF'}
+              </strong>
             </span>
             {fw.k8sDetected && (
-              <span className="rounded-md bg-violet-500/15 px-2 py-0.5 font-medium text-violet-300 ring-1 ring-violet-500/30">
-                K8s/CNI: {L('只读保护', 'Protected')}
-              </span>
+              <>
+                <span className="opacity-35">·</span>
+                <span className="font-sans font-medium text-amber-400">K8s {L('只读保护', 'Protected')}</span>
+              </>
             )}
-            <span className="flex items-center gap-1 rounded-md bg-slate-800/80 px-2 py-0.5 text-slate-300">
-              <Lock className="h-3 w-3 text-emerald-400" />
-              SSH :{fw.sshPort}
+            <span className="opacity-35">·</span>
+            <span className="inline-flex items-center gap-1">
+              <Lock className="h-3 w-3 text-emerald-500" />
+              :{fw.sshPort}
             </span>
             {fw.activeVersion > 0 && (
-              <span className="flex items-center gap-1 rounded-md bg-indigo-500/15 px-2 py-0.5 text-indigo-300 ring-1 ring-indigo-500/30">
-                <GitBranch className="h-3 w-3" />
-                v{fw.activeVersion} ({fw.configHash})
-              </span>
+              <>
+                <span className="opacity-35">·</span>
+                <span className="inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
+                  <GitBranch className="h-3 w-3" />v{fw.activeVersion}
+                </span>
+              </>
+            )}
+            {fw.drifted && (
+              <button
+                onClick={() => {
+                  setSnapLabel(L('纳管外部变更', 'Captured External Drift'));
+                  setTab('versions');
+                }}
+                className="inline-flex items-center gap-1 font-sans font-medium text-amber-400 underline hover:opacity-80"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {L('检测到外部漂移', 'Drifted')}
+              </button>
             )}
           </div>
+        )}
+      </div>
 
-          {fw.drifted && (
-            <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 text-amber-300">
-              <AlertTriangle className="h-3.5 w-3.5" />
-              <span>{L('检测到外部手工变更（与活跃版本不一致）', 'Config drift detected (modified outside WebOps)')}</span>
-              {canEdit && (
-                <button
-                  onClick={() => {
-                    setSnapLabel(L('纳管外部变更', 'Captured External Drift'));
-                    setTab('versions');
-                  }}
-                  className="underline hover:text-amber-100"
-                >
-                  {L('去纳管/对比', 'Inspect')}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Alerts & Engine Warnings */}
-      {(errMsg || toast || (fw?.warnings && fw.warnings.length > 0)) && (
+      {/* Inline Warnings & Errors Only (Success uses Global Toast) */}
+      {(errMsg || (fw?.warnings && fw.warnings.length > 0)) && (
         <div className="space-y-1.5 px-6 pt-3">
           {fw?.warnings && fw.warnings.length > 0 && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-[13px] text-amber-300">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
               <div className="space-y-0.5">
                 {fw.warnings.map((w, i) => (
                   <div key={i}>{w}</div>
@@ -881,92 +949,15 @@ export const NetworkPage: React.FC = () => {
             </div>
           )}
           {errMsg && (
-            <div className="flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+            <div className="flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-[13px] text-rose-400">
               <span>{errMsg}</span>
-              <button onClick={() => setErrMsg('')} className="text-rose-400 hover:text-rose-200">
-                ✕
-              </button>
-            </div>
-          )}
-          {toast && (
-            <div className="flex items-center justify-between rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
-              <span>{toast}</span>
-              <button onClick={() => setToast('')} className="text-emerald-400 hover:text-emerald-200">
+              <button onClick={() => setErrMsg('')} className="hover:opacity-80">
                 ✕
               </button>
             </div>
           )}
         </div>
       )}
-
-      {/* Navigation Tabs */}
-      <div className="flex items-center gap-1 border-b border-slate-800/80 px-6 pt-3">
-        {(
-          [
-            {
-              id: 'overview',
-              icon: ShieldAlert,
-              label: L('暴露面体检与网络', 'Exposure & Network'),
-              badge: dangerCount > 0 ? `${dangerCount}` : undefined,
-              badgeTone: 'rose',
-            },
-            {
-              id: 'rules',
-              icon: Shield,
-              label: L('防火墙规则', 'Firewall Rules'),
-            },
-            {
-              id: 'docker',
-              icon: Container,
-              label: L('Docker 规则 (DOCKER-USER)', 'Docker (DOCKER-USER)'),
-              badge: fw?.dockerPorts?.length ? `${fw.dockerPorts.length}` : undefined,
-              badgeTone: 'blue',
-            },
-            {
-              id: 'versions',
-              icon: History,
-              label: L('版本管理与切换', 'Versions & Diff'),
-              badge: versions.length ? `${versions.length}` : undefined,
-              badgeTone: 'indigo',
-            },
-            {
-              id: 'diagnostics',
-              icon: NetworkIcon,
-              label: L('模拟与连通性诊断', 'Simulator & Matrix'),
-            },
-          ] as const
-        ).map((tItem) => {
-          const Icon = tItem.icon;
-          const active = tab === tItem.id;
-          return (
-            <button
-              key={tItem.id}
-              onClick={() => setTab(tItem.id)}
-              className={`flex items-center gap-1.5 border-b-2 px-3.5 py-2.5 text-xs font-medium transition ${
-                active
-                  ? 'border-cyan-400 text-cyan-300'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {tItem.label}
-              {'badge' in tItem && tItem.badge && (
-                <span
-                  className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
-                    tItem.badgeTone === 'rose'
-                      ? 'bg-rose-500/20 text-rose-300'
-                      : tItem.badgeTone === 'blue'
-                      ? 'bg-blue-500/20 text-blue-300'
-                      : 'bg-indigo-500/20 text-indigo-300'
-                  }`}
-                >
-                  {tItem.badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto p-6">
@@ -1259,15 +1250,17 @@ export const NetworkPage: React.FC = () => {
                             {canEdit && (
                               <button
                                 disabled={busy}
-                                onClick={() => {
-                                  if (
-                                    window.confirm(
-                                      L(
-                                        `确定要封禁来源 IP ${peer.remoteIp} 吗？（同时拦截宿主机与 Docker 容器）`,
-                                        `Ban remote IP ${peer.remoteIp} across host & Docker?`
-                                      )
-                                    )
-                                  ) {
+                                onClick={async () => {
+                                  const ok = await confirmDialog({
+                                    title: L('封禁远端 IP', 'Ban Remote IP'),
+                                    message: L(
+                                      `确定要封禁来源 IP ${peer.remoteIp} 吗？（同时拦截宿主机与 Docker 容器）`,
+                                      `Ban remote IP ${peer.remoteIp} across host & Docker?`
+                                    ),
+                                    confirmText: L('确认封禁', 'Ban IP'),
+                                    danger: true,
+                                  });
+                                  if (ok) {
                                     void applyFirewall(
                                       {
                                         plane: 'quick_ban',
@@ -2510,11 +2503,11 @@ export const NetworkPage: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-500/30 bg-blue-500/10 p-4">
                   <div className="flex items-start gap-3">
                     <Container className="mt-0.5 h-5 w-5 shrink-0 text-blue-400" />
-                    <div className="text-xs">
-                      <div className="font-semibold text-blue-100">
+                    <div>
+                      <div className="text-[14px] font-semibold text-blue-100">
                         {L('Docker 容器防火墙管理中心（基于官方 DOCKER-USER 链）', 'Docker Firewall Center (Official DOCKER-USER Chain)')}
                       </div>
-                      <p className="mt-1 text-blue-200/80">
+                      <p className="mt-1 text-[13px] leading-relaxed text-slate-300">
                         {L(
                           'Docker 自动维护 DOCKER 链且会绕过宿主机 INPUT。WebOps 将您的容器白名单/封禁策略统一编排在 DOCKER-USER 链，自动保留末尾 RETURN 规则确保容器正常通信。',
                           'Docker auto-manages DOCKER chain and bypasses host INPUT. WebOps orchestrates container policies in DOCKER-USER while preserving the trailing RETURN rule.'

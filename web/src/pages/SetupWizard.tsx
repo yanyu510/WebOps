@@ -1,12 +1,14 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Cpu, Globe, KeyRound, ShieldCheck } from 'lucide-react';
+import { Cpu, Globe, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { useTheme } from '../stores/themeStore';
 
 export const SetupWizard: React.FC = () => {
   const { locale, toggleLocale, t } = useI18n();
+  const { isDark, toggleTheme } = useTheme();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -47,97 +49,117 @@ export const SetupWizard: React.FC = () => {
   };
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center bg-[#0b0f17] p-6">
-      <button
-        onClick={toggleLocale}
-        className="absolute right-5 top-5 flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-300"
-      >
-        <Globe className="h-3.5 w-3.5 text-cyan-400" />
-        {locale === 'en' ? '简体中文' : 'English'}
-      </button>
+    <div className="ops-auth-grid relative flex min-h-screen items-center justify-center p-6">
+      <div className="absolute right-5 top-5 flex items-center gap-2">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={t('nav.switchTheme')}
+          className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-secondary)] shadow-sm hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+        >
+          {isDark ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-sky-600" />}
+          {isDark ? t('nav.themeLight') : t('nav.themeDark')}
+        </button>
+        <button
+          type="button"
+          onClick={toggleLocale}
+          className="flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-secondary)] shadow-sm hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+        >
+          <Globe className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+          {locale === 'en' ? '简体中文' : 'English'}
+        </button>
+      </div>
 
-      <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-[#101725] p-8 shadow-2xl shadow-black/50">
-        <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 shadow-lg shadow-cyan-500/25">
-            <Cpu className="h-6 w-6 text-white" />
+      <div className="ops-card w-full max-w-lg rounded-2xl p-8">
+        <div className="mb-6 flex items-center gap-3.5">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]">
+            <Cpu className="h-6 w-6" />
           </div>
           <div>
-            <h1 className="text-xl font-bold text-white">{t('setup.title')}</h1>
-            <p className="text-xs text-slate-400">{t('setup.desc')}</p>
+            <h1 className="text-[20px] font-bold tracking-tight text-[var(--text-primary)]">{t('setup.title')}</h1>
+            <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">{t('setup.desc')}</p>
           </div>
         </div>
 
         {error && (
-          <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+          <div className="mb-4 rounded-lg border border-rose-500/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[13px] text-[var(--status-danger-text)]">
             {error}
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">{t('setup.username')}</label>
+            <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+              {t('setup.username')}
+            </label>
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
-              className="w-full rounded-lg border border-slate-700 bg-slate-900/90 px-3.5 py-2 text-sm text-white focus:border-cyan-500 focus:outline-none"
+              className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">{t('setup.password')}</label>
+              <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+                {t('setup.password')}
+              </label>
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
                 placeholder={t('setup.passwordPlaceholder')}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900/90 px-3.5 py-2 text-sm text-white focus:border-cyan-500 focus:outline-none"
+                className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
               />
             </div>
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">{t('setup.confirmPassword')}</label>
+              <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+                {t('setup.confirmPassword')}
+              </label>
               <input
                 type="password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 required
                 placeholder={t('setup.confirmPlaceholder')}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900/90 px-3.5 py-2 text-sm text-white focus:border-cyan-500 focus:outline-none"
+                className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">{t('setup.defaultCluster')}</label>
+            <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">
+              {t('setup.defaultCluster')}
+            </label>
             <input
               value={defaultClusterName}
               onChange={(e) => setDefaultClusterName(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900/90 px-3.5 py-2 text-sm text-white focus:border-cyan-500 focus:outline-none"
+              className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
             />
           </div>
 
-          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-800 bg-slate-900/50 p-3.5">
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 hover:border-[var(--border-strong)]">
             <input
               type="checkbox"
               checked={generateDefaultKey}
               onChange={(e) => setGenerateDefaultKey(e.target.checked)}
-              className="mt-0.5 h-4 w-4 rounded border-slate-600 accent-cyan-500"
+              className="mt-1 h-4 w-4 rounded accent-sky-600"
             />
-            <div className="text-xs">
-              <div className="flex items-center gap-1.5 font-medium text-slate-200">
-                <KeyRound className="h-3.5 w-3.5 text-cyan-400" />
+            <div className="text-[13px]">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                <KeyRound className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                 {t('setup.genKeyTitle')}
               </div>
-              <p className="mt-0.5 text-slate-400">{t('setup.genKeyDesc')}</p>
+              <p className="mt-1 leading-relaxed text-[var(--text-muted)]">{t('setup.genKeyDesc')}</p>
             </div>
           </label>
 
           <button
             type="submit"
             disabled={submitting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 py-2.5 text-sm font-semibold text-white shadow-lg shadow-cyan-500/20 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50"
+            className="ops-btn-primary keep-white flex w-full items-center justify-center gap-2 rounded-lg py-2.5 text-[14px] font-semibold disabled:opacity-50"
           >
             <ShieldCheck className="h-4 w-4" />
             {submitting ? t('setup.submitting') : t('setup.submit')}

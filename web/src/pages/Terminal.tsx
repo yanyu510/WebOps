@@ -30,6 +30,7 @@ import { TerminalAssistantPanel } from '../components/TerminalAssistantPanel';
 import { TerminalPane, type TerminalPaneHandle } from '../components/TerminalPane';
 import { useI18n } from '../i18n';
 import { useAppStore, type TerminalLayout } from '../stores/appStore';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import { useTransferStore } from '../stores/transferStore';
 import type { Playbook, TerminalHistoryItem } from '../types';
 import { formatBps, formatBytes } from '../utils/format';
@@ -142,17 +143,20 @@ export const TerminalPage: React.FC = () => {
   };
 
   const handleClearHistory = async () => {
-    if (
-      !confirm(
-        L(
-          '确定清空本地已记录的输入历史命令吗？（不会修改远端服务器的 ~/.bash_history）',
-          'Clear locally recorded command history? (Remote ~/.bash_history will not be modified)'
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('清空本地历史命令', 'Clear Command History'),
+      message: L(
+        '确定清空本地已记录的输入历史命令吗？（不会修改远端服务器的 ~/.bash_history）',
+        'Clear locally recorded command history? (Remote ~/.bash_history will not be modified)'
+      ),
+      confirmText: L('清空', 'Clear'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del('/api/terminal/history');
     await loadHistory(activeHostId);
+    toast.success(L('已清空本地历史命令', 'Cleared local command history'));
   };
 
   // Terminal recording state (single window recording -> reusable host-independent Playbook)
@@ -256,7 +260,7 @@ export const TerminalPage: React.FC = () => {
     }
   };
 
-  const handleToggleRecordPane = (paneId: string, hostName: string) => {
+  const handleToggleRecordPane = async (paneId: string, hostName: string) => {
     if (recordingPaneId === paneId) {
       // Stop recording and open Save Playbook review/edit modal
       const cmds = paneRefs.current[paneId]?.getRecordedCommands() || [];
@@ -283,16 +287,17 @@ export const TerminalPage: React.FC = () => {
 
     // If another pane was recording, confirm before switching
     if (recordingPaneId && recordingPaneId !== paneId) {
-      if (
-        !confirm(
-          L(
-            '当前已有其他窗口正在录制，是否放弃该录制并切换到当前窗口重新录制？',
-            'Another pane is currently recording. Discard it and start recording in this pane?'
-          )
-        )
-      ) {
-        return;
-      }
+      const ok = await confirmDialog({
+        title: L('切换录制窗口', 'Switch Recording Pane'),
+        message: L(
+          '当前已有其他窗口正在录制，是否放弃该录制并切换到当前窗口重新录制？',
+          'Another pane is currently recording. Discard it and start recording in this pane?'
+        ),
+        confirmText: L('切换录制', 'Switch'),
+        cancelText: L('取消', 'Cancel'),
+        danger: true,
+      });
+      if (!ok) return;
       paneRefs.current[recordingPaneId]?.resetRecording();
     }
 
@@ -305,7 +310,7 @@ export const TerminalPage: React.FC = () => {
   const handleSaveRecordedPlaybook = async (andGoExecute: boolean) => {
     if (!saveRecModal) return;
     if (!saveRecModal.name.trim() || !saveRecModal.script.trim()) {
-      alert(L('请填写剧本名称和脚本内容', 'Please enter both playbook name and script'));
+      toast.warning(L('请填写剧本名称和脚本内容', 'Please enter both playbook name and script'));
       return;
     }
     setSavingRec(true);
@@ -317,12 +322,13 @@ export const TerminalPage: React.FC = () => {
         script: saveRecModal.script,
       });
       setSaveRecModal(null);
+      toast.success(L(`剧本「${created.name}」已保存`, `Playbook "${created.name}" saved`));
       if (andGoExecute) {
         setPendingPlaybook(created);
         navigate('/tasks');
       }
     } catch (err: any) {
-      alert(`${L('保存剧本失败', 'Failed to save playbook')}: ${err.message}`);
+      toast.error(`${L('保存剧本失败', 'Failed to save playbook')}: ${err.message}`);
     } finally {
       setSavingRec(false);
     }
@@ -374,7 +380,7 @@ export const TerminalPage: React.FC = () => {
 
   const handleAssistantExecute = (cmd: string) => {
     if (terminalPanes.length === 0) {
-      alert(L('请先在左侧选择至少一台主机打开终端窗口', 'Please open at least one terminal pane from the left sidebar first'));
+      toast.warning(L('请先在左侧选择至少一台主机打开终端窗口', 'Please open at least one terminal pane from the left sidebar first'));
       return;
     }
     const payload = cmd.endsWith('\n') ? cmd : cmd + '\n';

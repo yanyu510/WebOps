@@ -28,6 +28,7 @@ import { api, getToken } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import { useTransferStore } from '../stores/transferStore';
 import type { FileEntry, TransferJob } from '../types';
 import { formatBps, formatBytes, formatTime } from '../utils/format';
@@ -153,8 +154,9 @@ export const FilesPage: React.FC = () => {
       Array.from(fileList).forEach((f) => fd.append('files', f));
       await api.post(`/api/files/${sftpHostId}/upload`, fd);
       await loadDirectory(sftpHostId, curPath);
+      toast.success(L('文件上传完成', 'File upload complete'));
     } catch (err: any) {
-      alert(`${L('上传失败', 'Upload failed')}: ${err.message}`);
+      toast.error(`${L('上传失败', 'Upload failed')}: ${err.message}`);
     } finally {
       setUploadingSingle(false);
     }
@@ -167,7 +169,7 @@ export const FilesPage: React.FC = () => {
       );
       setEditingFile(res);
     } catch (err: any) {
-      alert(`${L('无法编辑文件', 'Cannot edit file')}: ${err.message}`);
+      toast.error(`${L('无法编辑文件', 'Cannot edit file')}: ${err.message}`);
     }
   };
 
@@ -178,8 +180,9 @@ export const FilesPage: React.FC = () => {
       await api.put(`/api/files/${sftpHostId}/write`, editingFile);
       setEditingFile(null);
       await loadDirectory(sftpHostId, curPath);
+      toast.success(L('文件已保存', 'File saved'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     } finally {
       setSavingFile(false);
     }
@@ -194,17 +197,20 @@ export const FilesPage: React.FC = () => {
   };
 
   const handleRemove = async (entry: FileEntry) => {
-    if (
-      !confirm(
-        L(
-          `确定删除 ${entry.isDir ? '目录' : '文件'}「${entry.path}」吗？`,
-          `Delete ${entry.isDir ? 'directory' : 'file'} "${entry.path}"?`
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('删除文件/目录', 'Delete Item'),
+      message: L(
+        `确定删除 ${entry.isDir ? '目录' : '文件'}「${entry.path}」吗？`,
+        `Delete ${entry.isDir ? 'directory' : 'file'} "${entry.path}"?`
+      ),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del(`/api/files/${sftpHostId}/remove?path=${encodeURIComponent(entry.path)}`);
     await loadDirectory(sftpHostId, curPath);
+    toast.success(L(`已删除 ${entry.name}`, `Deleted ${entry.name}`));
   };
 
   const handleChmod = async (entry: FileEntry) => {
@@ -268,11 +274,11 @@ export const FilesPage: React.FC = () => {
   const handleStartMultiDownload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (dlHostIds.length === 0) {
-      alert(L('请至少选择一台目标主机', 'Please select at least one host'));
+      toast.warning(L('请至少选择一台目标主机', 'Please select at least one host'));
       return;
     }
     if (!dlRemotePath.trim()) {
-      alert(L('请填写远端文件或目录路径', 'Please enter a remote file or directory path'));
+      toast.warning(L('请填写远端文件或目录路径', 'Please enter a remote file or directory path'));
       return;
     }
     setDlRunning(true);
@@ -305,11 +311,11 @@ export const FilesPage: React.FC = () => {
   const handleStartMultiUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (syncHostIds.length === 0) {
-      alert(L('请至少选择一台目标主机', 'Please select at least one target host'));
+      toast.warning(L('请至少选择一台目标主机', 'Please select at least one target host'));
       return;
     }
     if (selectedFiles.length === 0) {
-      alert(L('请选择需要上传的文件', 'Please select files to upload'));
+      toast.warning(L('请选择需要上传的文件', 'Please select files to upload'));
       return;
     }
     setSubmittingJob(true);
@@ -328,7 +334,7 @@ export const FilesPage: React.FC = () => {
       });
       setSelectedFiles([]);
     } catch (err: any) {
-      alert(`${L('启动分发任务失败', 'Failed to start transfer job')}: ${err.message}`);
+      toast.error(`${L('启动分发任务失败', 'Failed to start transfer job')}: ${err.message}`);
     } finally {
       setSubmittingJob(false);
     }
@@ -342,7 +348,7 @@ export const FilesPage: React.FC = () => {
         resumeFileInputRef.current?.click();
       }
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -350,18 +356,25 @@ export const FilesPage: React.FC = () => {
     try {
       await pauseJob(job.id);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleStopJob = async (job: TransferJob) => {
-    if (!confirm(L('确定停止该上传分发任务？未完成主机的临时断点将被清理。', 'Stop this transfer job? Incomplete partial files will be cleaned up.'))) {
+    const ok = await confirmDialog({
+      title: L('停止传输任务', 'Stop Transfer Job'),
+      message: L('确定停止该上传分发任务？未完成主机的临时断点将被清理。', 'Stop this transfer job? Incomplete partial files will be cleaned up.'),
+      confirmText: L('停止任务', 'Stop Job'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) {
       return;
     }
     try {
       await stopJob(job.id);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -369,16 +382,23 @@ export const FilesPage: React.FC = () => {
     try {
       await retryJob(job.id);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleDeleteJob = async (job: TransferJob) => {
-    if (!confirm(L('确定删除该传输任务记录？', 'Delete this transfer job record?'))) return;
+    const ok = await confirmDialog({
+      title: L('删除传输记录', 'Delete Transfer Record'),
+      message: L('确定删除该传输任务记录？', 'Delete this transfer job record?'),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await deleteJob(job.id);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -979,7 +999,7 @@ export const FilesPage: React.FC = () => {
             onChange={(e) => {
               const picked = Array.from(e.target.files || []);
               if (reselectJobId && picked.length > 0) {
-                void resumeJob(reselectJobId, picked).catch((err: any) => alert(err.message));
+                void resumeJob(reselectJobId, picked).catch((err: any) => toast.error(err.message));
               }
               setReselectJobId(null);
               e.target.value = '';
@@ -1374,7 +1394,7 @@ export const FilesPage: React.FC = () => {
                       .download(`/api/files/${sftpHostId}/download?path=${encodeURIComponent(editingFile.path)}`, {
                         fallbackFilename: name,
                       })
-                      .catch((err: any) => alert(err.message));
+                      .catch((err: any) => toast.error(err.message));
                   }}
                   className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
                 >

@@ -18,6 +18,12 @@ export const zhCN = {
   'nav.collapseSidebar': '收起左侧菜单栏',
   'nav.expandSidebar': '展开左侧菜单栏',
   'nav.switchLang': 'Switch to English',
+  'nav.switchTheme': '切换浅色/暗色主题',
+  'nav.theme': '界面主题',
+  'nav.themeLight': '浅色',
+  'nav.themeDark': '暗色',
+  'nav.switchToLight': '切换为浅色主题',
+  'nav.switchToDark': '切换为暗色主题',
 
   // Common
   'common.cancel': '取消',

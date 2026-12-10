@@ -58,7 +58,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadingAuth: true,
 
   terminalPanes: [],
-  terminalLayout: '2x2',
+  terminalLayout: '1x1',
   syncMode: false,
   preselectedHostIds: [],
   pendingPlaybook: null,
@@ -92,7 +92,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   logout: () => {
     setToken(null);
-    set({ user: null, clusters: [], hosts: [], sshKeys: [], overview: null, terminalPanes: [] });
+    set({ user: null, clusters: [], hosts: [], sshKeys: [], overview: null, terminalPanes: [], terminalLayout: '1x1' });
   },
 
   refreshInventory: async () => {
@@ -152,9 +152,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   removeTerminalPane: (paneId) => {
-    set((s) => ({
-      terminalPanes: s.terminalPanes.filter((p) => p.paneId !== paneId),
-    }));
+    set((s) => {
+      const next = s.terminalPanes.filter((p) => p.paneId !== paneId);
+      return {
+        terminalPanes: next,
+        terminalLayout: next.length <= 1 ? '1x1' : s.terminalLayout,
+      };
+    });
   },
 
   togglePaneSync: (paneId) => {

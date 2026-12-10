@@ -1,35 +1,397 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
 
+/* ==========================================================================
+   WebOps Design System Tokens — Dual Theme (Precision Dark & Architectural Light)
+   ========================================================================== */
+
+:root,
+:root[data-theme="dark"] {
+  --bg-canvas: #090c12;
+  --bg-sidebar: #0d111a;
+  --bg-surface: #121824;
+  --bg-surface-2: #161e2e;
+  --bg-surface-subtle: #161e2e;
+  --bg-elevated: #1b2538;
+  --bg-surface-hover: #1b2538;
+  --bg-input: #0c1018;
+  --bg-table-head: #101623;
+  --bg-code: #080b10;
+
+  --border-subtle: #1e293b;
+  --border-strong: #31415a;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #8b9bb4;
+  --text-faint: #64748b;
+
+  --accent: #0ea5e9;
+  --accent-hover: #38bdf8;
+  --accent-text: #38bdf8;
+  --accent-soft: rgba(14, 165, 233, 0.14);
+  --accent-border: rgba(14, 165, 233, 0.35);
+
+  --status-ok: #10b981;
+  --status-ok-text: #34d399;
+  --status-ok-soft: rgba(16, 185, 129, 0.14);
+  --status-warn: #f59e0b;
+  --status-warn-text: #fbbf24;
+  --status-warn-soft: rgba(245, 158, 11, 0.15);
+  --status-danger: #f43f5e;
+  --status-danger-text: #fb7185;
+  --status-danger-soft: rgba(244, 63, 94, 0.16);
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-elevated: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --grid-dot: rgba(148, 163, 184, 0.08);
+  --scrollbar-track: #0c111b;
+  --scrollbar-thumb: #243247;
+  --scrollbar-thumb-hover: #384d6b;
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="light"] {
+  --bg-canvas: #f3f5f9;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f8fafc;
+  --bg-surface-subtle: #f8fafc;
+  --bg-elevated: #eef2f7;
+  --bg-surface-hover: #eef2f7;
+  --bg-input: #ffffff;
+  --bg-table-head: #f8fafc;
+  --bg-code: #f1f5f9;
+
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-faint: #94a3b8;
+
+  --accent: #0284c7;
+  --accent-hover: #0369a1;
+  --accent-text: #0369a1;
+  --accent-soft: rgba(2, 132, 199, 0.10);
+  --accent-border: rgba(2, 132, 199, 0.32);
+
+  --status-ok: #059669;
+  --status-ok-text: #047857;
+  --status-ok-soft: rgba(5, 150, 105, 0.12);
+  --status-warn: #d97706;
+  --status-warn-text: #b45309;
+  --status-warn-soft: rgba(217, 119, 6, 0.12);
+  --status-danger: #e11d48;
+  --status-danger-text: #be123c;
+  --status-danger-soft: rgba(225, 29, 72, 0.12);
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 1px rgba(15, 23, 42, 0.03);
+  --shadow-elevated: 0 14px 36px rgba(15, 23, 42, 0.12);
+  --grid-dot: rgba(15, 23, 42, 0.07);
+  --scrollbar-track: #edf1f7;
+  --scrollbar-thumb: #cbd5e1;
+  --scrollbar-thumb-hover: #94a3b8;
+}
+
 @layer base {
+  html {
+    font-size: 16px;
+  }
+
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background-color: #0b0f17;
-    color: #e2e8f0;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1, h2, h3 {
+    letter-spacing: -0.02em;
   }
 
   code, pre, .font-mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     font-variant-numeric: tabular-nums;
+  }
+
+  button, a, input, select, textarea {
+    transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+    transition-duration: 160ms;
+    transition-timing-function: var(--ease-out-expo);
   }
 }
 
-/* Custom sleek dark scrollbars */
+/* Subtle architectural grid background for auth/setup screens */
+.ops-auth-grid {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Semantic surface utility classes */
+.ops-canvas {
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+.ops-sidebar {
+  background-color: var(--bg-sidebar);
+  border-color: var(--border-subtle);
+}
+.ops-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+.ops-surface-subtle {
+  background-color: var(--bg-surface-subtle);
+  border-color: var(--border-subtle);
+}
+.ops-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+.ops-input:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.ops-table-head {
+  background-color: var(--bg-table-head);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+}
+.ops-btn-primary {
+  background-color: var(--accent);
+  color: #ffffff;
+}
+.ops-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+/* Custom sleek scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0d1320;
+  background: var(--scrollbar-track);
 }
 ::-webkit-scrollbar-thumb {
-  background: #243247;
+  background: var(--scrollbar-thumb);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #334763;
+  background: var(--scrollbar-thumb-hover);
 }
 
 .xterm-viewport::-webkit-scrollbar {
   width: 6px;
+}
+
+/* Respect reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ==========================================================================
+   Comprehensive Light Theme Bridge for All Pages (Excluding Terminal Canvases)
+   Ensures every dark-authored page (Hosts, SSHKeys, Files, Tasks, Audit, etc.)
+   renders cleanly with WCAG-AA contrast in Light Mode.
+   ========================================================================== */
+
+:root[data-theme="light"] .bg-\[\#0b0f17\],
+:root[data-theme="light"] .bg-\[\#090c12\],
+:root[data-theme="light"] .bg-\[\#0b101b\],
+:root[data-theme="light"] .bg-\[\#0b111d\],
+:root[data-theme="light"] .bg-\[\#0c121e\] {
+  background-color: var(--bg-canvas) !important;
+}
+
+:root[data-theme="light"] .bg-\[\#0e1420\],
+:root[data-theme="light"] .bg-\[\#0d121d\],
+:root[data-theme="light"] .bg-\[\#0d1320\],
+:root[data-theme="light"] .bg-\[\#0d1320\]\/50,
+:root[data-theme="light"] .bg-\[\#0d1320\]\/95,
+:root[data-theme="light"] .bg-\[\#0f1624\],
+:root[data-theme="light"] .bg-\[\#0d1421\],
+:root[data-theme="light"] .bg-\[\#0e1523\],
+:root[data-theme="light"] .bg-\[\#0e1624\] {
+  background-color: var(--bg-sidebar) !important;
+}
+
+:root[data-theme="light"] .bg-\[\#101725\],
+:root[data-theme="light"] .bg-\[\#121a2b\],
+:root[data-theme="light"] .bg-\[\#101a2b\],
+:root[data-theme="light"] .bg-\[\#0e1c24\],
+:root[data-theme="light"] .bg-\[\#101c2d\],
+:root[data-theme="light"] .bg-\[\#131c2e\],
+:root[data-theme="light"] .bg-\[\#0f1623\] {
+  background-color: var(--bg-surface) !important;
+  box-shadow: var(--shadow-card);
+}
+
+:root[data-theme="light"] .bg-\[\#070a10\],
+:root[data-theme="light"] .bg-\[\#080c13\],
+:root[data-theme="light"] .bg-\[\#090d14\]:not(.ops-terminal-dark) {
+  background-color: #f8fafc !important;
+}
+
+:root[data-theme="light"] .bg-slate-950,
+:root[data-theme="light"] .bg-slate-950\/90,
+:root[data-theme="light"] .bg-slate-950\/80,
+:root[data-theme="light"] .bg-slate-950\/75,
+:root[data-theme="light"] .bg-slate-950\/70,
+:root[data-theme="light"] .bg-slate-950\/60,
+:root[data-theme="light"] .bg-slate-950\/50,
+:root[data-theme="light"] .bg-slate-950\/40 {
+  background-color: #f1f5f9 !important;
+}
+
+:root[data-theme="light"] .bg-slate-900,
+:root[data-theme="light"] .bg-slate-900\/90,
+:root[data-theme="light"] .bg-slate-900\/80,
+:root[data-theme="light"] .bg-slate-900\/70,
+:root[data-theme="light"] .bg-slate-900\/60,
+:root[data-theme="light"] .bg-slate-900\/50 {
+  background-color: #f8fafc !important;
+}
+
+:root[data-theme="light"] .bg-slate-800,
+:root[data-theme="light"] .bg-slate-800\/90,
+:root[data-theme="light"] .bg-slate-800\/80,
+:root[data-theme="light"] .bg-slate-800\/70,
+:root[data-theme="light"] .bg-slate-800\/60,
+:root[data-theme="light"] .bg-slate-800\/50,
+:root[data-theme="light"] .bg-slate-800\/40,
+:root[data-theme="light"] .bg-slate-800\/30,
+:root[data-theme="light"] .bg-slate-700,
+:root[data-theme="light"] .bg-slate-700\/60 {
+  background-color: #edf2f7 !important;
+}
+
+:root[data-theme="light"] .bg-black\/30 {
+  background-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+:root[data-theme="light"] .hover\:bg-slate-800:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/70:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/60:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/50:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/40:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/30:hover,
+:root[data-theme="light"] .hover\:bg-slate-700:hover {
+  background-color: #e6ecf5 !important;
+}
+
+/* Borders */
+:root[data-theme="light"] .border-slate-800,
+:root[data-theme="light"] .border-slate-800\/90,
+:root[data-theme="light"] .border-slate-800\/80,
+:root[data-theme="light"] .border-slate-800\/70,
+:root[data-theme="light"] .border-slate-800\/60,
+:root[data-theme="light"] .divide-slate-800 > :not([hidden]) ~ :not([hidden]),
+:root[data-theme="light"] .divide-slate-800\/70 > :not([hidden]) ~ :not([hidden]),
+:root[data-theme="light"] .divide-slate-800\/60 > :not([hidden]) ~ :not([hidden]),
+:root[data-theme="light"] .divide-slate-800\/50 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #e2e8f0 !important;
+}
+
+:root[data-theme="light"] .border-slate-700,
+:root[data-theme="light"] .border-slate-700\/90,
+:root[data-theme="light"] .border-slate-700\/80,
+:root[data-theme="light"] .border-slate-600 {
+  border-color: #cbd5e1 !important;
+}
+
+/* Text contrast remapping (preserve white text inside solid colored CTA buttons & keep-white elements) */
+:root[data-theme="light"] .text-white:not(.keep-white):not(.ops-btn-primary):not([class*="bg-cyan-6"]):not([class*="bg-sky-6"]):not([class*="bg-blue-6"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-teal-6"]):not([class*="bg-indigo-6"]):not([class*="bg-amber-6"]):not([class*="from-cyan-"]):not([class*="from-emerald-"]) {
+  color: #0f172a !important;
+}
+:root[data-theme="light"] .text-slate-100,
+:root[data-theme="light"] .text-slate-200 {
+  color: #1e293b !important;
+}
+:root[data-theme="light"] .text-slate-300 {
+  color: #334155 !important;
+}
+:root[data-theme="light"] .text-slate-400 {
+  color: #475569 !important;
+}
+:root[data-theme="light"] .text-slate-500 {
+  color: #64748b !important;
+}
+:root[data-theme="light"] .hover\:text-slate-200:hover,
+:root[data-theme="light"] .hover\:text-slate-300:hover,
+:root[data-theme="light"] .hover\:text-white:hover:not(.keep-white):not(.ops-btn-primary):not([class*="hover:bg-cyan-6"]):not([class*="hover:bg-sky-6"]):not([class*="hover:bg-emerald-6"]):not([class*="hover:bg-rose-6"]):not([class*="hover:bg-indigo-6"]):not([class*="hover:bg-blue-6"]) {
+  color: #0f172a !important;
+}
+
+/* Semantic accent text darkening for WCAG AA readability on light backgrounds */
+:root[data-theme="light"] .text-cyan-50,
+:root[data-theme="light"] .text-cyan-100,
+:root[data-theme="light"] .text-cyan-200,
+:root[data-theme="light"] .text-cyan-300,
+:root[data-theme="light"] .text-cyan-300\/80,
+:root[data-theme="light"] .text-cyan-400,
+:root[data-theme="light"] .text-sky-300,
+:root[data-theme="light"] .text-sky-400 {
+  color: #0369a1 !important;
+}
+:root[data-theme="light"] .text-emerald-200,
+:root[data-theme="light"] .text-emerald-300,
+:root[data-theme="light"] .text-emerald-400 {
+  color: #047857 !important;
+}
+:root[data-theme="light"] .text-amber-100,
+:root[data-theme="light"] .text-amber-100\/80,
+:root[data-theme="light"] .text-amber-200,
+:root[data-theme="light"] .text-amber-300,
+:root[data-theme="light"] .text-amber-400 {
+  color: #b45309 !important;
+}
+:root[data-theme="light"] .text-rose-200,
+:root[data-theme="light"] .text-rose-300,
+:root[data-theme="light"] .text-rose-400 {
+  color: #be123c !important;
+}
+:root[data-theme="light"] .text-blue-100,
+:root[data-theme="light"] .text-blue-200,
+:root[data-theme="light"] .text-blue-200\/80,
+:root[data-theme="light"] .text-blue-300,
+:root[data-theme="light"] .text-blue-400,
+:root[data-theme="light"] .text-indigo-200,
+:root[data-theme="light"] .text-indigo-300,
+:root[data-theme="light"] .text-indigo-400 {
+  color: #1d4ed8 !important;
+}
+:root[data-theme="light"] .text-violet-300,
+:root[data-theme="light"] .text-teal-200,
+:root[data-theme="light"] .text-teal-300 {
+  color: #0f766e !important;
+}
+
+/* Keep inputs & selects crisp white in light mode */
+:root[data-theme="light"] input:not([type="checkbox"]):not([type="radio"]),
+:root[data-theme="light"] select,
+:root[data-theme="light"] textarea {
+  background-color: #ffffff !important;
+  color: #0f172a !important;
+  border-color: #cbd5e1 !important;
+}
+
+/* Keep actual xterm terminal viewport dark for ANSI color legibility */
+:root[data-theme="light"] .ops-terminal-dark,
+:root[data-theme="light"] .xterm-screen,
+:root[data-theme="light"] .xterm-viewport {
+  background-color: #0c1018 !important;
 }

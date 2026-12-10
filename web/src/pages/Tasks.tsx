@@ -20,6 +20,7 @@ import { api, buildWsUrl } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { Playbook, TaskHostResult, TaskRun } from '../types';
 import { formatTime } from '../utils/format';
 
@@ -152,7 +153,7 @@ export const TasksPage: React.FC = () => {
 
   const handleExec = async () => {
     if (selectedHostIds.length === 0) {
-      alert(L('请至少选择一台目标主机', 'Please select at least one target host'));
+      toast.warning(L('请至少选择一台目标主机', 'Please select at least one target host'));
       return;
     }
     if (!command.trim()) return;
@@ -172,7 +173,7 @@ export const TasksPage: React.FC = () => {
       setExpandedSteps({});
       void loadData();
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     } finally {
       setRunning(false);
     }
@@ -193,8 +194,9 @@ export const TasksPage: React.FC = () => {
       setPbForm({ name: '', category: 'custom', description: '' });
       setSelectedPlaybook(created);
       await loadData();
+      toast.success(L(`剧本「${created.name}」已保存`, `Playbook "${created.name}" saved`));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -209,21 +211,36 @@ export const TasksPage: React.FC = () => {
       });
       setSelectedPlaybook(updated);
       await loadData();
-      alert(L(`剧本「${updated.name}」已更新`, `Playbook "${updated.name}" updated`));
+      toast.success(L(`剧本「${updated.name}」已更新`, `Playbook "${updated.name}" updated`));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleDeletePlaybook = async (id: string) => {
-    if (!confirm(L('确定删除该自定义剧本？', 'Delete this custom playbook?'))) return;
+    const ok = await confirmDialog({
+      title: L('删除剧本', 'Delete Playbook'),
+      message: L('确定删除该自定义剧本？', 'Delete this custom playbook?'),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del(`/api/playbooks/${id}`);
     if (selectedPlaybook?.id === id) setSelectedPlaybook(null);
     await loadData();
+    toast.success(L('自定义剧本已删除', 'Playbook deleted'));
   };
 
   const handleDeleteTask = async (id: string, name: string) => {
-    if (!confirm(L(`确定删除执行记录「${name}」？`, `Delete task run "${name}"?`))) return;
+    const ok = await confirmDialog({
+      title: L('删除执行记录', 'Delete Task Run'),
+      message: L(`确定删除执行记录「${name}」？`, `Delete task run "${name}"?`),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.del(`/api/tasks/${id}`);
       setTasks((prev) => prev.filter((t) => t.id !== id));
@@ -231,28 +248,32 @@ export const TasksPage: React.FC = () => {
         setActiveTask(null);
         setSelectedOutputHostId('');
       }
+      toast.success(L('执行记录已删除', 'Task run deleted'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleClearTasks = async () => {
-    if (
-      !confirm(
-        L(
-          `确定清空全部 ${tasks.length} 条最近执行记录吗？`,
-          `Clear all ${tasks.length} recent task run records?`
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('清空执行记录', 'Clear Task Runs'),
+      message: L(
+        `确定清空全部 ${tasks.length} 条最近执行记录吗？`,
+        `Clear all ${tasks.length} recent task run records?`
+      ),
+      confirmText: L('全部清空', 'Clear All'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.del('/api/tasks');
       setTasks([]);
       setActiveTask(null);
       setSelectedOutputHostId('');
+      toast.success(L('已清空所有执行记录', 'Cleared all task runs'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 

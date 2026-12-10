@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { api, getToken } from '../api/client';
 import { useI18n } from '../i18n';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { AIChatMessage, AIConfig, AIStatus, FileEntry, TerminalHistoryItem } from '../types';
 import { formatBytes, formatTime } from '../utils/format';
 
@@ -361,18 +362,21 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
 
   const handlePanelRemove = async (entry: FileEntry) => {
     if (!activeHostId) return;
-    if (
-      !confirm(
-        L(
-          `确定删除 ${entry.isDir ? '目录' : '文件'}「${entry.name}」吗？`,
-          `Delete ${entry.isDir ? 'folder' : 'file'} "${entry.name}"?`
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('删除文件/目录', 'Delete Item'),
+      message: L(
+        `确定删除 ${entry.isDir ? '目录' : '文件'}「${entry.name}」吗？`,
+        `Delete ${entry.isDir ? 'folder' : 'file'} "${entry.name}"?`
+      ),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.del(`/api/files/${activeHostId}/remove?path=${encodeURIComponent(entry.path)}`);
       await loadFilesDir(activeHostId, filePath);
+      toast.success(L(`已删除 ${entry.name}`, `Deleted ${entry.name}`));
     } catch (err: any) {
       setFilesErr(err.message);
     }
@@ -488,8 +492,9 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
       });
       setMemorySummary(res.memorySummary || '');
       setCompactedUpTo((prev) => prev + toCompress.length);
+      toast.success(L('对话记忆已压缩', 'Conversation memory compacted'));
     } catch (err: any) {
-      alert(`${L('压缩记忆失败', 'Memory compaction failed')}: ${err.message}`);
+      toast.error(`${L('压缩记忆失败', 'Memory compaction failed')}: ${err.message}`);
     } finally {
       setCompacting(false);
     }
@@ -503,8 +508,9 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
       setAiStatus(st);
       setCfgDraft(st.config);
       setShowAISettings(false);
+      toast.success(L('AI 配置已保存', 'AI settings saved'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     } finally {
       setSavingCfg(false);
     }
@@ -522,7 +528,7 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
         await loadAIStatus(false);
       }
     } catch (err: any) {
-      alert(`${L('启动自动部署失败', 'Auto-setup failed')}: ${err.message}`);
+      toast.error(`${L('启动自动部署失败', 'Auto-setup failed')}: ${err.message}`);
     } finally {
       setStartingBootstrap(false);
     }

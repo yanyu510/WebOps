@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { buildWsUrl } from './api/client';
+import { GlobalFeedback } from './components/GlobalFeedback';
 import { Layout } from './components/Layout';
 import { AuditLogsPage } from './pages/AuditLogs';
 import { Dashboard } from './pages/Dashboard';
@@ -67,7 +68,7 @@ export const App: React.FC = () => {
 
   if (loadingAuth) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#0b0f17] text-xs text-slate-400">
+      <div className="ops-canvas flex h-screen items-center justify-center text-sm" style={{ color: 'var(--text-muted)' }}>
         {t('loadingApp')}
       </div>
     );
@@ -75,6 +76,7 @@ export const App: React.FC = () => {
 
   return (
     <BrowserRouter>
+      <GlobalFeedback />
       <MonitorStreamBridge />
       <Routes>
         <Route

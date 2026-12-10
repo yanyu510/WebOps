@@ -3,6 +3,7 @@ import { Key, ScrollText, Shield, UserPlus } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { toast } from '../stores/feedbackStore';
 import type { AuditLog, User } from '../types';
 import { formatTime } from '../utils/format';
 
@@ -37,8 +38,9 @@ export const AuditLogsPage: React.FC = () => {
       await api.post('/api/auth/password', pwForm);
       setPwForm({ oldPassword: '', newPassword: '' });
       setMsg(L('密码修改成功', 'Password updated successfully'));
+      toast.success(L('密码修改成功', 'Password updated successfully'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -47,9 +49,10 @@ export const AuditLogsPage: React.FC = () => {
     try {
       await api.post('/api/users', newUserForm);
       setNewUserForm({ username: '', password: '', role: 'operator' });
+      toast.success(L('账号已创建', 'User created'));
       await load();
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 

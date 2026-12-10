@@ -16,6 +16,7 @@ import { api } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { SSHKey } from '../types';
 
 export const SSHKeys: React.FC = () => {
@@ -52,8 +53,9 @@ export const SSHKeys: React.FC = () => {
       setShowGenModal(false);
       setGenForm({ name: '', keyType: 'ed25519', comment: '' });
       await refreshInventory();
+      toast.success(L('SSH 密钥已生成', 'SSH key generated'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -64,15 +66,24 @@ export const SSHKeys: React.FC = () => {
       setShowImportModal(false);
       setImportForm({ name: '', privateKey: '', passphrase: '' });
       await refreshInventory();
+      toast.success(L('SSH 密钥已导入', 'SSH key imported'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleDeleteKey = async (k: SSHKey) => {
-    if (!confirm(L(`确定删除密钥「${k.name}」吗？`, `Delete SSH key "${k.name}"?`))) return;
+    const ok = await confirmDialog({
+      title: L('删除 SSH 密钥', 'Delete SSH Key'),
+      message: L(`确定删除密钥「${k.name}」吗？`, `Delete SSH key "${k.name}"?`),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del(`/api/ssh-keys/${k.id}`);
     await refreshInventory();
+    toast.success(L(`已删除密钥「${k.name}」`, `Deleted SSH key "${k.name}"`));
   };
 
   const handleDistribute = async () => {
@@ -87,7 +98,7 @@ export const SSHKeys: React.FC = () => {
       setDistResults(res.results || []);
       await refreshInventory();
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     } finally {
       setDistRunning(false);
     }
@@ -95,7 +106,7 @@ export const SSHKeys: React.FC = () => {
 
   const handleRunMesh = async () => {
     if (meshHostIds.length < 2) {
-      alert(L('请至少选择 2 台主机配置集群全网免密互信', 'Please select at least 2 hosts for Cluster Full-Mesh SSH'));
+      toast.warning(L('请至少选择 2 台主机配置集群全网免密互信', 'Please select at least 2 hosts for Cluster Full-Mesh SSH'));
       return;
     }
     setMeshRunning(true);
@@ -109,7 +120,7 @@ export const SSHKeys: React.FC = () => {
       });
       setMeshResult(res);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     } finally {
       setMeshRunning(false);
     }

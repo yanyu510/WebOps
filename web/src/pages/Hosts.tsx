@@ -23,6 +23,7 @@ import {
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { Host, ServiceStatus } from '../types';
 import { formatBytes } from '../utils/format';
 
@@ -185,16 +186,25 @@ export const Hosts: React.FC = () => {
       }
       setShowHostModal(false);
       await refreshInventory();
+      toast.success(editingHost ? L('主机信息已更新', 'Host updated') : L('主机已添加', 'Host added'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleDeleteHost = async (h: Host) => {
-    if (!confirm(L(`确定删除主机「${h.name} (${h.host})」吗？`, `Delete host "${h.name} (${h.host})"?`))) return;
+    const ok = await confirmDialog({
+      title: L('删除主机', 'Delete Host'),
+      message: L(`确定删除主机「${h.name} (${h.host})」吗？`, `Delete host "${h.name} (${h.host})"?`),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del(`/api/hosts/${h.id}`);
     setCheckedIds((ids) => ids.filter((id) => id !== h.id));
     await refreshInventory();
+    toast.success(L(`已删除主机「${h.name}」`, `Deleted host "${h.name}"`));
   };
 
   const handleTestHost = async (h: Host) => {
@@ -219,15 +229,17 @@ export const Hosts: React.FC = () => {
   };
 
   const handleTrustHostKey = async (h: Host) => {
-    if (
-      !confirm(
-        L(
-          `重置主机「${h.name}」已记录的 SSH Host Key 指纹并信任新指纹？`,
-          `Reset recorded SSH Host Key fingerprint for "${h.name}" and trust the new key?`
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('重置 SSH Host Key 指纹', 'Reset SSH Host Key'),
+      message: L(
+        `重置主机「${h.name}」已记录的 SSH Host Key 指纹并信任新指纹？`,
+        `Reset recorded SSH Host Key fingerprint for "${h.name}" and trust the new key?`
+      ),
+      confirmText: L('重置并信任', 'Reset & Trust'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.post(`/api/hosts/${h.id}/trust-hostkey`);
     await refreshInventory();
     setTestToast({
@@ -254,7 +266,7 @@ export const Hosts: React.FC = () => {
         ),
       });
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -265,24 +277,28 @@ export const Hosts: React.FC = () => {
       setClusterForm({ name: '', description: '' });
       setShowClusterModal(false);
       await refreshInventory();
+      toast.success(L('集群分组已创建', 'Cluster group created'));
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
   const handleDeleteCluster = async (id: string, name: string) => {
-    if (
-      !confirm(
-        L(
-          `确定删除集群分组「${name}」？（组内主机不会被删除）`,
-          `Delete cluster group "${name}"? (Hosts inside will not be deleted)`
-        )
-      )
-    )
-      return;
+    const ok = await confirmDialog({
+      title: L('删除集群分组', 'Delete Cluster Group'),
+      message: L(
+        `确定删除集群分组「${name}」？（组内主机不会被删除）`,
+        `Delete cluster group "${name}"? (Hosts inside will not be deleted)`
+      ),
+      confirmText: L('删除', 'Delete'),
+      cancelText: L('取消', 'Cancel'),
+      danger: true,
+    });
+    if (!ok) return;
     await api.del(`/api/clusters/${id}`);
     if (selectedClusterId === id) setSelectedClusterId('');
     await refreshInventory();
+    toast.success(L(`已删除分组「${name}」`, `Deleted cluster "${name}"`));
   };
 
   const openServicesDrawer = async (h: Host) => {
@@ -293,7 +309,7 @@ export const Hosts: React.FC = () => {
       const list = await api.get<ServiceStatus[]>(`/api/hosts/${h.id}/services`);
       setServices(list || []);
     } catch (err: any) {
-      alert(`${L('读取 systemd 服务失败', 'Failed to load systemd services')}: ${err.message}`);
+      toast.error(`${L('读取 systemd 服务失败', 'Failed to load systemd services')}: ${err.message}`);
     } finally {
       setLoadingSvcs(false);
     }
@@ -305,7 +321,7 @@ export const Hosts: React.FC = () => {
       await api.post(`/api/hosts/${serviceHost.id}/services/${encodeURIComponent(name)}/${action}`);
       await openServicesDrawer(serviceHost);
     } catch (err: any) {
-      alert(err.message);
+      toast.error(err.message);
     }
   };
 
@@ -925,57 +941,95 @@ export const Hosts: React.FC = () => {
 
       {/* Systemd Services Drawer */}
       {serviceHost && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/60">
-          <div className="flex h-full w-full max-w-2xl flex-col border-l border-slate-800 bg-[#0e1420] p-5 shadow-2xl">
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <h2 className="text-sm font-bold text-white">
-                  {L('Systemd 服务管理', 'Systemd Services')} · {serviceHost.name}
-                </h2>
-                <p className="font-mono text-[11px] text-slate-400">
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[1px]"
+          onClick={() => setServiceHost(null)}
+        >
+          <div
+            className="flex h-full w-full max-w-4xl flex-col border-l border-slate-800 bg-[#0e1420] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="truncate text-[15px] font-bold text-white">
+                    {L('Systemd 服务管理', 'Systemd Services')} · {serviceHost.name}
+                  </h2>
+                  {!loadingSvcs && (
+                    <span className="shrink-0 rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                      {services.filter((s) => s.name.toLowerCase().includes(svcFilter.toLowerCase()) || (s.description || '').toLowerCase().includes(svcFilter.toLowerCase())).length} / {services.length}
+                    </span>
+                  )}
+                </div>
+                <p className="truncate font-mono text-[12px] text-slate-400">
                   {serviceHost.username}@{serviceHost.host}:{serviceHost.port}
                 </p>
               </div>
-              <button onClick={() => setServiceHost(null)} className="text-slate-400 hover:text-white">
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void openServicesDrawer(serviceHost)}
+                  disabled={loadingSvcs}
+                  title={L('刷新服务列表', 'Refresh services')}
+                  className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-white disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${loadingSvcs ? 'animate-spin text-cyan-400' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setServiceHost(null)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
             <input
               value={svcFilter}
               onChange={(e) => setSvcFilter(e.target.value)}
-              placeholder={L('筛选服务名称...', 'Filter service name...')}
-              className="mb-3 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-white"
+              placeholder={L('筛选服务名称或描述...', 'Filter service name or description...')}
+              className="mb-3 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-[13px] text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
             />
-            <div className="flex-1 overflow-y-auto rounded-xl border border-slate-800 bg-[#101725]">
+            <div className="flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800 bg-[#101725]">
               {loadingSvcs ? (
-                <div className="py-12 text-center text-xs text-slate-400">
+                <div className="py-12 text-center text-[13px] text-slate-400">
                   {L('正在加载 systemd 服务列表...', 'Loading systemd services...')}
                 </div>
               ) : services.length === 0 ? (
-                <div className="py-12 text-center text-xs text-slate-500">
+                <div className="py-12 text-center text-[13px] text-slate-500">
                   {L('该主机未检测到 systemd 或无服务列表', 'No systemd services detected on this host')}
                 </div>
               ) : (
-                <table className="w-full text-left text-xs">
-                  <thead className="sticky top-0 border-b border-slate-800 bg-[#0d1320] text-[11px] text-slate-400">
+                <table className="w-full table-fixed text-left text-[13px]">
+                  <thead className="sticky top-0 z-10 border-b border-slate-800 bg-[#0d1320] text-[12px] text-slate-400">
                     <tr>
-                      <th className="px-3 py-2">{L('服务名', 'Service')}</th>
-                      <th className="px-3 py-2">{L('状态', 'Status')}</th>
-                      <th className="px-3 py-2 text-right">{L('控制', 'Control')}</th>
+                      <th className="px-4 py-2.5">{L('服务名与描述', 'Service & Description')}</th>
+                      <th className="w-36 px-3 py-2.5">{L('状态', 'Status')}</th>
+                      <th className="w-28 px-4 py-2.5 text-right">{L('控制', 'Control')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {services
-                      .filter((s) => s.name.toLowerCase().includes(svcFilter.toLowerCase()))
+                      .filter(
+                        (s) =>
+                          s.name.toLowerCase().includes(svcFilter.toLowerCase()) ||
+                          (s.description || '').toLowerCase().includes(svcFilter.toLowerCase())
+                      )
                       .map((svc) => (
                         <tr key={svc.name} className="hover:bg-slate-800/30">
-                          <td className="px-3 py-2">
-                            <div className="font-mono text-slate-200">{svc.name}</div>
-                            <div className="truncate max-w-xs text-[10px] text-slate-500">{svc.description}</div>
+                          <td className="min-w-0 px-4 py-2.5">
+                            <div title={svc.name} className="truncate font-mono text-[13px] font-medium text-slate-200">
+                              {svc.name}
+                            </div>
+                            {svc.description && (
+                              <div title={svc.description} className="mt-0.5 truncate text-[12px] text-slate-500">
+                                {svc.description}
+                              </div>
+                            )}
                           </td>
-                          <td className="px-3 py-2">
+                          <td className="w-36 whitespace-nowrap px-3 py-2.5">
                             <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                              className={`inline-block max-w-full truncate rounded px-2 py-0.5 font-mono text-[11.5px] ${
                                 svc.activeState === 'active'
                                   ? 'bg-emerald-500/15 text-emerald-300'
                                   : 'bg-slate-700/60 text-slate-400'
@@ -984,28 +1038,28 @@ export const Hosts: React.FC = () => {
                               {svc.activeState}/{svc.subState}
                             </span>
                           </td>
-                          <td className="px-3 py-2">
-                            <div className="flex justify-end gap-1">
+                          <td className="w-28 whitespace-nowrap px-4 py-2.5">
+                            <div className="flex justify-end gap-1.5">
                               <button
                                 onClick={() => controlService(svc.name, 'start')}
                                 title={L('启动', 'Start')}
-                                className="rounded bg-slate-800 p-1 text-emerald-400 hover:bg-emerald-600 hover:text-white"
+                                className="rounded bg-slate-800 p-1.5 text-emerald-400 hover:bg-emerald-600 hover:text-white"
                               >
-                                <Play className="h-3 w-3" />
+                                <Play className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 onClick={() => controlService(svc.name, 'restart')}
                                 title={L('重启', 'Restart')}
-                                className="rounded bg-slate-800 p-1 text-cyan-400 hover:bg-cyan-600 hover:text-white"
+                                className="rounded bg-slate-800 p-1.5 text-cyan-400 hover:bg-cyan-600 hover:text-white"
                               >
-                                <RotateCcw className="h-3 w-3" />
+                                <RotateCcw className="h-3.5 w-3.5" />
                               </button>
                               <button
                                 onClick={() => controlService(svc.name, 'stop')}
                                 title={L('停止', 'Stop')}
-                                className="rounded bg-slate-800 p-1 text-rose-400 hover:bg-rose-600 hover:text-white"
+                                className="rounded bg-slate-800 p-1.5 text-rose-400 hover:bg-rose-600 hover:text-white"
                               >
-                                <Square className="h-3 w-3" />
+                                <Square className="h-3.5 w-3.5" />
                               </button>
                             </div>
                           </td>

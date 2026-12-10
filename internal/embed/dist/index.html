@@ -1,13 +1,27 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN" class="dark" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>WebOps — 超级服务器与集群运维平台</title>
-    <script type="module" crossorigin src="/assets/index-Ft-1aUUg.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-DgR0zObU.css">
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('webops_theme');
+          if (t === 'light' || t === 'dark') {
+            var r = document.documentElement;
+            r.setAttribute('data-theme', t);
+            r.classList.toggle('dark', t === 'dark');
+            r.classList.toggle('light', t === 'light');
+            r.style.colorScheme = t;
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-MyqXyWHG.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-CDFkxzKi.css">
   </head>
-  <body class="bg-[#0b0f17] text-slate-100 antialiased selection:bg-cyan-500/30">
+  <body class="antialiased selection:bg-sky-500/25">
     <div id="root"></div>
   </body>
 </html>

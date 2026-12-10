@@ -20,6 +20,12 @@ export const enUS: Record<TranslationKey, string> = {
   'nav.collapseSidebar': 'Collapse sidebar',
   'nav.expandSidebar': 'Expand sidebar',
   'nav.switchLang': '切换为简体中文',
+  'nav.switchTheme': 'Toggle Light/Dark theme',
+  'nav.theme': 'Appearance',
+  'nav.themeLight': 'Light',
+  'nav.themeDark': 'Dark',
+  'nav.switchToLight': 'Switch to Light theme',
+  'nav.switchToDark': 'Switch to Dark theme',
 
   // Common
   'common.cancel': 'Cancel',

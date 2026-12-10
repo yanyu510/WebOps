@@ -447,7 +447,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
             onFocusPane();
             termRef.current?.focus();
           }}
-          className="min-h-0 flex-1 overflow-hidden p-1.5"
+          className="ops-terminal-dark min-h-0 flex-1 overflow-hidden bg-[#090d14] p-1.5"
         />
 
         {/* Drag & Drop File Upload Overlay */}
