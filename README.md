@@ -9,7 +9,7 @@ WebOps is a single-binary, zero-dependency web platform for deploying, operating
 - **Single Binary, Zero External Dependencies**
   - Go backend with embedded React SPA and pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`), cross-compilable to Linux (`amd64`/`arm64`) and macOS (`arm64`/`amd64`).
   - **HTTPS enabled by default**: automatically generates and reuses a 10-year ECDSA P-256 self-signed TLS certificate (`<dataDir>/tls/server.crt` & `server.key`) with SANs for `localhost`, hostname, and all local interface IPs, or accepts custom `--tls-cert` / `--tls-key`.
-  - **Bilingual UI & AI (i18n)**: full English (`en`) and Simplified Chinese (`zh-CN`) support across all pages, components, and AI prompts.
+  - **Bilingual UI, Backend & AI (i18n) + Dual Themes**: full English (`en`) and Simplified Chinese (`zh-CN`) support across all frontend pages, Go API error/status messages, and AI prompts, plus instant **Dark / Light** theme switching.
   - First-run Web Setup Wizard for admin initialization, JWT authentication, AES-256-GCM encrypted credential vault, and full audit logging.
 
 - **Host & Cluster Inventory**
@@ -44,6 +44,14 @@ WebOps is a single-binary, zero-dependency web platform for deploying, operating
   - Single lightweight POSIX SSH probe collects CPU, RAM, disk mounts, network RX/TX throughput, load averages, uptime, top processes, and auto-detected **NVIDIA GPU** telemetry (`nvidia-smi` utilization, VRAM, temperature, power).
   - Real-time overview table, WebSocket live updates, and historical trend charts (`15m` / `30m` / `1h` / `6h`).
 
+- **Visual Network & Multi-Engine Firewall Management**
+  - **Exposure Audit & Live Telemetry**: inspects NICs, routing tables, listening ports cross-checked against Docker mappings and host firewall rules, and **Top Active Remote Peer IPs** (live socket aggregation with keyword filtering across all tables).
+  - **Unified Multi-Engine Rules (`firewalld` / `nftables` / `iptables`)**: auto-detects the active backend (`firewalld`, `nftables`, `iptables-nft`/`iptables-legacy`) and provides visual editing for `firewalld` zones/ports/services/sources/rich rules, `nftables` tables/chains/rules, and `iptables` chains, while marking **Docker** and **Kubernetes / CNI** auto-managed chains as read-only protected.
+  - **Docker Firewall Center (`DOCKER-USER`)**: groups published host ports per container, flags Docker ports that bypass host `INPUT`/`firewalld`, supports 1-click CIDR allowlist restriction via the official `DOCKER-USER` chain (preserving the trailing `RETURN` rule), and installs optional `systemd` boot persistence.
+  - **SSH Anti-Lockout & 60s Commit-Confirm Auto-Rollback**: protects the active SSH port from accidental lockout and arms an optional 60-second remote rollback watchdog until changes are explicitly confirmed.
+  - **Git-Like Rule Versioning, Drift Detection & Diff**: captures full multi-engine snapshots (`firewalld` + `nftables` + `iptables` + `DOCKER-USER`), detects external rule drift, displays unified Diffs against any version or live state, and switches/rolls back safely (restoring `nftables` per-table without clobbering Docker/K8s rules).
+  - **What-If Packet Simulator & Cluster N×N Connectivity Matrix**: dry-runs packets through Linux's real evaluation path (`Docker DNAT → DOCKER-USER → DOCKER / firewalld / INPUT`) and tests pairwise TCP reachability & latency across selected cluster nodes.
+
 - **Batch Execution, Playbooks & Audit Trail**
   - Built-in and custom deployment playbooks with configurable concurrency (`1–50`).
   - Switch live between **Todo Checklist View** (step-by-step progress, checkmarks, expandable command & output) and **Console Output View**.
@@ -74,6 +82,7 @@ graph TB
             KeyOps["SSH Key Distribution & Cluster Full-Mesh"]
             Exec["Concurrent Step-Tracked Batch Executor"]
             Monitor["Agentless Probe Scheduler"]
+            Firewall["Network & Multi-Engine Firewall Manager"]
         end
     end
 
@@ -178,5 +187,4 @@ cd web && npm run build
 
 ## License
 
-See repository license terms or contact the maintainers for details.
 This project is licensed under the [MIT License](./LICENSE).
