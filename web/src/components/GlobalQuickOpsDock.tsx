@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  ChevronUp,
   Columns,
   ExternalLink,
   Folder,
@@ -12,36 +13,48 @@ import {
   Server,
   Sparkles,
   Terminal as TerminalIcon,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore, type TerminalPaneConfig } from '../stores/appStore';
 import { toast } from '../stores/feedbackStore';
+import { useQuickOpsStore, type QuickOpsTab } from '../stores/quickOpsStore';
+import { buildUploadFormData } from '../utils/fileUpload';
 import { TerminalAssistantPanel } from './TerminalAssistantPanel';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
-type DockTab = 'terminal' | 'files' | 'ai';
-
 const DEFAULT_W = 740;
-const DEFAULT_H = 500;
+const DEFAULT_H = 490;
 const WIDE_W = 1040;
-const WIDE_H = 660;
+const WIDE_H = 650;
 const MIN_W = 460;
 const MIN_H = 340;
 
 export const GlobalQuickOpsDock: React.FC = () => {
   const { hosts, openTerminalHosts } = useAppStore();
+  const {
+    mode,
+    activeTab,
+    sessionActive,
+    openDock,
+    toggleDock,
+    minimizeDock,
+    closeDock,
+    setActiveTab,
+    setSessionActive,
+  } = useQuickOpsStore();
   const { L } = useI18n();
   const navigate = useNavigate();
 
-  const [open, setOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<DockTab>('terminal');
+  const open = mode === 'open';
+  const minimized = mode === 'minimized';
+
   const [splitMode, setSplitMode] = useState(false);
   const [splitRightTab, setSplitRightTab] = useState<'files' | 'ai'>('ai');
   const [expandedSize, setExpandedSize] = useState(false);
 
   const [selectedHostId, setSelectedHostId] = useState<string>('');
-  const [sessionActive, setSessionActive] = useState(false);
   const [paneNonce, setPaneNonce] = useState(1);
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   const [uploadingQuick, setUploadingQuick] = useState(false);
@@ -49,20 +62,28 @@ export const GlobalQuickOpsDock: React.FC = () => {
   const termRef = useRef<TerminalPaneHandle | null>(null);
   const lastCmdRef = useRef<{ cmd: string; ts: number }>({ cmd: '', ts: 0 });
 
-  // Floating window geometry
+  // Floating window geometry — default centered near upper-middle (away from left sidebar & bottom controls)
   const [size, setSize] = useState<{ w: number; h: number }>({ w: DEFAULT_W, h: DEFAULT_H });
   const [pos, setPos] = useState<{ x: number; y: number }>(() => {
-    if (typeof window === 'undefined') return { x: 240, y: 120 };
-    const w = Math.min(DEFAULT_W, window.innerWidth - 32);
-    const h = Math.min(DEFAULT_H, window.innerHeight - 64);
+    if (typeof window === 'undefined') return { x: 260, y: 64 };
+    const w = Math.min(DEFAULT_W, window.innerWidth - 48);
     return {
-      x: Math.max(16, window.innerWidth - w - 24),
-      y: Math.max(16, window.innerHeight - h - 24),
+      x: Math.max(84, Math.round((window.innerWidth - w) / 2)),
+      y: 56,
     };
   });
 
+  const windowElRef = useRef<HTMLDivElement | null>(null);
+  const miniBarElRef = useRef<HTMLDivElement | null>(null);
+  const posRef = useRef(pos);
+  const sizeRef = useRef(size);
+  posRef.current = pos;
+  sizeRef.current = size;
+
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const [interacting, setInteracting] = useState(false);
 
   // Auto-select first online host (or first available host)
   useEffect(() => {
@@ -81,6 +102,13 @@ export const GlobalQuickOpsDock: React.FC = () => {
     [hosts, selectedHostId]
   );
 
+  // Auto-start SSH session the first time user opens the Terminal tab with a host selected
+  useEffect(() => {
+    if (open && (activeTab === 'terminal' || splitMode) && selectedHost && !sessionActive) {
+      setSessionActive(true);
+    }
+  }, [open, activeTab, splitMode, selectedHost, sessionActive, setSessionActive]);
+
   const dockPane: TerminalPaneConfig | null = useMemo(() => {
     if (!selectedHost) return null;
     return {
@@ -92,59 +120,92 @@ export const GlobalQuickOpsDock: React.FC = () => {
     };
   }, [selectedHost, paneNonce]);
 
-  // Global keyboard shortcut: Cmd/Ctrl + J to summon or collapse the floating quick-ops dock
+  // Global keyboard shortcut: Cmd/Ctrl + J to summon or hide the floating quick-ops window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
         e.preventDefault();
-        setOpen((prev) => {
-          const next = !prev;
-          if (next && selectedHostId && activeTab === 'terminal') {
-            setSessionActive(true);
-          }
-          return next;
-        });
+        toggleDock();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedHostId, activeTab]);
+  }, [toggleDock]);
 
-  // Drag & resize mouse listeners
+  // Zero-rerender GPU-composited drag & resize listeners (mounted once, commit React state only on mouseup)
   useEffect(() => {
+    const flushVisual = () => {
+      rafRef.current = null;
+      const p = posRef.current;
+      const s = sizeRef.current;
+      const tf = `translate3d(${p.x}px, ${p.y}px, 0)`;
+      if (windowElRef.current) {
+        windowElRef.current.style.transform = tf;
+        windowElRef.current.style.width = `${s.w}px`;
+        windowElRef.current.style.height = `${s.h}px`;
+      }
+      if (miniBarElRef.current) {
+        miniBarElRef.current.style.transform = tf;
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(flushVisual);
+      }
+    };
+
     const onMove = (e: MouseEvent) => {
       if (dragRef.current) {
         const d = dragRef.current;
         const maxX = Math.max(8, window.innerWidth - 180);
-        const maxY = Math.max(8, window.innerHeight - 64);
-        setPos({
-          x: Math.max(8, Math.min(maxX, d.origX + (e.clientX - d.startX))),
-          y: Math.max(8, Math.min(maxY, d.origY + (e.clientY - d.startY))),
-        });
+        const maxY = Math.max(8, window.innerHeight - 44);
+        posRef.current = {
+          x: Math.max(8, Math.min(maxX, Math.round(d.origX + (e.clientX - d.startX)))),
+          y: Math.max(8, Math.min(maxY, Math.round(d.origY + (e.clientY - d.startY)))),
+        };
+        scheduleFlush();
       } else if (resizeRef.current) {
         const r = resizeRef.current;
-        const maxW = Math.max(MIN_W, window.innerWidth - pos.x - 12);
-        const maxH = Math.max(MIN_H, window.innerHeight - pos.y - 12);
-        setSize({
-          w: Math.max(MIN_W, Math.min(maxW, r.origW + (e.clientX - r.startX))),
-          h: Math.max(MIN_H, Math.min(maxH, r.origH + (e.clientY - r.startY))),
-        });
+        const maxW = Math.max(MIN_W, window.innerWidth - posRef.current.x - 12);
+        const maxH = Math.max(MIN_H, window.innerHeight - posRef.current.y - 12);
+        sizeRef.current = {
+          w: Math.max(MIN_W, Math.min(maxW, Math.round(r.origW + (e.clientX - r.startX)))),
+          h: Math.max(MIN_H, Math.min(maxH, Math.round(r.origH + (e.clientY - r.startY)))),
+        };
+        scheduleFlush();
       }
     };
+
     const onUp = () => {
-      if (resizeRef.current) {
-        resizeRef.current = null;
+      if (!dragRef.current && !resizeRef.current) return;
+      const wasResizing = !!resizeRef.current;
+      dragRef.current = null;
+      resizeRef.current = null;
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      flushVisual();
+      setPos({ ...posRef.current });
+      if (wasResizing) {
+        setSize({ ...sizeRef.current });
         requestAnimationFrame(() => termRef.current?.fit());
       }
-      dragRef.current = null;
+      setInteracting(false);
     };
-    window.addEventListener('mousemove', onMove);
+
+    window.addEventListener('mousemove', onMove, { passive: true });
     window.addEventListener('mouseup', onUp);
     return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [pos.x, pos.y]);
+  }, []);
 
   // Clamp window inside viewport on browser resize
   useEffect(() => {
@@ -154,8 +215,8 @@ export const GlobalQuickOpsDock: React.FC = () => {
         h: Math.min(s.h, Math.max(MIN_H, window.innerHeight - 24)),
       }));
       setPos((p) => ({
-        x: Math.max(8, Math.min(p.x, Math.max(8, window.innerWidth - 220))),
-        y: Math.max(8, Math.min(p.y, Math.max(8, window.innerHeight - 100))),
+        x: Math.max(8, Math.min(p.x, Math.max(8, window.innerWidth - 240))),
+        y: Math.max(8, Math.min(p.y, Math.max(8, window.innerHeight - 60))),
       }));
       requestAnimationFrame(() => termRef.current?.fit());
     };
@@ -176,15 +237,14 @@ export const GlobalQuickOpsDock: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [terminalVisible, sessionActive, activeTab, size.w, size.h, splitMode, expandedSize]);
 
-  const summonTab = (target: DockTab) => {
-    setActiveTab(target);
-    if (target === 'files' || target === 'ai') {
+  const handleSelectTab = (target: QuickOpsTab) => {
+    if (target === 'terminal') {
+      setSplitMode(false);
+    } else {
       setSplitRightTab(target);
     }
-    if (target === 'terminal' && selectedHost) {
-      setSessionActive(true);
-    }
-    setOpen(true);
+    setActiveTab(target);
+    if (!open) openDock(target);
   };
 
   const handleToggleExpandSize = () => {
@@ -209,7 +269,6 @@ export const GlobalQuickOpsDock: React.FC = () => {
         if (activeTab === 'files' || activeTab === 'ai') {
           setSplitRightTab(activeTab);
         }
-        // Automatically ensure wide enough width for split view
         const minSplitW = Math.min(960, window.innerWidth - 28);
         setSize((s) => (s.w < minSplitW ? { ...s, w: minSplitW } : s));
         setPos((p) => ({
@@ -245,9 +304,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
       if (!selectedHost || files.length === 0) return;
       setUploadingQuick(true);
       try {
-        const fd = new FormData();
-        fd.append('path', targetDir || '~');
-        files.forEach((f) => fd.append('files', f));
+        const fd = buildUploadFormData(files, targetDir || '~');
         await api.post(`/api/files/${selectedHost.id}/upload`, fd);
         setFilesRefreshKey((k) => k + 1);
         toast.success(
@@ -286,7 +343,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
         toast.success(L(`已发送至 ${selectedHost.name} 快捷终端`, `Sent to ${selectedHost.name} quick terminal`));
       }
     },
-    [selectedHost, sessionActive, splitMode, activeTab, L]
+    [selectedHost, sessionActive, splitMode, activeTab, setActiveTab, setSessionActive, L]
   );
 
   const getTerminalContext = useCallback(() => {
@@ -303,7 +360,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
       }
       navigate('/terminal');
     }
-    setOpen(false);
+    closeDock();
   };
 
   const assistantTab: 'files' | 'ai' = splitMode
@@ -316,74 +373,99 @@ export const GlobalQuickOpsDock: React.FC = () => {
 
   return (
     <>
-      {/* Bottom-Right Launcher Dock (Visible when collapsed) */}
-      {!open && (
+      {/* Minimized Compact Draggable Bar (only shown when user clicks "缩小") */}
+      {minimized && (
         <div
+          ref={miniBarElRef}
+          onMouseDown={(e) => {
+            if ((e.target as HTMLElement).closest('button')) return;
+            e.preventDefault();
+            dragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: posRef.current.x,
+              origY: posRef.current.y,
+            };
+            setInteracting(true);
+          }}
           style={{
+            transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-strong)',
             boxShadow: 'var(--shadow-elevated)',
           }}
-          className="fixed bottom-4 right-5 z-40 flex items-center gap-1 rounded-full border p-1 backdrop-blur-md"
+          className="fixed left-0 top-0 z-50 flex h-10 cursor-move select-none items-center gap-1.5 rounded-xl border px-2.5 will-change-transform"
         >
-          <button
-            type="button"
-            onClick={() => summonTab('terminal')}
-            title={L('唤起快捷终端 (Ctrl/⌘+J)', 'Open Quick Terminal (Ctrl/⌘+J)')}
-            className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
-          >
-            <span className="relative flex items-center">
-              <TerminalIcon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-              {sessionActive && (
-                <span className="absolute -right-1 -top-1 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-surface)]" />
-              )}
-            </span>
-            <span>{L('终端', 'Terminal')}</span>
-          </button>
-
-          <span className="h-4 w-px bg-[var(--border-subtle)]" />
-
-          <button
-            type="button"
-            onClick={() => summonTab('files')}
-            title={L('唤起快捷文件管理', 'Open Quick Files')}
-            className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-          >
-            <Folder className="h-3.5 w-3.5 text-emerald-500" />
-            <span className="hidden sm:inline">{L('文件', 'Files')}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => summonTab('ai')}
-            title={L('唤起快捷 AI 运维助手', 'Open Quick AI Ops')}
-            className="flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
-          >
-            <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">AI</span>
-          </button>
-
+          <GripHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--text-faint)]" />
           <span
-            title={L('快捷键：Ctrl+J / ⌘+J', 'Shortcut: Ctrl+J / ⌘+J')}
-            className="mr-1.5 hidden rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] md:inline-block"
-          >
-            ⌘J
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              sessionActive ? 'bg-emerald-500' : 'bg-[var(--text-faint)]'
+            }`}
+          />
+          <span className="max-w-[140px] truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+            {selectedHost ? selectedHost.name : L('快捷运维', 'Quick Ops')}
           </span>
+
+          <span className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
+
+          <button
+            type="button"
+            onClick={() => handleSelectTab('terminal')}
+            title={L('展开到终端', 'Restore to Terminal')}
+            className="rounded-md p-1 text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectTab('files')}
+            title={L('展开到文件', 'Restore to Files')}
+            className="rounded-md p-1 text-emerald-500 hover:bg-emerald-500/15"
+          >
+            <Folder className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectTab('ai')}
+            title={L('展开到 AI 助手', 'Restore to AI')}
+            className="rounded-md p-1 text-indigo-400 hover:bg-indigo-500/15"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+          </button>
+
+          <span className="mx-0.5 h-3.5 w-px bg-[var(--border-subtle)]" />
+
+          <button
+            type="button"
+            onClick={() => openDock()}
+            title={L('还原悬浮窗', 'Restore window')}
+            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={closeDock}
+            title={L('完全收回（后台保活 · ⌘J 唤起）', 'Hide completely (stays alive · ⌘J)')}
+            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {/* Persistent Floating Quick-Ops Window (kept mounted when minimized to preserve live SSH & AI session) */}
+      {/* Persistent Floating Quick-Ops Window (kept mounted when minimized/closed to preserve live SSH & AI session) */}
       <div
+        ref={windowElRef}
         style={{
-          left: pos.x,
-          top: pos.y,
+          transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
           width: size.w,
           height: size.h,
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
           boxShadow: 'var(--shadow-elevated)',
         }}
-        className={`fixed z-50 flex flex-col overflow-hidden rounded-2xl border backdrop-blur-md ${
+        className={`fixed left-0 top-0 z-50 flex flex-col overflow-hidden rounded-2xl border will-change-transform ${
           open ? '' : 'pointer-events-none invisible opacity-0'
         }`}
       >
@@ -391,12 +473,14 @@ export const GlobalQuickOpsDock: React.FC = () => {
         <div
           onMouseDown={(e) => {
             if ((e.target as HTMLElement).closest('button, select, input')) return;
+            e.preventDefault();
             dragRef.current = {
               startX: e.clientX,
               startY: e.clientY,
-              origX: pos.x,
-              origY: pos.y,
+              origX: posRef.current.x,
+              origY: posRef.current.y,
             };
+            setInteracting(true);
           }}
           style={{
             backgroundColor: 'var(--bg-sidebar)',
@@ -410,11 +494,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => {
-                setSplitMode(false);
-                setActiveTab('terminal');
-                if (selectedHost) setSessionActive(true);
-              }}
+              onClick={() => handleSelectTab('terminal')}
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] font-medium ${
                 !splitMode && activeTab === 'terminal'
                   ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[var(--accent-border)]'
@@ -428,10 +508,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => {
-                setActiveTab('files');
-                setSplitRightTab('files');
-              }}
+              onClick={() => handleSelectTab('files')}
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] font-medium ${
                 (splitMode && splitRightTab === 'files') || (!splitMode && activeTab === 'files')
                   ? 'bg-emerald-500/15 text-emerald-400 ring-1 ring-emerald-500/35'
@@ -444,10 +521,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => {
-                setActiveTab('ai');
-                setSplitRightTab('ai');
-              }}
+              onClick={() => handleSelectTab('ai')}
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12.5px] font-medium ${
                 (splitMode && splitRightTab === 'ai') || (!splitMode && activeTab === 'ai')
                   ? 'bg-indigo-500/15 text-indigo-400 ring-1 ring-indigo-500/35'
@@ -460,7 +534,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
           </div>
 
           {/* Center/Right: Host Selector + Window Controls */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <select
               value={selectedHostId}
               onChange={(e) => {
@@ -468,7 +542,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
                 setPaneNonce((n) => n + 1);
               }}
               title={L('切换目标主机', 'Switch target host')}
-              className="ops-input max-w-[185px] truncate rounded-lg px-2 py-1 text-[12px] font-medium"
+              className="ops-input mr-1 max-w-[180px] truncate rounded-lg px-2 py-1 text-[12px] font-medium"
             >
               {hosts.length === 0 && <option value="">{L('暂无主机', 'No hosts')}</option>}
               {hosts.map((h) => (
@@ -512,11 +586,20 @@ export const GlobalQuickOpsDock: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setOpen(false)}
-              title={L('收回悬浮窗（保持后台连接 · ⌘J）', 'Minimize dock (keeps session alive · ⌘J)')}
+              onClick={minimizeDock}
+              title={L('缩小为迷你条（可拖拽）', 'Shrink to compact mini-bar')}
               className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
             >
-              <Minus className="h-4 w-4" />
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={closeDock}
+              title={L('完全收回（保持后台连接 · ⌘J / Ctrl+J 唤起）', 'Hide completely (keeps session alive · ⌘J / Ctrl+J)')}
+              className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -529,7 +612,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
         )}
 
         {/* Main Body: Terminal (kept mounted when sessionActive) + Embedded Files/AI Assistant */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className={`flex min-h-0 flex-1 overflow-hidden ${interacting ? 'pointer-events-none select-none' : ''}`}>
           {/* Terminal View */}
           <div
             className={
@@ -557,7 +640,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
                   {selectedHost.name} ({selectedHost.host}:{selectedHost.port})
                 </div>
                 <p className="mt-1 text-[12.5px] text-[var(--text-muted)]">
-                  {L('点击下方按钮建立快捷 SSH 终端会话，收回悬浮窗后仍会保持后台连接', 'Start a live SSH session; it stays connected even when minimized')}
+                  {L('点击下方按钮建立快捷 SSH 终端会话，缩小或收回后仍会保持后台连接', 'Start a live SSH session; stays connected even when minimized or hidden')}
                 </p>
                 <button
                   type="button"
@@ -582,7 +665,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
                   onFocusPane={() => {}}
                   onBroadcastInput={() => {}}
                   onCommandExecuted={handleCommandExecuted}
-                  onUploadFiles={(files) => void handleQuickUpload(files, '~')}
+                  onUploadFiles={(files, currentDir) => void handleQuickUpload(files, currentDir)}
                   onToggleRecord={() =>
                     toast.info(L('如需录制部署剧本，请点击右上角打开完整多窗终端页面', 'Open the full Terminal page to record playbooks'))
                   }
@@ -609,7 +692,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
               embedded
               controlledTab={assistantTab}
               onToggleFloating={() => {}}
-              onClose={() => setOpen(false)}
+              onClose={closeDock}
               historyItems={[]}
               loadingHistory={false}
               onRefreshHistory={() => {}}
@@ -632,7 +715,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
               onRequestUpload={(files, dir) => void handleQuickUpload(files, dir)}
               onOpenFullFilesPage={(hostId) => {
                 navigate(hostId ? `/files?hostId=${encodeURIComponent(hostId)}` : '/files');
-                setOpen(false);
+                closeDock();
               }}
             />
           </div>
@@ -646,9 +729,10 @@ export const GlobalQuickOpsDock: React.FC = () => {
             resizeRef.current = {
               startX: e.clientX,
               startY: e.clientY,
-              origW: size.w,
-              origH: size.h,
+              origW: sizeRef.current.w,
+              origH: sizeRef.current.h,
             };
+            setInteracting(true);
           }}
           title={L('拖拽调整窗口大小', 'Drag to resize window')}
           className="absolute bottom-0 right-0 z-20 h-4 w-4 cursor-nwse-resize"

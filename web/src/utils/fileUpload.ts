@@ -1,0 +1,184 @@
+/**
+ * Shared utilities for file & recursive folder uploads (both folder-picker inputs and drag-and-drop).
+ * Preserves relative directory paths across SFTP single-host uploads and chunked resumable multi-host transfers.
+ */
+
+const REL_PATH_SYMBOL = '__webopsRelPath';
+
+type FileWithRelPath = File & {
+  [REL_PATH_SYMBOL]?: string;
+  webkitRelativePath?: string;
+};
+
+/**
+ * Attach a normalized relative path (e.g. "my-folder/sub/app.yaml") onto a native File object.
+ */
+export function attachRelativePath(file: File, relPath: string): File {
+  const clean = normalizeRelPath(relPath) || file.name;
+  try {
+    Object.defineProperty(file, REL_PATH_SYMBOL, {
+      value: clean,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+  } catch {
+    (file as FileWithRelPath)[REL_PATH_SYMBOL] = clean;
+  }
+  return file;
+}
+
+/**
+ * Read the normalized relative path of a File (from drag-and-drop folder traversal,
+ * `<input webkitdirectory />`, or plain `file.name`).
+ */
+export function getFileRelativePath(file: File): string {
+  const f = file as FileWithRelPath;
+  const raw = f[REL_PATH_SYMBOL] || f.webkitRelativePath || file.name;
+  return normalizeRelPath(raw) || file.name;
+}
+
+function normalizeRelPath(raw: string): string {
+  if (!raw) return '';
+  const parts = raw
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s !== '' && s !== '.' && s !== '..');
+  return parts.join('/');
+}
+
+/**
+ * Build FormData for POST /api/files/:hostId/upload with parallel `relativePaths` entries
+ * so the Go backend creates nested subdirectories cleanly.
+ */
+export function buildUploadFormData(files: File[], targetDir: string): FormData {
+  const fd = new FormData();
+  fd.append('path', targetDir || '~');
+  for (const f of files) {
+    fd.append('files', f);
+    fd.append('relativePaths', getFileRelativePath(f));
+  }
+  return fd;
+}
+
+/**
+ * Props spread helper for `<input type="file" {...FOLDER_INPUT_ATTRS} />` that avoids TS JSX complaints.
+ */
+export const FOLDER_INPUT_ATTRS = {
+  webkitdirectory: '',
+  directory: '',
+} as unknown as React.InputHTMLAttributes<HTMLInputElement>;
+
+// Minimal typings for browser FileSystemEntry API (supported in Chrome, Edge, Safari, Firefox)
+interface WebkitFileSystemEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  fullPath: string;
+  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (
+      success: (entries: WebkitFileSystemEntry[]) => void,
+      error?: (err: unknown) => void
+    ) => void;
+  };
+}
+
+function readAllDirectoryEntries(entry: WebkitFileSystemEntry): Promise<WebkitFileSystemEntry[]> {
+  return new Promise((resolve) => {
+    if (!entry.createReader) {
+      resolve([]);
+      return;
+    }
+    const reader = entry.createReader();
+    const collected: WebkitFileSystemEntry[] = [];
+    const readNext = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch || batch.length === 0) {
+            resolve(collected);
+          } else {
+            collected.push(...batch);
+            readNext();
+          }
+        },
+        () => resolve(collected)
+      );
+    };
+    readNext();
+  });
+}
+
+async function traverseEntry(entry: WebkitFileSystemEntry, prefix = ''): Promise<File[]> {
+  if (entry.isFile && entry.file) {
+    return new Promise((resolve) => {
+      entry.file!(
+        (file) => {
+          const full = (entry.fullPath || (prefix ? `${prefix}/${entry.name}` : entry.name)).replace(
+            /^\/+/,
+            ''
+          );
+          resolve([attachRelativePath(file, full || file.name)]);
+        },
+        () => resolve([])
+      );
+    });
+  }
+  if (entry.isDirectory) {
+    const dirPrefix = (entry.fullPath || (prefix ? `${prefix}/${entry.name}` : entry.name)).replace(
+      /^\/+/,
+      ''
+    );
+    const children = await readAllDirectoryEntries(entry);
+    const results: File[] = [];
+    for (const child of children) {
+      const sub = await traverseEntry(child, dirPrefix);
+      results.push(...sub);
+    }
+    return results;
+  }
+  return [];
+}
+
+/**
+ * Extract all files from a DragEvent's DataTransfer, recursively traversing any dropped folders
+ * while preserving each file's relative path inside the dropped folder(s).
+ * IMPORTANT: Must be invoked synchronously inside the `onDrop` event handler before the event ends,
+ * because `dataTransfer.items` is cleared after the handler returns.
+ */
+export async function extractDroppedFiles(dataTransfer: DataTransfer | null): Promise<File[]> {
+  if (!dataTransfer) return [];
+
+  // Snapshot entries synchronously before any `await`!
+  const entries: WebkitFileSystemEntry[] = [];
+  const items = dataTransfer.items;
+  if (items && items.length > 0) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i] as DataTransferItem & {
+        webkitGetAsEntry?: () => WebkitFileSystemEntry | null;
+      };
+      if (item.kind !== 'file') continue;
+      const entry = item.webkitGetAsEntry?.();
+      if (entry) {
+        entries.push(entry);
+      }
+    }
+  }
+
+  if (entries.length > 0) {
+    const all: File[] = [];
+    for (const entry of entries) {
+      const files = await traverseEntry(entry);
+      all.push(...files);
+    }
+    if (all.length > 0) {
+      return all;
+    }
+  }
+
+  // Fallback for browsers without webkitGetAsEntry
+  return Array.from(dataTransfer.files || []).map((f) =>
+    attachRelativePath(f, getFileRelativePath(f))
+  );
+}

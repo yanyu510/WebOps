@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -480,7 +479,13 @@ func (m *Manager) uploadJobToHostResumable(
 			return ctx.Err()
 		}
 		hr.CurrentFile = fItem.Name
-		remotePath := path.Join(targetDir, filepath.Base(fItem.Name))
+		relPath := SanitizeRelativePath(fItem.Name)
+		remotePath := path.Join(targetDir, relPath)
+		if parentDir := path.Dir(remotePath); parentDir != "" && parentDir != "." && parentDir != targetDir {
+			if err := sc.MkdirAll(parentDir); err != nil {
+				return fmt.Errorf("mkdir %s: %w", parentDir, err)
+			}
+		}
 		partPath := transferPartPath(remotePath, host.ID)
 
 		if job.ConflictPolicy == "skip" {
@@ -682,9 +687,15 @@ func (m *Manager) pushJobFromRelayToTarget(
 			return ctx.Err()
 		}
 		hr.CurrentFile = fItem.Name
-		base := filepath.Base(fItem.Name)
-		relayFilePath := path.Join(relayDir, base)
-		remotePath := path.Join(targetDir, base)
+		relPath := SanitizeRelativePath(fItem.Name)
+		relayFilePath := path.Join(relayDir, relPath)
+		remotePath := path.Join(targetDir, relPath)
+		remoteParentDir := path.Dir(remotePath)
+		if remoteParentDir != "" && remoteParentDir != "." && remoteParentDir != targetDir {
+			if err := targetSC.MkdirAll(remoteParentDir); err != nil {
+				return fmt.Errorf("mkdir %s: %w", remoteParentDir, err)
+			}
+		}
 		partPath := transferPartPath(remotePath, targetHost.ID)
 
 		if job.ConflictPolicy == "skip" {
@@ -744,7 +755,7 @@ func (m *Manager) pushJobFromRelayToTarget(
 				}
 			}(completedPrefixBytes, startOffset)
 
-			script := buildRelayPushScript(authMode, targetHost, relayFilePath, targetDir, partPath, startOffset)
+			script := buildRelayPushScript(authMode, targetHost, relayFilePath, remoteParentDir, partPath, startOffset)
 			_, stderr, code, execErr := m.execOnHostWithStdin(ctx, relayHost, script, secretPayload)
 			stopPoll()
 			<-pollDone

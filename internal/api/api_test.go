@@ -248,7 +248,8 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 		"targetDir": "/tmp/resumable-test",
 		"relayMode": "relay",
 		"files": []map[string]any{
-			{"name": "release.bin", "size": len(payload)},
+			{"name": "app/sub/release.bin", "size": len(payload)},
+			{"name": "app/.gitkeep", "size": 0},
 		},
 	})
 	if rr.Code != http.StatusCreated {
@@ -302,7 +303,7 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 		t.Fatalf("expected needClientUpload=true and uploadedBytes=%d, got %+v", half, resumeResp)
 	}
 
-	// Upload second half chunk from breakpoint
+	// Upload second half chunk from breakpoint + 0-byte file
 	reqChunk2 := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/transfers/%s/chunk?fileIndex=0&offset=%d", jobID, half), bytes.NewReader(payload[half:]))
 	reqChunk2.Header.Set("Authorization", "Bearer "+initResp.Token)
 	rr = httptest.NewRecorder()
@@ -310,8 +311,15 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("chunk 2 expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
+	reqEmpty := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/transfers/%s/chunk?fileIndex=1&offset=0", jobID), bytes.NewReader(nil))
+	reqEmpty.Header.Set("Authorization", "Bearer "+initResp.Token)
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, reqEmpty)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("empty file chunk expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
 
-	// Check upload-state reports complete=true
+	// Check upload-state reports complete=true for nested folder paths + 0-byte file
 	rr = doJSON(t, router, http.MethodGet, "/api/transfers/"+jobID+"/upload-state", initResp.Token, nil)
 	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte(`"complete":true`)) {
 		t.Fatalf("upload-state expected complete=true, got %d: %s", rr.Code, rr.Body.String())

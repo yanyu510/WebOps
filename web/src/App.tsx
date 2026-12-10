@@ -13,7 +13,6 @@ import { NetworkPage } from './pages/Network';
 import { SetupWizard } from './pages/SetupWizard';
 import { SSHKeys } from './pages/SSHKeys';
 import { TasksPage } from './pages/Tasks';
-import { TerminalPage } from './pages/Terminal';
 import { useAppStore } from './stores/appStore';
 import { useI18n } from './i18n';
 
@@ -110,7 +109,7 @@ export const App: React.FC = () => {
           <Route index element={<Dashboard />} />
           <Route path="hosts" element={<Hosts />} />
           <Route path="ssh-keys" element={<SSHKeys />} />
-          <Route path="terminal" element={<TerminalPage />} />
+          <Route path="terminal" element={null} />
           <Route path="files" element={<FilesPage />} />
           <Route path="monitor" element={<MonitorPage />} />
           <Route path="network" element={<NetworkPage />} />

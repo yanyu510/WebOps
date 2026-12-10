@@ -8,6 +8,7 @@ import {
   File as FileIcon,
   Folder,
   FolderPlus,
+  FolderUp,
   GripHorizontal,
   History,
   Home,
@@ -30,6 +31,7 @@ import { api, getToken } from '../api/client';
 import { useI18n } from '../i18n';
 import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { AIChatMessage, AIConfig, AIStatus, FileEntry, TerminalHistoryItem } from '../types';
+import { FOLDER_INPUT_ATTRS, extractDroppedFiles } from '../utils/fileUpload';
 import { formatBytes, formatTime } from '../utils/format';
 
 interface Props {
@@ -170,6 +172,7 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
   const [filesDragOver, setFilesDragOver] = useState(false);
   const filesDragDepthRef = useRef(0);
   const panelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const panelFolderInputRef = useRef<HTMLInputElement | null>(null);
   const lastLoadedHostRef = useRef<string>('');
 
   // Floating position & dragging
@@ -1399,10 +1402,12 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
             e.preventDefault();
             filesDragDepthRef.current = 0;
             setFilesDragOver(false);
-            const dropped = Array.from(e.dataTransfer.files || []);
-            if (dropped.length > 0) {
-              onRequestUpload(dropped, filePath || '~');
-            }
+            const targetDir = filePath || '~';
+            void extractDroppedFiles(e.dataTransfer).then((dropped) => {
+              if (dropped.length > 0) {
+                onRequestUpload(dropped, targetDir);
+              }
+            });
           }}
           className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
         >
@@ -1465,6 +1470,20 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
                       e.target.value = '';
                     }}
                   />
+                  <input
+                    ref={panelFolderInputRef}
+                    type="file"
+                    multiple
+                    {...FOLDER_INPUT_ATTRS}
+                    className="hidden"
+                    onChange={(e) => {
+                      const picked = Array.from(e.target.files || []);
+                      if (picked.length > 0) {
+                        onRequestUpload(picked, filePath || '~');
+                      }
+                      e.target.value = '';
+                    }}
+                  />
                   <button
                     type="button"
                     onClick={() => panelFileInputRef.current?.click()}
@@ -1480,6 +1499,22 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
                     }`}
                   >
                     <Upload className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => panelFolderInputRef.current?.click()}
+                    title={
+                      syncMode && syncedHostCount > 1
+                        ? L(`上传文件夹（同步至 ${syncedHostCount} 台主机）`, `Upload folder (sync to ${syncedHostCount} hosts)`)
+                        : L('上传文件夹到当前目录（保留目录结构）', 'Upload folder to current directory')
+                    }
+                    className={`rounded p-1 ${
+                      syncMode && syncedHostCount > 1
+                        ? 'text-amber-300 hover:bg-amber-500/20'
+                        : 'text-cyan-400 hover:bg-cyan-500/15'
+                    }`}
+                  >
+                    <FolderUp className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"

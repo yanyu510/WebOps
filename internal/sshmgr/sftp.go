@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -424,6 +423,29 @@ func addSFTPPathToZip(
 	return err
 }
 
+// SanitizeRelativePath normalizes an uploaded file or folder-relative path into a safe POSIX relative path.
+// Nested directory segments (e.g. "app/config/prod.yaml") are preserved while any leading slashes,
+// backslashes, null bytes, and ".." traversal segments are strictly neutralized.
+func SanitizeRelativePath(raw string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	s = strings.ReplaceAll(s, "\x00", "")
+	cleaned := strings.TrimPrefix(path.Clean("/"+s), "/")
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return "file"
+	}
+	var parts []string
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		return "file"
+	}
+	return path.Join(parts...)
+}
+
 func (m *Manager) UploadSingleFile(ctx context.Context, host *model.Host, remoteDir, filename string, src io.Reader) error {
 	sc, err := m.newSFTP(ctx, host)
 	if err != nil {
@@ -437,10 +459,20 @@ func (m *Manager) UploadSingleFile(ctx context.Context, host *model.Host, remote
 		} else {
 			remoteDir = "/tmp"
 		}
+	} else if strings.HasPrefix(remoteDir, "~/") {
+		if wd, err := sc.Getwd(); err == nil && wd != "" {
+			remoteDir = path.Join(wd, strings.TrimPrefix(remoteDir, "~/"))
+		}
 	}
 	_ = sc.MkdirAll(remoteDir)
 
-	remotePath := path.Join(remoteDir, filepath.Base(filename))
+	relPath := SanitizeRelativePath(filename)
+	remotePath := path.Join(remoteDir, relPath)
+	if parentDir := path.Dir(remotePath); parentDir != "" && parentDir != "." && parentDir != remoteDir {
+		if err := sc.MkdirAll(parentDir); err != nil {
+			return err
+		}
+	}
 	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err

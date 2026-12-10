@@ -258,20 +258,26 @@ func (s *Server) handleUploadSingleFile(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "file.no_file_provided")})
 		return
 	}
+	relPaths := form.Value["relativePaths"]
 	uploaded := make([]string, 0, len(files))
-	for _, fh := range files {
+	for i, fh := range files {
 		f, err := fh.Open()
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		uerr := s.sshMgr.UploadSingleFile(c.Request.Context(), host, targetDir, fh.Filename, f)
+		nameOrRel := fh.Filename
+		if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
+			nameOrRel = relPaths[i]
+		}
+		safeRel := sshmgr.SanitizeRelativePath(nameOrRel)
+		uerr := s.sshMgr.UploadSingleFile(c.Request.Context(), host, targetDir, safeRel, f)
 		_ = f.Close()
 		if uerr != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": uerr.Error()})
 			return
 		}
-		uploaded = append(uploaded, fh.Filename)
+		uploaded = append(uploaded, safeRel)
 	}
 	s.recordAudit(c, "file.upload", "host", fmt.Sprintf("%s -> %s (%d files)", host.Name, targetDir, len(uploaded)), gin.H{"files": uploaded}, "success")
 	c.JSON(http.StatusOK, gin.H{"uploaded": uploaded})
@@ -438,15 +444,19 @@ func (s *Server) handleInitResumableTransfer(c *gin.Context) {
 	items := make([]model.TransferFileItem, 0, len(req.Files))
 	usedNames := make(map[string]int)
 	for _, f := range req.Files {
-		safeName := filepath.Base(strings.TrimSpace(f.Name))
-		if safeName == "" || safeName == "." || safeName == "/" {
-			safeName = "file"
-		}
+		safeName := sshmgr.SanitizeRelativePath(f.Name)
 		usedNames[safeName]++
 		if usedNames[safeName] > 1 {
-			ext := filepath.Ext(safeName)
-			stem := strings.TrimSuffix(safeName, ext)
-			safeName = fmt.Sprintf("%s_%d%s", stem, usedNames[safeName], ext)
+			dirPart := path.Dir(safeName)
+			basePart := path.Base(safeName)
+			ext := filepath.Ext(basePart)
+			stem := strings.TrimSuffix(basePart, ext)
+			dedupBase := fmt.Sprintf("%s_%d%s", stem, usedNames[safeName], ext)
+			if dirPart != "" && dirPart != "." {
+				safeName = path.Join(dirPart, dedupBase)
+			} else {
+				safeName = dedupBase
+			}
 		}
 		if f.Size < 0 {
 			f.Size = 0
@@ -457,7 +467,7 @@ func (s *Server) handleInitResumableTransfer(c *gin.Context) {
 			Size:          f.Size,
 			UploadedBytes: 0,
 			ChunkSize:     defaultTransferChunkSize,
-			StagedPath:    filepath.Join(stagingDir, safeName),
+			StagedPath:    filepath.Join(stagingDir, filepath.FromSlash(safeName)),
 		})
 	}
 
@@ -550,7 +560,12 @@ func (s *Server) handleUploadTransferChunk(c *gin.Context) {
 		return
 	}
 
-	stagedPath := filepath.Join(job.StagingDir, filepath.Base(job.Files[fileIndex].Name))
+	relName := sshmgr.SanitizeRelativePath(job.Files[fileIndex].Name)
+	stagedPath := filepath.Join(job.StagingDir, filepath.FromSlash(relName))
+	if err := os.MkdirAll(filepath.Dir(stagedPath), 0o700); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	f, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -609,7 +624,8 @@ func (s *Server) syncJobStagingProgress(job *model.TransferJob) bool {
 	allComplete := true
 	var sum int64
 	for i := range job.Files {
-		p := filepath.Join(job.StagingDir, filepath.Base(job.Files[i].Name))
+		relName := sshmgr.SanitizeRelativePath(job.Files[i].Name)
+		p := filepath.Join(job.StagingDir, filepath.FromSlash(relName))
 		job.Files[i].StagedPath = p
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			sz := st.Size()
@@ -617,10 +633,11 @@ func (s *Server) syncJobStagingProgress(job *model.TransferJob) bool {
 				sz = job.Files[i].Size
 			}
 			job.Files[i].UploadedBytes = sz
+			if job.Files[i].UploadedBytes < job.Files[i].Size {
+				allComplete = false
+			}
 		} else {
 			job.Files[i].UploadedBytes = 0
-		}
-		if job.Files[i].UploadedBytes < job.Files[i].Size {
 			allComplete = false
 		}
 		sum += job.Files[i].UploadedBytes
@@ -850,17 +867,28 @@ func (s *Server) handleMultiHostUpload(c *gin.Context) {
 		return
 	}
 
+	relPaths := form.Value["relativePaths"]
 	var totalBytes int64
 	items := make([]model.TransferFileItem, 0, len(fileHeaders))
-	for _, fh := range fileHeaders {
+	for i, fh := range fileHeaders {
 		src, err := fh.Open()
 		if err != nil {
 			_ = os.RemoveAll(stagingDir)
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		safeName := filepath.Base(fh.Filename)
-		stagedPath := filepath.Join(stagingDir, safeName)
+		nameOrRel := fh.Filename
+		if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
+			nameOrRel = relPaths[i]
+		}
+		safeName := sshmgr.SanitizeRelativePath(nameOrRel)
+		stagedPath := filepath.Join(stagingDir, filepath.FromSlash(safeName))
+		if err := os.MkdirAll(filepath.Dir(stagedPath), 0o700); err != nil {
+			_ = src.Close()
+			_ = os.RemoveAll(stagingDir)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		dst, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			_ = src.Close()

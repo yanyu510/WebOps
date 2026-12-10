@@ -33,21 +33,8 @@ import { useAppStore, type TerminalLayout } from '../stores/appStore';
 import { confirmDialog, toast } from '../stores/feedbackStore';
 import { useTransferStore } from '../stores/transferStore';
 import type { Playbook, TerminalHistoryItem } from '../types';
+import { FOLDER_INPUT_ATTRS, getFileRelativePath } from '../utils/fileUpload';
 import { formatBps, formatBytes } from '../utils/format';
-
-const QUICK_COMMANDS = [
-  {
-    label: 'hostname & IP',
-    cmd: "hostname && (ip -br a 2>/dev/null || (hostname -I 2>/dev/null || hostname -i 2>/dev/null) | tr ' \\t' '\\n' | grep -v '^$')\n",
-  },
-  { label: 'uptime', cmd: 'uptime\n' },
-  { label: 'df -h', cmd: 'df -h\n' },
-  { label: 'free -h', cmd: 'free -h\n' },
-  { label: 'nvidia-smi', cmd: 'nvidia-smi\n' },
-  { label: 'docker ps', cmd: 'docker ps\n' },
-  { label: 'Ctrl+C', cmd: '\x03' },
-  { label: '清屏', labelEn: 'Clear', cmd: 'clear\n' },
-];
 
 const layoutGridClass: Record<TerminalLayout, string> = {
   '1x1': 'grid-cols-1 grid-rows-1',
@@ -58,7 +45,7 @@ const layoutGridClass: Record<TerminalLayout, string> = {
   '3x3': 'grid-cols-3 grid-rows-3',
 };
 
-export const TerminalPage: React.FC = () => {
+export const TerminalPage: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const {
     clusters,
     hosts,
@@ -93,6 +80,19 @@ export const TerminalPage: React.FC = () => {
   const activePane =
     terminalPanes.find((p) => p.paneId === activePaneId) || terminalPanes[0] || null;
   const activeHostId = activePane?.hostId || '';
+
+  // When returning to the kept-alive /terminal page, re-fit all xterm panes and restore focus
+  useEffect(() => {
+    if (!isActive) return;
+    const timer = window.setTimeout(() => {
+      Object.values(paneRefs.current).forEach((handle) => handle?.fit());
+      const focusId = activePane?.paneId;
+      if (focusId) {
+        paneRefs.current[focusId]?.focus();
+      }
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [isActive, activePane?.paneId]);
 
   const loadHistory = useCallback(async (hostId: string) => {
     setLoadingHistory(true);
@@ -191,6 +191,7 @@ export const TerminalPage: React.FC = () => {
   const [uploadingQuick, setUploadingQuick] = useState(false);
   const [quickJobId, setQuickJobId] = useState<string | null>(null);
   const quickFileAddRef = useRef<HTMLInputElement | null>(null);
+  const quickFolderAddRef = useRef<HTMLInputElement | null>(null);
 
   const {
     jobs: transferJobs,
@@ -589,18 +590,15 @@ export const TerminalPage: React.FC = () => {
             )}
           </div>
 
-          {/* Quick Command Snippets + Assistant Panel Toggle */}
-          <div className="flex flex-wrap items-center gap-1">
-            {QUICK_COMMANDS.map((q) => (
-              <button
-                key={q.label}
-                onClick={() => sendQuickCommand(q.cmd)}
-                disabled={terminalPanes.length === 0}
-                className="rounded-md border border-slate-800 bg-slate-900 px-2 py-1 font-mono text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-30"
-              >
-                {isEn && 'labelEn' in q && q.labelEn ? q.labelEn : q.label}
-              </button>
-            ))}
+          {/* Clear Screen + Assistant Panel Toggle */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              onClick={() => sendQuickCommand('clear\n')}
+              disabled={terminalPanes.length === 0}
+              className="rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-300 disabled:opacity-30"
+            >
+              {L('清屏', 'Clear')}
+            </button>
             <button
               onClick={() => setAssistantOpen((v) => !v)}
               title={L('打开/关闭右侧历史命令与 AI 辅助面板', 'Toggle History & AI Assistant panel')}
@@ -729,8 +727,8 @@ export const TerminalPage: React.FC = () => {
                     onFocusPane={() => setActivePaneId(pane.paneId)}
                     onBroadcastInput={handleBroadcastKeystroke}
                     onCommandExecuted={(cmd) => recordHistoryCommand(pane.hostId, pane.hostName, cmd)}
-                    onUploadFiles={(files) =>
-                      openQuickUpload(pane.hostId, pane.hostName, files, syncMode && pane.syncEnabled)
+                    onUploadFiles={(files, currentDir) =>
+                      openQuickUpload(pane.hostId, pane.hostName, files, syncMode && pane.syncEnabled, currentDir)
                     }
                     onToggleRecord={() => handleToggleRecordPane(pane.paneId, pane.hostName)}
                     onRecordedCountChange={(cnt) => {
@@ -1070,22 +1068,48 @@ export const TerminalPage: React.FC = () => {
                         e.target.value = '';
                       }}
                     />
-                    <button
-                      type="button"
-                      onClick={() => quickFileAddRef.current?.click()}
-                      className="flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
-                    >
-                      <Plus className="h-3 w-3" />
-                      {L('继续添加', 'Add More')}
-                    </button>
+                    <input
+                      ref={quickFolderAddRef}
+                      type="file"
+                      multiple
+                      {...FOLDER_INPUT_ATTRS}
+                      className="hidden"
+                      onChange={(e) => {
+                        const more = Array.from(e.target.files || []);
+                        if (more.length > 0) {
+                          setQuickUpload((prev) => (prev ? { ...prev, files: [...prev.files, ...more] } : prev));
+                        }
+                        e.target.value = '';
+                      }}
+                    />
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => quickFileAddRef.current?.click()}
+                        className="flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
+                      >
+                        <Plus className="h-3 w-3" />
+                        {L('添加文件', 'Add Files')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => quickFolderAddRef.current?.click()}
+                        className="flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300"
+                      >
+                        <FolderUp className="h-3 w-3" />
+                        {L('添加文件夹', 'Add Folder')}
+                      </button>
+                    </div>
                   </div>
                   <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-[#0b101b] p-2">
-                    {quickUpload.files.map((f, idx) => (
+                    {quickUpload.files.map((f, idx) => {
+                      const rel = getFileRelativePath(f);
+                      return (
                       <div
-                        key={`${f.name}-${idx}`}
+                        key={`${rel}-${idx}`}
                         className="flex items-center justify-between rounded-lg bg-slate-900/70 px-2.5 py-1.5"
                       >
-                        <span className="truncate font-mono text-slate-200">{f.name}</span>
+                        <span title={rel} className="truncate font-mono text-slate-200">{rel}</span>
                         <div className="flex shrink-0 items-center gap-2">
                           <span className="font-mono text-[10px] text-slate-400">{formatBytes(f.size)}</span>
                           <button
@@ -1101,7 +1125,8 @@ export const TerminalPage: React.FC = () => {
                           </button>
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 

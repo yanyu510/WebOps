@@ -19,12 +19,15 @@ import {
   Sun,
   Terminal as TerminalIcon,
   X,
+  Zap,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { TranslationKey } from '../i18n/zh';
 import { useAppStore } from '../stores/appStore';
+import { useQuickOpsStore } from '../stores/quickOpsStore';
 import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
+import { TerminalPage } from '../pages/Terminal';
 import { GlobalQuickOpsDock } from './GlobalQuickOpsDock';
 
 const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any>; end?: boolean }[] = [
@@ -45,8 +48,11 @@ export const Layout: React.FC = () => {
   const { user, logout, hosts, overview, terminalPanes } = useAppStore();
   const transferJobs = useTransferStore((s) => s.jobs);
   const fetchTransfers = useTransferStore((s) => s.fetchJobs);
-  const { locale, toggleLocale, t } = useI18n();
+  const { locale, toggleLocale, t, L } = useI18n();
   const { isDark, toggleTheme } = useTheme();
+  const { mode: quickOpsMode, sessionActive: quickOpsAlive, toggleDock } = useQuickOpsStore();
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  const quickShortcut = isMac ? '⌘J' : 'Ctrl+J';
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -58,6 +64,18 @@ export const Layout: React.FC = () => {
       return false;
     }
   });
+
+  const isTerminalRoute =
+    location.pathname === '/terminal' || location.pathname.startsWith('/terminal/');
+  const [terminalMounted, setTerminalMounted] = useState<boolean>(
+    isTerminalRoute || terminalPanes.length > 0
+  );
+
+  useEffect(() => {
+    if (isTerminalRoute || terminalPanes.length > 0) {
+      setTerminalMounted(true);
+    }
+  }, [isTerminalRoute, terminalPanes.length]);
 
   useEffect(() => {
     void fetchTransfers();
@@ -212,6 +230,21 @@ export const Layout: React.FC = () => {
           {isCompact ? (
             <div className="flex flex-col items-center gap-2">
               <button
+                type="button"
+                onClick={toggleDock}
+                title={`${L('快捷悬浮窗（终端 / 文件 / AI）', 'Quick Ops Dock (Terminal / Files / AI)')} (${quickShortcut})`}
+                className={`relative flex h-8 w-8 items-center justify-center rounded-lg border ${
+                  quickOpsMode === 'open'
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--accent-text)] hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]'
+                }`}
+              >
+                <Zap className="h-4 w-4" />
+                {quickOpsAlive && (
+                  <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-sidebar)]" />
+                )}
+              </button>
+              <button
                 onClick={toggleTheme}
                 title={t('nav.switchTheme')}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
@@ -247,6 +280,33 @@ export const Layout: React.FC = () => {
             </div>
           ) : (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  toggleDock();
+                  if (isMobile) setMobileOpen(false);
+                }}
+                title={`${L('唤起 / 收回全局快捷悬浮窗（终端 / 文件 / AI）', 'Toggle Quick Ops Dock (Terminal / Files / AI)')} (${quickShortcut})`}
+                className={`mb-2.5 flex w-full items-center justify-between rounded-lg border px-3 py-2 text-[13px] font-medium ${
+                  quickOpsMode === 'open'
+                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-primary)] hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <span className="relative flex items-center">
+                    <Zap className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                    {quickOpsAlive && (
+                      <span className="absolute -right-1 -top-1 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    )}
+                  </span>
+                  <span>{L('快捷悬浮窗', 'Quick Ops')}</span>
+                </span>
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                  {quickShortcut}
+                </span>
+              </button>
+
               <div className="mb-2.5 flex items-center justify-between rounded-lg bg-[var(--bg-surface-2)] px-3 py-2 text-[13px]">
                 <span className="text-[var(--text-muted)]">{t('nav.nodesOnline')}</span>
                 <span className="flex items-center gap-1.5 font-mono">
@@ -363,16 +423,39 @@ export const Layout: React.FC = () => {
           <span className="text-[14px] font-semibold text-[var(--text-primary)]">
             {currentNav ? t(currentNav.key) : 'WebOps'}
           </span>
-          <button
-            onClick={toggleTheme}
-            title={t('nav.switchTheme')}
-            className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
-          >
-            {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={toggleDock}
+              title={L('快捷悬浮窗', 'Quick Ops')}
+              className={`relative rounded-lg p-1.5 ${
+                quickOpsMode === 'open'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
+              }`}
+            >
+              <Zap className="h-4 w-4" />
+              {quickOpsAlive && (
+                <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              )}
+            </button>
+            <button
+              onClick={toggleTheme}
+              title={t('nav.switchTheme')}
+              className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+            >
+              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
         </div>
 
-        <Outlet />
+        {/* Keep /terminal mounted across route switches to preserve live SSH sessions, scrollback, layout, and AI chat */}
+        {terminalMounted && (
+          <div className={isTerminalRoute ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+            <TerminalPage isActive={isTerminalRoute} />
+          </div>
+        )}
+        {!isTerminalRoute && <Outlet />}
       </main>
 
       {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}

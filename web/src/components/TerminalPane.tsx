@@ -2,10 +2,12 @@ import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
-import { Circle, Maximize2, Minimize2, Radio, RefreshCw, Square, Upload, X } from 'lucide-react';
+import { Circle, FolderUp, Maximize2, Minimize2, Radio, RefreshCw, Square, Upload, X } from 'lucide-react';
 import { buildWsUrl } from '../api/client';
 import { useI18n } from '../i18n';
 import type { TerminalPaneConfig } from '../stores/appStore';
+import { FOLDER_INPUT_ATTRS, extractDroppedFiles } from '../utils/fileUpload';
+import { applyCommandToCwd, detectDirFromPrompt, parseOsc7Path } from '../utils/terminalCwd';
 import { TerminalCommandRecorder } from '../utils/terminalRecorder';
 
 export interface TerminalPaneHandle {
@@ -15,6 +17,7 @@ export interface TerminalPaneHandle {
   getRecordedCommands: () => string[];
   resetRecording: () => void;
   getRecentOutput: (maxLines?: number) => string;
+  getCurrentDir: () => string;
 }
 
 interface Props {
@@ -27,7 +30,7 @@ interface Props {
   onFocusPane: () => void;
   onBroadcastInput: (sourcePaneId: string, data: string) => void;
   onCommandExecuted: (cmd: string) => void;
-  onUploadFiles: (files: File[]) => void;
+  onUploadFiles: (files: File[], currentDir: string) => void;
   onToggleRecord: () => void;
   onRecordedCountChange: (count: number) => void;
   onToggleSync: () => void;
@@ -59,6 +62,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
     const { L } = useI18n();
     const containerRef = useRef<HTMLDivElement | null>(null);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const folderInputRef = useRef<HTMLInputElement | null>(null);
     const dragDepthRef = useRef(0);
     const [isDragOver, setIsDragOver] = useState(false);
     const termRef = useRef<XTerm | null>(null);
@@ -66,6 +70,22 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
     const wsRef = useRef<WebSocket | null>(null);
     const recorderRef = useRef<TerminalCommandRecorder>(new TerminalCommandRecorder());
     const historyRecorderRef = useRef<TerminalCommandRecorder>(new TerminalCommandRecorder());
+    const cwdRef = useRef<string>('~');
+    const prevCwdRef = useRef<string>('~');
+    const oscCwdRef = useRef<string>('');
+    const [dragDirHint, setDragDirHint] = useState<string>('~');
+
+    const resolveCurrentDir = (): string => {
+      if (oscCwdRef.current) {
+        return oscCwdRef.current;
+      }
+      const promptDir = detectDirFromPrompt(termRef.current);
+      if (promptDir) {
+        cwdRef.current = promptDir;
+        return promptDir;
+      }
+      return cwdRef.current || '~';
+    };
 
     // Keep latest props in refs so xterm onData always reads fresh sync & recording settings
     const syncRef = useRef({
@@ -96,6 +116,12 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       }
       const committed = historyRecorderRef.current.feedAndDrain(data, termRef.current);
       for (const cmd of committed) {
+        const res = applyCommandToCwd(cmd, cwdRef.current, prevCwdRef.current);
+        if (res.changed) {
+          cwdRef.current = res.cwd;
+          prevCwdRef.current = res.prevCwd;
+          oscCwdRef.current = '';
+        }
         syncRef.current.onCommandExecuted(cmd);
       }
       const ws = wsRef.current;
@@ -109,6 +135,8 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       focus: () => termRef.current?.focus(),
       fit: () => {
         try {
+          const el = containerRef.current;
+          if (!el || el.clientWidth < 40 || el.clientHeight < 40) return;
           fitRef.current?.fit();
           const t = termRef.current;
           const ws = wsRef.current;
@@ -152,6 +180,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
         logicalLines.reverse();
         return logicalLines.join('\n').trim();
       },
+      getCurrentDir: () => resolveCurrentDir(),
     }));
 
     useEffect(() => {
@@ -185,6 +214,23 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       term.loadAddon(new WebLinksAddon());
       term.open(el);
       fitAddon.fit();
+
+      cwdRef.current = '~';
+      prevCwdRef.current = '~';
+      oscCwdRef.current = '';
+
+      // Track OSC 7 shell working directory notifications (e.g. file://host/path)
+      const osc7Disp = term.parser.registerOscHandler(7, (data) => {
+        const p = parseOsc7Path(data);
+        if (p) {
+          if (p !== cwdRef.current) {
+            prevCwdRef.current = cwdRef.current;
+            cwdRef.current = p;
+          }
+          oscCwdRef.current = p;
+        }
+        return false;
+      });
 
       termRef.current = term;
       fitRef.current = fitAddon;
@@ -234,6 +280,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
 
       const resizeObserver = new ResizeObserver(() => {
         try {
+          if (el.clientWidth < 40 || el.clientHeight < 40) return;
           fitAddon.fit();
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
@@ -253,6 +300,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       return () => {
         window.clearInterval(pingTimer);
         resizeObserver.disconnect();
+        osc7Disp.dispose();
         dataDisp.dispose();
         ws.close();
         term.dispose();
@@ -268,6 +316,9 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
     const handleDragEnter = (e: React.DragEvent) => {
       if (!e.dataTransfer.types.includes('Files')) return;
       e.preventDefault();
+      if (dragDepthRef.current === 0) {
+        setDragDirHint(resolveCurrentDir());
+      }
       dragDepthRef.current += 1;
       setIsDragOver(true);
     };
@@ -292,11 +343,13 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       e.preventDefault();
       dragDepthRef.current = 0;
       setIsDragOver(false);
-      const dropped = Array.from(e.dataTransfer.files || []);
-      if (dropped.length > 0) {
-        onFocusPane();
-        onUploadFiles(dropped);
-      }
+      const currentDir = resolveCurrentDir();
+      void extractDroppedFiles(e.dataTransfer).then((dropped) => {
+        if (dropped.length > 0) {
+          onFocusPane();
+          onUploadFiles(dropped, currentDir);
+        }
+      });
     };
 
     return (
@@ -353,7 +406,22 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
                 const picked = Array.from(e.target.files || []);
                 if (picked.length > 0) {
                   onFocusPane();
-                  onUploadFiles(picked);
+                  onUploadFiles(picked, resolveCurrentDir());
+                }
+                e.target.value = '';
+              }}
+            />
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              {...FOLDER_INPUT_ATTRS}
+              className="hidden"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                if (picked.length > 0) {
+                  onFocusPane();
+                  onUploadFiles(picked, resolveCurrentDir());
                 }
                 e.target.value = '';
               }}
@@ -363,7 +431,7 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
               title={
                 willSyncUpload
                   ? L(`上传文件（同步分发至 ${syncedHostCount} 台主机）`, `Upload files (sync to ${syncedHostCount} hosts)`)
-                  : L(`上传文件至 ${pane.hostName}（也支持直接拖拽进终端）`, `Upload files to ${pane.hostName} (or drag & drop here)`)
+                  : L(`上传文件至 ${pane.hostName} 当前目录（也支持拖拽文件/文件夹）`, `Upload files to ${pane.hostName} cwd (or drag & drop files/folders)`)
               }
               className={`rounded p-1 transition-colors ${
                 willSyncUpload
@@ -372,6 +440,21 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
               }`}
             >
               <Upload className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => folderInputRef.current?.click()}
+              title={
+                willSyncUpload
+                  ? L(`上传文件夹（同步分发至 ${syncedHostCount} 台主机）`, `Upload folder (sync to ${syncedHostCount} hosts)`)
+                  : L(`上传文件夹至 ${pane.hostName} 当前目录（保留目录结构）`, `Upload folder to ${pane.hostName} cwd (preserves directory structure)`)
+              }
+              className={`rounded p-1 transition-colors ${
+                willSyncUpload
+                  ? 'text-amber-300 hover:bg-amber-500/20'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-emerald-300'
+              }`}
+            >
+              <FolderUp className="h-3.5 w-3.5" />
             </button>
             <button
               onClick={onToggleRecord}
@@ -466,13 +549,13 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
               <div className="text-xs font-semibold">
                 {willSyncUpload
                   ? L(
-                      `松开即可同步上传至 ${syncedHostCount} 台同步主机`,
-                      `Drop to sync-upload to ${syncedHostCount} synced hosts`
+                      `松开即可同步上传文件 / 文件夹至 ${syncedHostCount} 台同步主机`,
+                      `Drop to sync-upload files / folders to ${syncedHostCount} synced hosts`
                     )
-                  : L(`松开上传文件至 ${pane.hostName}`, `Drop files to upload to ${pane.hostName}`)}
+                  : L(`松开上传文件 / 文件夹至 ${pane.hostName}`, `Drop files / folders to upload to ${pane.hostName}`)}
               </div>
-              <div className="mt-1 text-[10px] opacity-80">
-                {L('松开后可确认远端目标目录', 'Confirm target directory after drop')}
+              <div className="mt-1 font-mono text-[11px] opacity-90">
+                {L(`目标目录：${dragDirHint}`, `Target dir: ${dragDirHint}`)}
               </div>
             </div>
           </div>

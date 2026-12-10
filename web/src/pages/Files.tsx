@@ -31,6 +31,12 @@ import { useAppStore } from '../stores/appStore';
 import { confirmDialog, toast } from '../stores/feedbackStore';
 import { useTransferStore } from '../stores/transferStore';
 import type { FileEntry, TransferJob } from '../types';
+import {
+  FOLDER_INPUT_ATTRS,
+  buildUploadFormData,
+  extractDroppedFiles,
+  getFileRelativePath,
+} from '../utils/fileUpload';
 import { formatBps, formatBytes, formatTime } from '../utils/format';
 
 export const FilesPage: React.FC = () => {
@@ -52,9 +58,12 @@ export const FilesPage: React.FC = () => {
   const [loadingDir, setLoadingDir] = useState(false);
   const [sftpErr, setSftpErr] = useState('');
   const [uploadingSingle, setUploadingSingle] = useState(false);
+  const [sftpDragOver, setSftpDragOver] = useState(false);
+  const sftpDragDepthRef = useRef(0);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
   const [downloadingBatch, setDownloadingBatch] = useState(false);
   const singleFileInputRef = useRef<HTMLInputElement | null>(null);
+  const singleFolderInputRef = useRef<HTMLInputElement | null>(null);
 
   // Inline text editor
   const [editingFile, setEditingFile] = useState<{ path: string; content: string } | null>(null);
@@ -74,6 +83,7 @@ export const FilesPage: React.FC = () => {
   const [submittingJob, setSubmittingJob] = useState(false);
   const [reselectJobId, setReselectJobId] = useState<string | null>(null);
   const multiFileInputRef = useRef<HTMLInputElement | null>(null);
+  const multiFolderInputRef = useRef<HTMLInputElement | null>(null);
   const resumeFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const {
@@ -144,17 +154,17 @@ export const FilesPage: React.FC = () => {
     }
   }, [activeTab, fetchJobs]);
 
-  // Single-host actions
-  const handleSingleUpload = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0 || !sftpHostId) return;
+  // Single-host actions (supports both files and recursive folders)
+  const handleSingleUpload = async (fileList: FileList | File[] | null) => {
+    if (!fileList || !sftpHostId) return;
+    const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
+    if (files.length === 0) return;
     setUploadingSingle(true);
     try {
-      const fd = new FormData();
-      fd.append('path', curPath);
-      Array.from(fileList).forEach((f) => fd.append('files', f));
+      const fd = buildUploadFormData(files, curPath);
       await api.post(`/api/files/${sftpHostId}/upload`, fd);
       await loadDirectory(sftpHostId, curPath);
-      toast.success(L('文件上传完成', 'File upload complete'));
+      toast.success(L(`已上传 ${files.length} 个文件至 ${curPath}`, `Uploaded ${files.length} file(s) to ${curPath}`));
     } catch (err: any) {
       toast.error(`${L('上传失败', 'Upload failed')}: ${err.message}`);
     } finally {
@@ -589,13 +599,33 @@ export const FilesPage: React.FC = () => {
                   e.target.value = '';
                 }}
               />
+              <input
+                ref={singleFolderInputRef}
+                type="file"
+                multiple
+                {...FOLDER_INPUT_ATTRS}
+                className="hidden"
+                onChange={(e) => {
+                  void handleSingleUpload(e.target.files);
+                  e.target.value = '';
+                }}
+              />
               <button
                 onClick={() => singleFileInputRef.current?.click()}
                 disabled={uploadingSingle || !sftpHostId}
                 className="flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 font-medium text-white hover:bg-cyan-500 disabled:opacity-40"
               >
                 <Upload className="h-3.5 w-3.5" />
-                {uploadingSingle ? L('上传中...', 'Uploading...') : L('上传文件', 'Upload')}
+                {uploadingSingle ? L('上传中...', 'Uploading...') : L('上传文件', 'Upload Files')}
+              </button>
+              <button
+                onClick={() => singleFolderInputRef.current?.click()}
+                disabled={uploadingSingle || !sftpHostId}
+                title={L('上传整个文件夹（自动保留子目录结构）', 'Upload entire folder (preserves subdirectories)')}
+                className="flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-600/15 px-3 py-1.5 font-medium text-cyan-300 hover:bg-cyan-600/25 disabled:opacity-40"
+              >
+                <FolderUp className="h-3.5 w-3.5" />
+                {L('上传文件夹', 'Upload Folder')}
               </button>
             </div>
           </div>
@@ -642,8 +672,49 @@ export const FilesPage: React.FC = () => {
             </div>
           )}
 
-          {/* File List Table */}
-          <div className="flex-1 overflow-auto">
+          {/* File List Table (supports direct file & folder drag-and-drop) */}
+          <div
+            onDragEnter={(e) => {
+              if (!e.dataTransfer.types.includes('Files') || !sftpHostId) return;
+              e.preventDefault();
+              sftpDragDepthRef.current += 1;
+              setSftpDragOver(true);
+            }}
+            onDragOver={(e) => {
+              if (!e.dataTransfer.types.includes('Files') || !sftpHostId) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+            }}
+            onDragLeave={(e) => {
+              if (!e.dataTransfer.types.includes('Files')) return;
+              e.preventDefault();
+              sftpDragDepthRef.current = Math.max(0, sftpDragDepthRef.current - 1);
+              if (sftpDragDepthRef.current === 0) setSftpDragOver(false);
+            }}
+            onDrop={(e) => {
+              if (!e.dataTransfer.types.includes('Files') || !sftpHostId) return;
+              e.preventDefault();
+              sftpDragDepthRef.current = 0;
+              setSftpDragOver(false);
+              void extractDroppedFiles(e.dataTransfer).then((dropped) => {
+                if (dropped.length > 0) {
+                  void handleSingleUpload(dropped);
+                }
+              });
+            }}
+            className="relative flex-1 overflow-auto"
+          >
+            {sftpDragOver && (
+              <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/75 backdrop-blur-[2px]">
+                <div className="flex flex-col items-center rounded-2xl border-2 border-dashed border-cyan-400/80 bg-cyan-500/15 px-8 py-6 text-center text-cyan-200">
+                  <FolderUp className="mb-2 h-8 w-8" />
+                  <div className="text-sm font-semibold">
+                    {L('松开上传文件或文件夹到当前目录', 'Drop files or folders to upload here')}
+                  </div>
+                  <div className="mt-1 font-mono text-xs opacity-90">{curPath}</div>
+                </div>
+              </div>
+            )}
             <table className="w-full text-left text-xs">
               <thead className="sticky top-0 border-b border-slate-800 bg-[#0d1320] text-[11px] text-slate-400">
                 <tr>
@@ -792,27 +863,46 @@ export const FilesPage: React.FC = () => {
 
             <div>
               <div className="mb-1.5 text-xs font-medium text-slate-300">
-                {L('2. 选择上传文件（支持多文件拖拽）', '2. Select Files to Upload (Drag & Drop)')}
+                {L('2. 选择上传文件或文件夹（支持文件/文件夹拖拽）', '2. Select Files or Folder (Drag & Drop Supported)')}
               </div>
               <div
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
-                  if (e.dataTransfer.files?.length) {
-                    setSelectedFiles((prev) => [...prev, ...Array.from(e.dataTransfer.files)]);
-                  }
+                  void extractDroppedFiles(e.dataTransfer).then((dropped) => {
+                    if (dropped.length > 0) {
+                      setSelectedFiles((prev) => [...prev, ...dropped]);
+                    }
+                  });
                 }}
-                onClick={() => multiFileInputRef.current?.click()}
-                className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/50 p-5 text-center transition-colors hover:border-cyan-500/60"
+                className="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/50 p-5 text-center transition-colors hover:border-cyan-500/60"
               >
                 <FolderUp className="mb-2 h-7 w-7 text-cyan-400" />
                 <div className="text-xs font-medium text-slate-200">
-                  {L('点击选择或拖拽文件到此处', 'Click to browse or drop files here')}
+                  {L('拖拽文件或整个文件夹到此处，或点击下方按钮选择', 'Drag & drop files or entire folders here, or pick below')}
                 </div>
-                <div className="mt-0.5 text-[11px] text-slate-500">
+                <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => multiFileInputRef.current?.click()}
+                    className="flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {L('选择文件', 'Select Files')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => multiFolderInputRef.current?.click()}
+                    className="flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-500/25"
+                  >
+                    <FolderUp className="h-3.5 w-3.5" />
+                    {L('选择文件夹', 'Select Folder')}
+                  </button>
+                </div>
+                <div className="mt-2 text-[11px] text-slate-500">
                   {L(
-                    '支持 4MB 分片断点续传与后台任务（暂停/恢复/停止）；多机上传默认经单台机器中转节省控制端带宽',
-                    '4MB chunked resumable background upload (pause/resume/stop); multi-host uses single-host relay to save uplink bandwidth'
+                    '支持保留嵌套目录结构、4MB 分片断点续传与后台任务；多机上传默认经单台机器中转节省带宽',
+                    'Preserves nested directories with 4MB chunked resumable upload & single-host LAN relay'
                   )}
                 </div>
                 <input
@@ -827,28 +917,61 @@ export const FilesPage: React.FC = () => {
                     e.target.value = '';
                   }}
                 />
+                <input
+                  ref={multiFolderInputRef}
+                  type="file"
+                  multiple
+                  {...FOLDER_INPUT_ATTRS}
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      setSelectedFiles((prev) => [...prev, ...Array.from(e.target.files!)]);
+                    }
+                    e.target.value = '';
+                  }}
+                />
               </div>
 
               {selectedFiles.length > 0 && (
-                <div className="mt-2 max-h-28 space-y-1 overflow-y-auto">
-                  {selectedFiles.map((f, idx) => (
-                    <div
-                      key={`${f.name}-${idx}`}
-                      className="flex items-center justify-between rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs"
+                <div className="mt-2">
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      {L(
+                        `已选 ${selectedFiles.length} 个文件 · 共 ${formatBytes(selectedFiles.reduce((s, f) => s + f.size, 0))}`,
+                        `${selectedFiles.length} file(s) · ${formatBytes(selectedFiles.reduce((s, f) => s + f.size, 0))}`
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedFiles([])}
+                      className="text-slate-400 hover:text-rose-400"
                     >
-                      <span className="truncate font-mono text-slate-200">{f.name}</span>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="font-mono text-[11px] text-slate-400">{formatBytes(f.size)}</span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedFiles((list) => list.filter((_, i) => i !== idx))}
-                          className="text-slate-500 hover:text-rose-400"
+                      {L('清空列表', 'Clear all')}
+                    </button>
+                  </div>
+                  <div className="max-h-28 space-y-1 overflow-y-auto">
+                    {selectedFiles.map((f, idx) => {
+                      const rel = getFileRelativePath(f);
+                      return (
+                        <div
+                          key={`${rel}-${idx}`}
+                          className="flex items-center justify-between rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs"
                         >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                          <span title={rel} className="truncate font-mono text-slate-200">{rel}</span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            <span className="font-mono text-[11px] text-slate-400">{formatBytes(f.size)}</span>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFiles((list) => list.filter((_, i) => i !== idx))}
+                              className="text-slate-500 hover:text-rose-400"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>

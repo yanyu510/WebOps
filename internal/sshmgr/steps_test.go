@@ -93,3 +93,23 @@ ls -la
 		}
 	}
 }
+
+func TestSanitizeRelativePath(t *testing.T) {
+	cases := map[string]string{
+		"hello.txt":                      "hello.txt",
+		"my-app/src/index.ts":            "my-app/src/index.ts",
+		"my-app\\nested\\config.yaml":    "my-app/nested/config.yaml",
+		"/leading/slash/a.txt":           "leading/slash/a.txt",
+		"../../etc/passwd":               "etc/passwd",
+		"my-app/sub/../conf/app.yaml":    "my-app/conf/app.yaml",
+		"././dir//sub/./file.bin":        "dir/sub/file.bin",
+		"":                               "file",
+		"..":                             "file",
+		"/":                              "file",
+	}
+	for in, want := range cases {
+		if got := SanitizeRelativePath(in); got != want {
+			t.Fatalf("SanitizeRelativePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

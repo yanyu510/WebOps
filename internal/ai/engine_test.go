@@ -22,12 +22,12 @@ func TestSplitThinkTagsAndPrompt(t *testing.T) {
 	}
 
 	pOff := buildSystemPrompt("node-1", "Ubuntu", "已检查磁盘 95%", "zh-CN", false)
-	if !strings.Contains(pOff, "/no_think") || !strings.Contains(pOff, "已检查磁盘 95%") {
-		t.Fatalf("expected /no_think & memory summary when thinking disabled: %q", pOff)
+	if !strings.Contains(pOff, "/no_think") || !strings.Contains(pOff, "已检查磁盘 95%") || !strings.Contains(pOff, "不要只输出裸命令") || !strings.Contains(pOff, "只有在确实需要在服务器上执行操作") {
+		t.Fatalf("expected /no_think, memory summary & conditional-command instructions when thinking disabled: %q", pOff)
 	}
 	pEn := buildSystemPrompt("node-1", "Ubuntu", "disk 95% full", "en", true)
-	if strings.Contains(pEn, "/no_think") || !strings.Contains(pEn, "[Session Memory]") {
-		t.Fatalf("expected English prompt with Session Memory and no /no_think: %q", pEn)
+	if strings.Contains(pEn, "/no_think") || !strings.Contains(pEn, "[Session Memory]") || !strings.Contains(pEn, "Only include executable") {
+		t.Fatalf("expected English prompt with Session Memory, conditional-command rule, and no /no_think: %q", pEn)
 	}
 }
 

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api, buildWsUrl, getToken } from '../api/client';
 import type { TransferHostResult, TransferJob } from '../types';
+import { getFileRelativePath } from '../utils/fileUpload';
 
 export interface StartResumableUploadParams {
   hostIds: string[];
@@ -350,7 +351,7 @@ export const useTransferStore = create<TransferState>((set, get) => {
         concurrency: params.concurrency || 8,
         relayMode: params.relayMode || (params.hostIds.length > 1 ? 'relay' : 'direct'),
         relayHostId: params.relayHostId || '',
-        files: params.files.map((f) => ({ name: f.name, size: f.size })),
+        files: params.files.map((f) => ({ name: getFileRelativePath(f), size: f.size })),
       });
 
       const job = initRes.job;
