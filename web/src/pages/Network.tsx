@@ -136,7 +136,12 @@ export const NetworkPage: React.FC = () => {
   });
 
   // Docker DOCKER-USER state
-  const [restrictTarget, setRestrictTarget] = useState<{ port: string; proto: string; name: string } | null>(null);
+  const [restrictTarget, setRestrictTarget] = useState<{
+    port: string;
+    containerPort?: number;
+    proto: string;
+    name: string;
+  } | null>(null);
   const [restrictCidrs, setRestrictCidrs] = useState('10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16');
   const [restrictIface, setRestrictIface] = useState('');
   const [duForm, setDuForm] = useState({
@@ -2545,8 +2550,8 @@ export const NetworkPage: React.FC = () => {
                     <div className="mb-2 flex items-center justify-between">
                       <span className="text-xs font-semibold text-cyan-200">
                         {L(
-                          `为容器 ${restrictTarget.name} (${restrictTarget.port}/${restrictTarget.proto}) 配置 DOCKER-USER 白名单限制`,
-                          `Restrict container ${restrictTarget.name} (${restrictTarget.port}/${restrictTarget.proto}) in DOCKER-USER`
+                          `为容器 ${restrictTarget.name} (宿主机 :${restrictTarget.port}${restrictTarget.containerPort && String(restrictTarget.containerPort) !== restrictTarget.port ? ` → 容器 :${restrictTarget.containerPort}` : ''}/${restrictTarget.proto}) 配置 DOCKER-USER 白名单限制`,
+                          `Restrict container ${restrictTarget.name} (Host :${restrictTarget.port}${restrictTarget.containerPort && String(restrictTarget.containerPort) !== restrictTarget.port ? ` → Container :${restrictTarget.containerPort}` : ''}/${restrictTarget.proto}) in DOCKER-USER`
                         )}
                       </span>
                       <button onClick={() => setRestrictTarget(null)} className="text-xs text-slate-400 hover:text-white">
@@ -2669,10 +2674,11 @@ export const NetworkPage: React.FC = () => {
                                 <div className="flex flex-wrap justify-end gap-1.5">
                                   {ctr.ports.map((p, idx) => (
                                     <button
-                                      key={`${p.containerPort}-${p.protocol}-${idx}`}
+                                      key={`${p.hostPort}-${p.containerPort}-${p.protocol}-${idx}`}
                                       onClick={() =>
                                         setRestrictTarget({
-                                          port: String(p.containerPort),
+                                          port: String(p.hostPort),
+                                          containerPort: p.containerPort,
                                           proto: p.protocol,
                                           name: ctr.containerName,
                                         })
@@ -2681,7 +2687,7 @@ export const NetworkPage: React.FC = () => {
                                     >
                                       {ctr.ports.length === 1
                                         ? L('配置白名单限制', 'Restrict Access')
-                                        : L(`限制 :${p.containerPort}/${p.protocol}`, `Restrict :${p.containerPort}/${p.protocol}`)}
+                                        : L(`限制 :${p.hostPort}/${p.protocol}`, `Restrict :${p.hostPort}/${p.protocol}`)}
                                     </button>
                                   ))}
                                 </div>
@@ -2749,7 +2755,7 @@ export const NetworkPage: React.FC = () => {
                       <input
                         value={duForm.port}
                         onChange={(e) => setDuForm({ ...duForm, port: e.target.value })}
-                        placeholder={L('容器端口', 'Port')}
+                        placeholder={L('宿主机端口', 'Host Port')}
                         className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-white"
                       />
                       <input

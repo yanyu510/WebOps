@@ -1,6 +1,7 @@
 package firewall
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -449,5 +450,31 @@ COMMIT`
 	simFW.DockerUserRules = brokenChains[0].Rules
 	if res := SimulatePacket(simFW, model.PacketSimRequest{SourceIP: "192.168.1.50", DestPort: 38001, Protocol: "tcp"}, "en"); res.FinalAction != "ACCEPT" {
 		t.Fatalf("expected broken --dport 38001 rule to miss container port 80 and fall through to ACCEPT, got %+v", res)
+	}
+}
+
+func TestParseActivePeersFormatsAndTop50(t *testing.T) {
+	var sb strings.Builder
+	// Mix 4-col ss, 5-col ss, 6-col ss, 6-col netstat, and ::ffff: IPv4-mapped IPv6
+	sb.WriteString("0 0 10.0.0.5:22 [::ffff:192.168.10.2]:50001\n")
+	sb.WriteString("tcp 0 0 10.0.0.5:22 192.168.10.2:50002\n")
+	sb.WriteString("tcp ESTAB 0 0 10.0.0.5:443 192.168.10.3:50003\n")
+	sb.WriteString("tcp 0 0 10.0.0.5:22 192.168.10.4:50004 ESTABLISHED\n")
+	sb.WriteString("tcp 0 0 127.0.0.1:22 [::ffff:127.0.0.1]:50005\n")
+	for i := 10; i < 70; i++ {
+		sb.WriteString("tcp 0 0 10.0.0.5:80 10.1.0." + strconv.Itoa(i) + ":40000\n")
+	}
+
+	_, peers := ParseListeningAndPeers("", sb.String())
+	if len(peers) != 50 {
+		t.Fatalf("expected Top 50 peers cap, got %d", len(peers))
+	}
+	if peers[0].RemoteIP != "192.168.10.2" || peers[0].Count != 2 {
+		t.Fatalf("expected ::ffff:192.168.10.2 merged with 192.168.10.2 (count=2), got %+v", peers[0])
+	}
+	for _, p := range peers {
+		if p.RemoteIP == "127.0.0.1" {
+			t.Fatalf("expected ::ffff:127.0.0.1 loopback to be filtered out")
+		}
 	}
 }

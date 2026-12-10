@@ -54,6 +54,8 @@ interface Props {
   filesRefreshKey: number;
   onRequestUpload: (files: File[], targetDir: string) => void;
   onOpenFullFilesPage: (hostId?: string) => void;
+  embedded?: boolean;
+  controlledTab?: 'history' | 'ai' | 'files';
 }
 
 const EXEC_SHELL_LANGS = new Set(['', 'bash', 'sh', 'shell', 'zsh', 'console']);
@@ -142,9 +144,17 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
   filesRefreshKey,
   onRequestUpload,
   onOpenFullFilesPage,
+  embedded = false,
+  controlledTab,
 }) => {
   const { locale, isEn, L } = useI18n();
-  const [tab, setTab] = useState<'history' | 'ai' | 'files'>('history');
+  const [tab, setTab] = useState<'history' | 'ai' | 'files'>(controlledTab || 'history');
+
+  useEffect(() => {
+    if (controlledTab) {
+      setTab(controlledTab);
+    }
+  }, [controlledTab]);
   const [keyword, setKeyword] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sentKey, setSentKey] = useState<string | null>(null);
@@ -536,7 +546,8 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
 
   const panelBody = (
     <>
-      {/* Panel Header (draggable when floating) */}
+      {/* Panel Header (draggable when floating; hidden when embedded inside GlobalQuickOpsDock) */}
+      {!embedded && (
       <div
         onMouseDown={(e) => {
           if (!floating) return;
@@ -616,6 +627,7 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
           </button>
         </div>
       </div>
+      )}
 
       {/* TAB 1: Command History */}
       {tab === 'history' && (
@@ -1655,6 +1667,10 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
       )}
     </>
   );
+
+  if (embedded) {
+    return <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0d1320]">{panelBody}</div>;
+  }
 
   if (floating) {
     return (

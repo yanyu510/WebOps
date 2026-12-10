@@ -22,7 +22,7 @@ export const GlobalFeedback: React.FC = () => {
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="pointer-events-none fixed bottom-5 right-5 z-[100] flex max-w-md flex-col gap-2"
+          className="pointer-events-none fixed bottom-16 right-5 z-[100] flex max-w-md flex-col gap-2"
         >
           {toasts.map((t) => {
             const borderTone =

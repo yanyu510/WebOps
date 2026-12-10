@@ -912,13 +912,27 @@ func ParseListeningAndPeers(rawListen, rawEstab string) ([]model.ListeningPortIn
 	peerPorts := make(map[string]map[int]bool)
 	for _, line := range strings.Split(rawEstab, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 5 {
+		if len(fields) < 4 {
 			continue
 		}
-		// ss -H -ntu state established: tcp Recv-Q Send-Q Local:Port Peer:Port
-		localIdx, peerIdx := 3, 4
-		if len(fields) >= 6 && (fields[1] == "ESTAB" || fields[1] == "UNCONN") {
+		// Supported formats:
+		// 1) ss -H -nt state established (4 cols):   Recv-Q Send-Q Local:Port Peer:Port
+		// 2) ss -H -ntu state established (5 cols):  tcp Recv-Q Send-Q Local:Port Peer:Port
+		// 3) ss -H -ntu (6 cols):                    tcp ESTAB Recv-Q Send-Q Local:Port Peer:Port
+		// 4) netstat -ntu (6 cols):                  tcp Recv-Q Send-Q Local:Port Peer:Port ESTABLISHED
+		var localIdx, peerIdx int
+		switch {
+		case len(fields) == 4:
+			localIdx, peerIdx = 2, 3
+		case len(fields) >= 6 && (fields[1] == "ESTAB" || fields[1] == "UNCONN"):
 			localIdx, peerIdx = 4, 5
+		case len(fields) >= 6 && strings.EqualFold(fields[5], "ESTABLISHED"):
+			localIdx, peerIdx = 3, 4
+		default:
+			localIdx, peerIdx = 3, 4
+		}
+		if peerIdx >= len(fields) {
+			continue
 		}
 		_, localPort := splitHostPortLoose(fields[localIdx])
 		remoteIP, _ := splitHostPortLoose(fields[peerIdx])
@@ -953,8 +967,8 @@ func ParseListeningAndPeers(rawListen, rawEstab string) ([]model.ListeningPortIn
 		}
 		return peers[i].RemoteIP < peers[j].RemoteIP
 	})
-	if len(peers) > 15 {
-		peers = peers[:15]
+	if len(peers) > 50 {
+		peers = peers[:50]
 	}
 	return ports, peers
 }
@@ -972,6 +986,9 @@ func splitHostPortLoose(addr string) (string, int) {
 	host := strings.Trim(addr[:lastColon], "[]")
 	if pct := strings.IndexByte(host, '%'); pct >= 0 {
 		host = host[:pct]
+	}
+	if strings.HasPrefix(strings.ToLower(host), "::ffff:") && strings.Count(host, ".") == 3 {
+		host = host[len("::ffff:"):]
 	}
 	if host == "*" {
 		host = "0.0.0.0"

@@ -290,7 +290,11 @@ run_t ip route show 2>/dev/null || true
 echo "===WEBOPS_NET_LISTEN==="
 run_t ss -H -tulnp 2>/dev/null || run_t netstat -tulnp 2>/dev/null | tail -n +3 || true
 echo "===WEBOPS_NET_ESTAB==="
-run_t ss -H -ntu state established 2>/dev/null | head -n 400 || true
+if command -v ss >/dev/null 2>&1; then
+  (run_t ss -H -ntu state established 2>/dev/null || run_t ss -ntu state established 2>/dev/null | tail -n +2) | head -n 2000 || true
+elif command -v netstat >/dev/null 2>&1; then
+  run_t netstat -ntu 2>/dev/null | awk '$6 == "ESTABLISHED"' | head -n 2000 || true
+fi
 `
 
 func splitSections(raw string) map[string]string {

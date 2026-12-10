@@ -25,6 +25,7 @@ import type { TranslationKey } from '../i18n/zh';
 import { useAppStore } from '../stores/appStore';
 import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
+import { GlobalQuickOpsDock } from './GlobalQuickOpsDock';
 
 const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any>; end?: boolean }[] = [
   { to: '/', key: 'nav.dashboard', icon: LayoutDashboard, end: true },
@@ -373,6 +374,9 @@ export const Layout: React.FC = () => {
 
         <Outlet />
       </main>
+
+      {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}
+      <GlobalQuickOpsDock />
     </div>
   );
 };
