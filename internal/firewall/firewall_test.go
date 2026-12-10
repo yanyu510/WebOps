@@ -361,3 +361,93 @@ func TestNFTablesAndK8sProtection(t *testing.T) {
 		t.Fatalf("safe restore must strip # handle suffixes, got:\n%s", restoreScript)
 	}
 }
+
+func TestDockerUserCtOrigDstPortAndForwardJump(t *testing.T) {
+	fw := &model.FirewallState{
+		SSHPort:           22,
+		IPTablesAvailable: true,
+		DockerRunning:     true,
+		DockerUserRules:   []model.IPTablesRule{{Index: 1, Target: "RETURN", RawSpec: "-j RETURN"}},
+	}
+
+	// 1. restrict_docker_port must use --ctorigdstport (pre-DNAT host port) and ensure FORWARD -> DOCKER-USER jump
+	cmd, _, err := buildApplyCommand(ApplyRequest{
+		Plane:        "docker_user",
+		Action:       "restrict_docker_port",
+		Port:         "38001",
+		Protocol:     "tcp",
+		AllowedCIDRs: []string{"10.0.0.0/8", "172.16.0.0/12"},
+	}, fw, 22, "en")
+	if err != nil {
+		t.Fatalf("restrict_docker_port failed: %v", err)
+	}
+	if !strings.Contains(cmd, "iptables -I FORWARD 1 -j DOCKER-USER") {
+		t.Fatalf("expected FORWARD -> DOCKER-USER jump guard, got:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, "--ctorigdstport 38001 --ctstate NEW") || !strings.Contains(cmd, "-m conntrack --ctorigdstport 38001") {
+		t.Fatalf("expected --ctorigdstport 38001 in DOCKER-USER restrict command, got:\n%s", cmd)
+	}
+	if strings.Contains(cmd, "--dport 38001") {
+		t.Fatalf("DOCKER-USER restrict must NOT use post-DNAT --dport 38001, got:\n%s", cmd)
+	}
+
+	// 2. Manual add_docker_rule must also use --ctorigdstport
+	addCmd, _, err := buildApplyCommand(ApplyRequest{
+		Plane: "docker_user", Action: "add_docker_rule", Protocol: "tcp", Port: "38001", Source: "192.168.1.0/24", Target: "DROP", State: "NEW",
+	}, fw, 22, "en")
+	if err != nil {
+		t.Fatalf("add_docker_rule failed: %v", err)
+	}
+	if !strings.Contains(addCmd, "-m conntrack --ctorigdstport 38001 --ctstate 'NEW'") {
+		t.Fatalf("expected combined --ctorigdstport + --ctstate in add_docker_rule, got:\n%s", addCmd)
+	}
+
+	// 3. Parser must extract --ctorigdstport into DPort, and Simulator must accurately distinguish post-DNAT --dport vs --ctorigdstport
+	remappedSave := `*filter
+:FORWARD DROP [0:0]
+:DOCKER-USER - [0:0]
+[0:0] -A FORWARD -j DOCKER-USER
+[0:0] -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+[0:0] -A DOCKER-USER -s 10.0.0.0/8 -p tcp -m conntrack --ctorigdstport 38001 -m comment --comment "webops-docker-38001-tcp-allow" -j ACCEPT
+[0:0] -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 38001 --ctstate NEW -m comment --comment "webops-docker-38001-tcp-deny" -j DROP
+[0:0] -A DOCKER-USER -j RETURN
+COMMIT`
+	chains := ParseIPTablesSave(remappedSave)
+	var duRules []model.IPTablesRule
+	for _, ch := range chains {
+		if ch.Name == "DOCKER-USER" {
+			duRules = ch.Rules
+		}
+	}
+	if len(duRules) != 4 || duRules[1].DPort != "38001" || duRules[2].DPort != "38001" {
+		t.Fatalf("expected parsed --ctorigdstport 38001 in DOCKER-USER rules, got %+v", duRules)
+	}
+
+	simFW := &model.FirewallState{
+		SSHPort:         22,
+		IPTablesChains:  chains,
+		DockerUserRules: duRules,
+		DockerPorts: []model.DockerPortMapping{
+			{ContainerName: "web-app", HostIP: "0.0.0.0", HostPort: 38001, ContainerPort: 80, Protocol: "tcp", PublicBypass: true},
+		},
+	}
+	// Non-whitelisted LAN IP 192.168.1.50 -> host:38001 (container:80) must be DROPPED
+	if res := SimulatePacket(simFW, model.PacketSimRequest{SourceIP: "192.168.1.50", DestPort: 38001, Protocol: "tcp"}, "en"); res.FinalAction != "DROP" {
+		t.Fatalf("expected 192.168.1.50 -> 38001 (mapped to 80) DROPPED by --ctorigdstport, got %+v", res)
+	}
+	// Whitelisted 10.0.0.5 -> host:38001 must be ACCEPTED
+	if res := SimulatePacket(simFW, model.PacketSimRequest{SourceIP: "10.0.0.5", DestPort: 38001, Protocol: "tcp"}, "en"); res.FinalAction != "ACCEPT" {
+		t.Fatalf("expected 10.0.0.5 -> 38001 ACCEPTED, got %+v", res)
+	}
+	// Old broken post-DNAT --dport 38001 rule must NOT match container port 80 (falls through to DOCKER ACCEPT)
+	brokenSave := `*filter
+:DOCKER-USER - [0:0]
+[0:0] -A DOCKER-USER -p tcp --dport 38001 -m conntrack --ctstate NEW -j DROP
+[0:0] -A DOCKER-USER -j RETURN
+COMMIT`
+	brokenChains := ParseIPTablesSave(brokenSave)
+	simFW.DockerUserRules = brokenChains[0].Rules
+	if res := SimulatePacket(simFW, model.PacketSimRequest{SourceIP: "192.168.1.50", DestPort: 38001, Protocol: "tcp"}, "en"); res.FinalAction != "ACCEPT" {
+		t.Fatalf("expected broken --dport 38001 rule to miss container port 80 and fall through to ACCEPT, got %+v", res)
+	}
+}

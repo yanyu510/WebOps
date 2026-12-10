@@ -212,7 +212,7 @@ func parseIPTablesRuleSpec(table, chain string, index int, pkts, bytesCnt int64,
 			r.InIface = prefix + next()
 		case "-o", "--out-interface":
 			r.OutIface = prefix + next()
-		case "--dport", "--dports":
+		case "--dport", "--dports", "--ctorigdstport":
 			r.DPort = prefix + next()
 		case "--sport", "--sports":
 			r.SPort = prefix + next()
@@ -1655,9 +1655,19 @@ func matchIPTablesRule(r model.IPTablesRule, srcIP net.IP, hostPort, containerPo
 			return false
 		}
 	}
-	// DPort check (in DOCKER-USER, dport matches containerPort after PREROUTING DNAT, or hostPort if equal)
+	// DPort check (in DOCKER-USER, PREROUTING DNAT has already rewritten --dport to containerPort,
+	// whereas --ctorigdstport matches the original pre-DNAT hostPort).
 	if r.DPort != "" {
-		matched := portMatchesSpec(hostPort, r.DPort) || portMatchesSpec(containerPort, r.DPort)
+		var matched bool
+		if r.Chain == "DOCKER-USER" && containerPort > 0 && hostPort != containerPort {
+			if strings.Contains(r.RawSpec, "--ctorigdstport") {
+				matched = portMatchesSpec(hostPort, r.DPort)
+			} else {
+				matched = portMatchesSpec(containerPort, r.DPort)
+			}
+		} else {
+			matched = portMatchesSpec(hostPort, r.DPort) || portMatchesSpec(containerPort, r.DPort)
+		}
 		if strings.HasPrefix(r.DPort, "! ") {
 			if matched {
 				return false

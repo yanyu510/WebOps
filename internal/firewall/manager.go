@@ -475,6 +475,50 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 	if fw.IPTablesVariant == "legacy" && (fw.NFTablesActive || hasNativeUserNFT) {
 		fw.Warnings = append(fw.Warnings, i18n.L(lang, "检测到双后端并存：iptables-legacy 与 nftables 同时生效，规则分别位于两套内核表中，请留意规则生效顺序。", "Dual firewall backend detected: iptables-legacy and nftables are both active in separate kernel tables."))
 	}
+	// Detect DOCKER-USER pitfalls: (1) missing FORWARD -> DOCKER-USER jump, (2) post-DNAT --dport matching a remapped HostPort
+	if len(fw.DockerUserRules) > 0 {
+		hasUserRule := false
+		for _, r := range fw.DockerUserRules {
+			if r.Target != "RETURN" {
+				hasUserRule = true
+				break
+			}
+		}
+		if hasUserRule {
+			forwardJumpsDU := false
+			for _, ch := range fw.IPTablesChains {
+				if ch.Table == "filter" && ch.Name == "FORWARD" {
+					for _, fr := range ch.Rules {
+						if fr.Target == "DOCKER-USER" {
+							forwardJumpsDU = true
+							break
+						}
+					}
+				}
+			}
+			if !forwardJumpsDU {
+				fw.Warnings = append(fw.Warnings, i18n.L(lang,
+					"检测到 filter/FORWARD 链未跳转到 DOCKER-USER，导致 DOCKER-USER 规则不会生效；重新应用一次策略将自动补齐 FORWARD -> DOCKER-USER 跳转。",
+					"filter/FORWARD does not jump to DOCKER-USER, so DOCKER-USER rules will not execute. Re-applying any DOCKER-USER rule will restore the jump."))
+			}
+			warnedPorts := make(map[int]bool)
+			for _, r := range fw.DockerUserRules {
+				if r.DPort == "" || strings.Contains(r.RawSpec, "--ctorigdstport") || !strings.Contains(r.RawSpec, "--dport") {
+					continue
+				}
+				for _, dp := range fw.DockerPorts {
+					if dp.HostPort > 0 && dp.ContainerPort > 0 && dp.HostPort != dp.ContainerPort &&
+						portMatchesSpec(dp.HostPort, r.DPort) && !portMatchesSpec(dp.ContainerPort, r.DPort) &&
+						!warnedPorts[dp.HostPort] {
+						warnedPorts[dp.HostPort] = true
+						fw.Warnings = append(fw.Warnings, i18n.L(lang,
+							fmt.Sprintf("DOCKER-USER 中存在使用 --dport %d 的旧规则，但容器 %s 映射到内部端口 %d。由于 PREROUTING DNAT 先于 DOCKER-USER 执行，--dport 无法命中宿主机端口 %d；请重新点击「限制访问」升级为 --ctorigdstport。", dp.HostPort, dp.ContainerName, dp.ContainerPort, dp.HostPort),
+							fmt.Sprintf("DOCKER-USER contains a rule using --dport %d while container %s maps %d->%d. Because PREROUTING DNAT rewrites the port before DOCKER-USER, --dport %d will not match; re-apply Restrict to upgrade to --ctorigdstport.", dp.HostPort, dp.ContainerName, dp.HostPort, dp.ContainerPort, dp.HostPort)))
+					}
+				}
+			}
+		}
+	}
 
 	combinedRaw := combineRawBackup(fw)
 	fw.ConfigHash = ComputeConfigHash(combinedRaw)
@@ -943,7 +987,7 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 		if !cur.IPTablesAvailable {
 			return "", "", fmt.Errorf("iptables is not available on this host")
 		}
-		ensureDU := "iptables -N DOCKER-USER 2>/dev/null || true; (iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)"
+		ensureDU := "iptables -N DOCKER-USER 2>/dev/null || true; (iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER); (iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)"
 
 		switch req.Action {
 		case "add_docker_rule":
@@ -969,9 +1013,12 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 			return cmd, fmt.Sprintf("DOCKER-USER -rule#%d", req.Position), nil
 
 		case "restrict_docker_port":
-			// One-click restrict a Docker published port:
-			// 1. Insert DROP for all other traffic to this port (optional inIface)
-			// 2. Insert ACCEPT rules ABOVE it for each allowed CIDR + established connections
+			// One-click restrict a Docker published host port in DOCKER-USER:
+			// Use `-m conntrack --ctorigdstport <hostPort>` because Docker PREROUTING DNAT runs BEFORE
+			// filter/FORWARD -> DOCKER-USER and rewrites --dport to the container's internal port!
+			// 1. Clean up any existing webops-docker-<port>-<proto>-(allow|deny) rules (idempotent upgrade)
+			// 2. Insert DROP for all other NEW connections targeting original host port
+			// 3. Insert ACCEPT rules ABOVE it for each allowed CIDR + established connections
 			if err := validatePortSpec(req.Port); err != nil {
 				return "", "", err
 			}
@@ -990,8 +1037,11 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 			comment := fmt.Sprintf("webops-docker-%s-%s", portArg, proto)
 			var cmds []string
 			cmds = append(cmds, ensureDU)
+			// Remove any previous WebOps-managed rules for this exact port/proto (safe numeric line delete, no eval)
+			cmds = append(cmds, fmt.Sprintf(`(iptables -L DOCKER-USER --line-numbers -n 2>/dev/null | awk -v pat=%s 'index($0, pat) > 0 {print $1}' | sort -rn | while read -r ln; do [ -n "$ln" ] && iptables -D DOCKER-USER "$ln" 2>/dev/null || true; done)`,
+				shellQuote(comment+"-")))
 			// Insert DROP first (will be pushed below the ACCEPT rules inserted at pos 1)
-			cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -p %s --dport %s -m conntrack --ctstate NEW -m comment --comment %s -j DROP",
+			cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -p %s -m conntrack --ctorigdstport %s --ctstate NEW -m comment --comment %s -j DROP",
 				ifaceFlag, proto, portArg, shellQuote(comment+"-deny")))
 			// Insert ACCEPT for each allowed CIDR (in reverse so final order matches input)
 			for i := len(req.AllowedCIDRs) - 1; i >= 0; i-- {
@@ -1002,7 +1052,7 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 				if err := validateCIDRorIP(cidr); err != nil {
 					return "", "", err
 				}
-				cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -s %s -p %s --dport %s -m comment --comment %s -j ACCEPT",
+				cmds = append(cmds, fmt.Sprintf("iptables -I DOCKER-USER 1%s -s %s -p %s -m conntrack --ctorigdstport %s -m comment --comment %s -j ACCEPT",
 					ifaceFlag, shellQuote(cidr), proto, portArg, shellQuote(comment+"-allow")))
 			}
 			// Always allow established/related return traffic at top
@@ -1017,6 +1067,7 @@ cat > /usr/local/sbin/webops-restore-docker-user.sh << 'EOF'
 set -e
 [ -f /etc/webops/docker-user.rules ] || exit 0
 iptables -N DOCKER-USER 2>/dev/null || true
+iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER
 iptables -F DOCKER-USER
 while IFS= read -r line; do
   case "$line" in
@@ -1161,13 +1212,22 @@ func buildIPTablesRuleArgs(req ApplyRequest, sshPort int, chain, lang string) (s
 			return "", fmt.Errorf("%s", i18n.L(lang, fmt.Sprintf("防锁死保护：禁止对所有来源封禁当前 SSH 端口 %d/tcp", sshPort), fmt.Sprintf("Anti-lockout guard: refusing to block SSH port %d/tcp for all sources", sshPort)))
 		}
 		portVal := strings.ReplaceAll(strings.TrimSpace(req.Port), "-", ":")
-		args = append(args, "--dport", portVal)
+		if chain == "DOCKER-USER" {
+			// Match original pre-DNAT host destination port in DOCKER-USER.
+			args = append(args, "-m", "conntrack", "--ctorigdstport", portVal)
+		} else {
+			args = append(args, "--dport", portVal)
+		}
 	}
 	if st := strings.TrimSpace(req.State); st != "" {
 		if err := validateIdent(strings.ReplaceAll(st, ",", "_"), "state"); err != nil {
 			return "", err
 		}
-		args = append(args, "-m", "conntrack", "--ctstate", shellQuote(st))
+		if chain == "DOCKER-USER" && strings.TrimSpace(req.Port) != "" {
+			args = append(args, "--ctstate", shellQuote(st))
+		} else {
+			args = append(args, "-m", "conntrack", "--ctstate", shellQuote(st))
+		}
 	}
 	if cmt := strings.TrimSpace(req.Comment); cmt != "" {
 		if !safeCommentRe.MatchString(cmt) {
