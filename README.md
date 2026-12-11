@@ -52,6 +52,14 @@ WebOps is a single-binary, zero-dependency web platform for deploying, operating
   - **Git-Like Rule Versioning, Drift Detection & Diff**: captures full multi-engine snapshots (`firewalld` + `nftables` + `iptables` + `DOCKER-USER`), detects external rule drift, displays unified Diffs against any version or live state, and switches/rolls back safely (restoring `nftables` per-table without clobbering Docker/K8s rules).
   - **What-If Packet Simulator & Cluster N×N Connectivity Matrix**: dry-runs packets through Linux's real evaluation path (`Docker DNAT → DOCKER-USER → DOCKER / firewalld / INPUT`) and tests pairwise TCP reachability & latency across selected cluster nodes.
 
+- **Data & Middleware Visual Studio (Zero Go Drivers — SSH-CLI Orchestration)**
+  - **Zero Driver Bloat, Native Host & Container Support**: visually manages **MySQL 5.x/8.x (MariaDB), StarRocks, PostgreSQL, SQLite, ClickHouse, Redis / Valkey, and Apache Kafka** by orchestrating the native CLI clients already installed on managed hosts or inside **Docker / Podman containers** (`docker exec` / `podman exec`) over SSH — adding **zero** database/middleware client dependencies to the Go binary.
+  - **Transparent, Customizable Auto-Discovery & Multi-Version Path Switching**: one-click scans host binaries, listening ports, and running containers (displaying both **external → internal container port mappings** and match reasons); discovery results are cached per host for instant reuse, rules are fully customizable per engine (**CLI binary / container & image keyword / port / combined**), and users can manually add, edit, or hot-switch between multiple client paths/versions at any time.
+  - **SQL Studio (`MySQL` / `StarRocks` / `PostgreSQL` / `SQLite` / `ClickHouse`)**: schema explorer (databases, tables/views, columns, indexes, DDL) with drag-and-drop table/column insertion into a lightweight syntax-highlighted & autocompleted SQL editor, multi-tab queries, mouse-resizable editor/results split, paginated results grid with a **vertical single-row field inspector**, streaming export (**CSV / JSON / JSONL / SQL**), data/script import (**CSV / JSON / JSONL / `.sql`**), favorites/history, and read-only & destructive-SQL guardrails.
+  - **Redis Studio (`redis-cli` / `valkey-cli`)**: single-RTT paginated `SCAN` keyspace browser (never runs blocking `KEYS *`), visual editors for all 6 data types (**String / Hash / List / Set / ZSet / Stream**) with TTL control, quick command console with dangerous-command confirmation, server `INFO` & keyspace dashboard, and JSON export/import.
+  - **Kafka Studio (`kafka-*.sh` / optional `kcat`)**: cluster & broker overview, full Topic lifecycle (create, partition/ISR/offset details, expand partitions, alter configs, delete), Consumer Group lag tracking with a **2-step safe Offset Reset (`--dry-run` preview → `--execute` commit)**, message browser & real-time WebSocket **Live Tail**, single/batch template producer, and official Producer/Consumer throughput & P50/P95/P99 latency benchmarks.
+  - **Zero-Leak Credentials, Workspace Keep-Alive & One-Click Open CLI**: all database/Redis/Kafka passwords and SASL configs are AES-256-GCM encrypted and injected strictly via `stdin` into `0700` auto-cleaned temporary files (never exposed in `ps aux` or browser responses); keeps open SQL tabs, results, and per-connection state alive across route and connection switches; includes a dedicated **Open CLI** button to jump straight into an authenticated interactive client session inside WebOps Terminal.
+
 - **Batch Execution, Playbooks & Audit Trail**
   - Built-in and custom deployment playbooks with configurable concurrency (`1–50`).
   - Switch live between **Todo Checklist View** (step-by-step progress, checkmarks, expandable command & output) and **Console Output View**.
@@ -83,6 +91,7 @@ graph TB
             Exec["Concurrent Step-Tracked Batch Executor"]
             Monitor["Agentless Probe Scheduler"]
             Firewall["Network & Multi-Engine Firewall Manager"]
+            Middleware["Data & Middleware Studio (SSH / Container CLI)"]
         end
     end
 

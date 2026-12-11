@@ -1,0 +1,269 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+import '../styles/landing.css';
+
+interface Props {
+  locale: 'zh-CN' | 'en';
+}
+
+const { locale } = Astro.props;
+const english = locale === 'en';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const home = `${base}${english ? '/en/' : '/'}`;
+const guide = `${home}guide/`;
+const otherHome = `${base}${english ? '/' : '/en/'}`;
+const github = 'https://github.com/yanyu510/WebOps';
+const copy = english ? {
+  title: 'Cluster operations in one workspace',
+  intro: 'Manage Linux and GPU nodes from your browser. Run one binary on a control node and connect to your servers over SSH.',
+  docs: 'Docs',
+  features: 'Features',
+  showcase: 'Product preview',
+  getStarted: 'Get started',
+  demo: 'Demo data',
+  original: 'Open full-size screenshot',
+  featureTitle: 'Tools for the work you do every day',
+  featureIntro: 'From adding the first host to managing a fleet, use the same workspace for access, deployment, and troubleshooting.',
+  startTitle: 'Start with one control node',
+  startIntro: 'Launch WebOps, create an admin account in the browser, and add your first Linux host over SSH.',
+  install: 'Read the installation guide',
+  source: 'Source on GitHub',
+  theme: 'Switch color theme',
+  skip: 'Skip to content',
+} : {
+  title: '在一个工作台管理整个集群',
+  intro: '在控制节点运行一个二进制文件，通过浏览器接入 Linux 与 GPU 节点，统一完成运维、部署和监控。',
+  docs: '使用文档',
+  features: '产品功能',
+  showcase: '界面预览',
+  getStarted: '快速开始',
+  demo: '演示数据',
+  original: '查看原图',
+  featureTitle: '覆盖日常集群运维',
+  featureIntro: '从添加第一台主机到管理整个集群，接入、部署和排障都在同一个工作台完成。',
+  startTitle: '从一台控制节点开始',
+  startIntro: '启动 WebOps，在浏览器里创建管理员账号，再通过 SSH 添加第一台 Linux 主机。',
+  install: '查看安装指南',
+  source: '在 GitHub 查看源码',
+  theme: '切换配色主题',
+  skip: '跳到正文',
+};
+
+const previews = english ? [
+  { id: 'overview', label: 'Cluster overview', description: 'See node health, CPU and memory usage, and NVIDIA GPU telemetry together.' },
+  { id: 'terminal', label: 'Web terminal', description: 'Open multiple SSH sessions in one workspace and record repeatable tasks as playbooks.' },
+  { id: 'network', label: 'Network & firewall', description: 'Inspect listening ports, Docker exposure, and firewall status for a host.' },
+  { id: 'middleware', label: 'Middleware studio', description: 'Browse database connections, run SQL, and inspect results in the same workspace.' },
+] : [
+  { id: 'overview', label: '集群总览', description: '集中查看节点健康状态、CPU 与内存用量，以及 NVIDIA GPU 指标。' },
+  { id: 'terminal', label: '多窗终端', description: '并排打开多个 SSH 会话，把重复操作录制成可复用剧本。' },
+  { id: 'network', label: '网络与防火墙', description: '查看主机的监听端口、Docker 端口暴露和防火墙状态。' },
+  { id: 'middleware', label: '中间件工作台', description: '在同一个工作台管理数据库连接、执行 SQL 并查看结果。' },
+];
+
+const features = [
+  {
+    path: 'hosts',
+    title: english ? 'Bring hosts into one inventory' : '集中管理主机',
+    text: english ? 'Group and import hosts, test SSH before saving, and manage systemd services from the browser.' : '按集群分组或批量导入主机，保存前测试 SSH 连接，并在浏览器里管理 systemd 服务。',
+  },
+  {
+    path: 'terminal',
+    title: english ? 'SSH terminals and AI assistance' : '多窗终端与 AI 运维助手',
+    text: english ? 'Work in up to nine SSH panes, synchronize input, record playbooks, and ask the AI assistant to interpret recent terminal output.' : '在最多 9 个 SSH 窗格中同步操作、录制剧本，也能让 AI 助手解读终端输出并协助排障。',
+  },
+  {
+    path: 'files',
+    title: english ? 'Resume large transfers' : '断点续传与多机分发',
+    text: english ? 'Pause and resume SFTP uploads in the background, and distribute files to multiple nodes through a relay host.' : 'SFTP 上传可在后台暂停、续传，也可用一台中转主机向集群节点分发文件。',
+  },
+  {
+    path: 'monitoring',
+    title: english ? 'Track Linux and GPU health' : '监控 Linux 与 GPU 节点',
+    text: english ? 'Collect CPU, memory, disks, network throughput, and NVIDIA GPU metrics over SSH.' : '通过 SSH 采集 CPU、内存、磁盘、网络流量和 NVIDIA GPU 指标。',
+  },
+  {
+    path: 'network',
+    title: english ? 'Review and manage firewall rules' : '查看与管理防火墙规则',
+    text: english ? 'Review exposed ports, compare rule snapshots, and use timed rollback when applying changes.' : '检查端口暴露面、对比规则快照，变更防火墙规则时可启用超时自动回滚。',
+  },
+  {
+    path: 'middleware',
+    title: english ? 'Inspect databases and middleware' : '管理数据库与中间件',
+    text: english ? 'Use one workbench for SQL engines, Redis or Valkey, and Kafka through their native clients.' : '通过各引擎的原生客户端，在统一工作台管理 SQL 数据库、Redis、Valkey 和 Kafka。',
+  },
+];
+---
+
+<!doctype html>
+<html lang={locale} data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>WebOps | {copy.title}</title>
+    <meta name="description" content={copy.intro} />
+    <link rel="icon" href={`${base}/favicon.svg`} type="image/svg+xml" />
+    <script is:inline>
+      try {
+        if (localStorage.getItem('starlight-theme') === 'light') {
+          document.documentElement.dataset.theme = 'light';
+        }
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#content">{copy.skip}</a>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href={home}>
+          <img src={`${base}/favicon.svg`} width="34" height="34" alt="" /> WebOps
+        </a>
+        <nav aria-label={english ? 'Main navigation' : '主导航'}>
+          <a class="feature-nav" href="#features">{copy.features}</a>
+          <a href={guide}>{copy.docs}</a>
+          <a href={github} class="github-nav"><Icon name="github" size="1.1em" /> GitHub</a>
+        </nav>
+        <div class="topbar-actions">
+          <a href={otherHome} hreflang={english ? 'zh-CN' : 'en'} lang={english ? 'zh-CN' : 'en'}>{english ? '中文' : 'EN'}</a>
+          <button type="button" id="theme-toggle" aria-label={copy.theme} aria-pressed="false" title={copy.theme}>
+            <Icon name="moon" size="1.1em" class="moon" />
+            <Icon name="sun" size="1.1em" class="sun" />
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="content">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-backdrop"></div>
+        <div class="hero-copy">
+          <h1 id="hero-title">{copy.title}</h1>
+          <p>{copy.intro}</p>
+          <a class="primary-link" href={guide}>{copy.getStarted}<Icon name="right-arrow" size="1.1em" /></a>
+        </div>
+
+        <div class="showcase" id="preview">
+          <div class="preview-tabs" role="tablist" aria-label={copy.showcase}>
+            {previews.map((preview, index) => (
+              <button
+                id={`tab-${preview.id}`}
+                type="button"
+                role="tab"
+                aria-controls={`panel-${preview.id}`}
+                aria-selected={index === 0 ? 'true' : 'false'}
+                tabindex={index === 0 ? 0 : -1}
+              >{preview.label}</button>
+            ))}
+          </div>
+          {previews.map((preview, index) => (
+            <figure
+              id={`panel-${preview.id}`}
+              class="preview-panel"
+              role="tabpanel"
+              aria-labelledby={`tab-${preview.id}`}
+              tabindex="0"
+              hidden={index !== 0}
+            >
+              <img
+                class="product-shot"
+                src={`${base}/screenshots/${preview.id}-${english ? 'en' : 'zh'}.webp`}
+                width="1440"
+                height="900"
+                alt={`${preview.label}: ${preview.description}`}
+                loading={index === 0 ? 'eager' : 'lazy'}
+                fetchpriority={index === 0 ? 'high' : 'auto'}
+              />
+              <figcaption>
+                <span>{preview.description}</span>
+                <span class="caption-actions">
+                  {copy.demo}
+                  <a href={`${base}/screenshots/${preview.id}-${english ? 'en' : 'zh'}.webp`} target="_blank" rel="noopener">
+                    {copy.original}<Icon name="external" size="1em" />
+                  </a>
+                </span>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+      </section>
+
+      <section class="features wrap" id="features" aria-labelledby="feature-title">
+        <div class="section-heading">
+          <h2 id="feature-title">{copy.featureTitle}</h2>
+          <p>{copy.featureIntro}</p>
+        </div>
+        <div class="feature-grid">
+          {features.map((feature) => (
+            <article>
+              <h3><a href={`${guide}${feature.path}/`}>{feature.title}<Icon name="right-arrow" size="1em" /></a></h3>
+              <p>{feature.text}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section class="start" aria-labelledby="start-title">
+        <div class="wrap start-inner">
+          <div>
+            <h2 id="start-title">{copy.startTitle}</h2>
+            <p>{copy.startIntro}</p>
+          </div>
+          <a class="primary-link" href={guide}>{copy.install}<Icon name="right-arrow" size="1.1em" /></a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      <a class="brand" href={home}>
+        <img src={`${base}/favicon.svg`} width="30" height="30" alt="" /> WebOps
+      </a>
+      <a href={github}>{copy.source}<Icon name="external" size="1em" /></a>
+    </footer>
+    <script>
+      const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.preview-tabs [role="tab"]'));
+
+      function selectTab(target: HTMLButtonElement) {
+        for (const tab of tabs) {
+          const selected = tab === target;
+          tab.setAttribute('aria-selected', String(selected));
+          tab.tabIndex = selected ? 0 : -1;
+
+          const panel = document.getElementById(tab.getAttribute('aria-controls') ?? '');
+          if (panel) panel.hidden = !selected;
+        }
+      }
+
+      tabs.forEach((tab, index) => {
+        tab.addEventListener('click', () => selectTab(tab));
+        tab.addEventListener('keydown', (event) => {
+          const nextIndices: Record<string, number> = {
+            ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+            ArrowRight: (index + 1) % tabs.length,
+            Home: 0,
+            End: tabs.length - 1,
+          };
+          const nextIndex = nextIndices[event.key];
+          if (nextIndex === undefined) return;
+
+          event.preventDefault();
+          const next = tabs[nextIndex];
+          selectTab(next);
+          next.focus();
+        });
+      });
+
+      const toggle = document.querySelector<HTMLButtonElement>('#theme-toggle');
+      const root = document.documentElement;
+
+      toggle?.setAttribute('aria-pressed', String(root.dataset.theme === 'light'));
+      toggle?.addEventListener('click', () => {
+        const theme = root.dataset.theme === 'light' ? 'dark' : 'light';
+        root.dataset.theme = theme;
+        toggle.setAttribute('aria-pressed', String(theme === 'light'));
+        try {
+          localStorage.setItem('starlight-theme', theme);
+        } catch {}
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,23 @@
+:root {
+  --sl-font: Inter, system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --sl-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  --sl-color-accent-low: #10304b;
+  --sl-color-accent: #2ca9ec;
+  --sl-color-accent-high: #a2ddff;
+  --sl-color-black: #0a1320;
+  --sl-color-gray-6: #111e2e;
+  --sl-content-width: 46rem;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #dceffc;
+  --sl-color-accent: #075b99;
+  --sl-color-accent-high: #103d61;
+  --sl-color-black: #f8fbfe;
+  --sl-color-gray-6: #edf3f9;
+}
+
+.site-title {
+  letter-spacing: -0.045em;
+  font-weight: 750;
+}

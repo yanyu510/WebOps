@@ -3,9 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
   Cog,
+  Cpu,
   Edit2,
   FolderPlus,
   FolderUp,
+  Loader2,
   Play,
   PlaySquare,
   Plus,
@@ -29,6 +31,7 @@ import { formatBytes } from '../utils/format';
 
 export const Hosts: React.FC = () => {
   const {
+    user,
     clusters,
     hosts,
     sshKeys,
@@ -51,6 +54,7 @@ export const Hosts: React.FC = () => {
 
   // Test feedback
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [enrollingLocal, setEnrollingLocal] = useState(false);
   const [testToast, setTestToast] = useState<{ ok: boolean; msg: string } | null>(null);
   const [modalTesting, setModalTesting] = useState(false);
   const [modalTestResult, setModalTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -325,6 +329,37 @@ export const Hosts: React.FC = () => {
     }
   };
 
+  const handleEnrollLocalHost = async () => {
+    setEnrollingLocal(true);
+    try {
+      const res = await api.post('/api/hosts/enroll-local', {
+        clusterId: selectedClusterId || clusters[0]?.id || '',
+      });
+      await refreshInventory();
+      if (res.warning) {
+        toast.warning(res.warning, 7000);
+      } else if (res.alreadyExists) {
+        toast.success(
+          L(
+            `本机控制节点已在列表中并验证连通（${res.host?.name || '127.0.0.1'}）`,
+            `Local control node verified (${res.host?.name || '127.0.0.1'})`
+          )
+        );
+      } else {
+        toast.success(
+          L(
+            `已一键纳管本机控制节点：${res.host?.name || '127.0.0.1'}`,
+            `Local control node enrolled: ${res.host?.name || '127.0.0.1'}`
+          )
+        );
+      }
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setEnrollingLocal(false);
+    }
+  };
+
   const toggleCheck = (id: string) => {
     setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -410,6 +445,17 @@ export const Hosts: React.FC = () => {
               placeholder={L('搜索主机名 / IP / 系统...', 'Search hostname / IP / OS...')}
               className="w-52 rounded-lg border border-slate-700 bg-slate-900/90 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
             />
+            {user?.role === 'admin' && (
+              <button
+                onClick={handleEnrollLocalHost}
+                disabled={enrollingLocal}
+                title={L('自动授权默认 SSH 公钥并将当前运行 WebOps 的本机（127.0.0.1）纳入管理', 'Authorize default SSH key and enroll this local WebOps control node (127.0.0.1)')}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                {enrollingLocal ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5 text-cyan-400" />}
+                {enrollingLocal ? L('纳管中...', 'Enrolling...') : L('纳管本机', 'Enroll Local')}
+              </button>
+            )}
             <button
               onClick={() => {
                 setBatchForm((b) => ({ ...b, clusterId: selectedClusterId || clusters[0]?.id || '' }));

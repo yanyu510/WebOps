@@ -208,6 +208,7 @@ func (s *Server) Router() *gin.Engine {
 			op.DELETE("/hosts/:id", s.handleDeleteHost)
 			op.POST("/hosts/:id/test", s.handleTestHost)
 			op.POST("/hosts/:id/services/:name/:action", s.handleControlService)
+			adminOnly.POST("/hosts/enroll-local", s.handleEnrollLocalHost)
 			adminOnly.POST("/hosts/:id/trust-hostkey", s.handleTrustHostKey)
 
 			// SSH Keys & Cluster Mesh (list for authed; mutations/distribution/mesh for admin)

@@ -63,6 +63,8 @@ export const zhCN = {
   'setup.defaultClusterValue': '默认集群',
   'setup.genKeyTitle': '自动生成默认 Ed25519 SSH 密钥对',
   'setup.genKeyDesc': '使用 AES-256-GCM 加密托管于控制节点，后续可一键批量下发至所有受管服务器。',
+  'setup.enrollLocalTitle': '同时纳管当前控制节点本机',
+  'setup.enrollLocalDesc': '自动探测本机 SSH 端口、将默认公钥写入 ~/.ssh/authorized_keys，并将 127.0.0.1 加入默认集群。',
   'setup.submit': '完成初始化并进入控制台',
   'setup.submitting': '正在初始化...',
   'setup.errShortPw': '管理员密码长度至少 6 位',

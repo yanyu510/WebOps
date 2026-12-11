@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Cpu, Globe, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { Cpu, Globe, KeyRound, Moon, Server, ShieldCheck, Sun } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
+import { toast } from '../stores/feedbackStore';
 import { useTheme } from '../stores/themeStore';
 
 export const SetupWizard: React.FC = () => {
@@ -14,6 +15,7 @@ export const SetupWizard: React.FC = () => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [defaultClusterName, setDefaultClusterName] = useState(() => t('setup.defaultClusterValue'));
   const [generateDefaultKey, setGenerateDefaultKey] = useState(true);
+  const [enrollLocalHost, setEnrollLocalHost] = useState(true);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -38,8 +40,12 @@ export const SetupWizard: React.FC = () => {
         password,
         defaultClusterName,
         generateDefaultKey,
+        enrollLocalHost,
       });
       setAuth(res.token, res.user);
+      if (res.localHostWarning) {
+        toast.warning(res.localHostWarning, 7000);
+      }
       navigate('/', { replace: true });
     } catch (err: any) {
       setError(err.message || 'Initialization failed');
@@ -144,7 +150,10 @@ export const SetupWizard: React.FC = () => {
             <input
               type="checkbox"
               checked={generateDefaultKey}
-              onChange={(e) => setGenerateDefaultKey(e.target.checked)}
+              onChange={(e) => {
+                setGenerateDefaultKey(e.target.checked);
+                if (!e.target.checked) setEnrollLocalHost(false);
+              }}
               className="mt-1 h-4 w-4 rounded accent-sky-600"
             />
             <div className="text-[13px]">
@@ -153,6 +162,25 @@ export const SetupWizard: React.FC = () => {
                 {t('setup.genKeyTitle')}
               </div>
               <p className="mt-1 leading-relaxed text-[var(--text-muted)]">{t('setup.genKeyDesc')}</p>
+            </div>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 hover:border-[var(--border-strong)]">
+            <input
+              type="checkbox"
+              checked={enrollLocalHost}
+              onChange={(e) => {
+                setEnrollLocalHost(e.target.checked);
+                if (e.target.checked) setGenerateDefaultKey(true);
+              }}
+              className="mt-1 h-4 w-4 rounded accent-sky-600"
+            />
+            <div className="text-[13px]">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                <Server className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                {t('setup.enrollLocalTitle')}
+              </div>
+              <p className="mt-1 leading-relaxed text-[var(--text-muted)]">{t('setup.enrollLocalDesc')}</p>
             </div>
           </label>
 

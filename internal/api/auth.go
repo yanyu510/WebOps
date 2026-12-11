@@ -36,9 +36,10 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 	}
 
 	var req struct {
-		Username          string `json:"username" binding:"required"`
-		Password          string `json:"password" binding:"required"`
-		GenerateDefaultKey bool  `json:"generateDefaultKey"`
+		Username           string `json:"username" binding:"required"`
+		Password           string `json:"password" binding:"required"`
+		GenerateDefaultKey bool   `json:"generateDefaultKey"`
+		EnrollLocalHost    bool   `json:"enrollLocalHost"`
 		DefaultClusterName string `json:"defaultClusterName"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -72,8 +73,9 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 	if clusterName == "" {
 		clusterName = tr(c, "setup.default_cluster_name")
 	}
+	defaultClusterID := uuid.NewString()
 	_ = s.store.CreateCluster(&model.Cluster{
-		ID:          uuid.NewString(),
+		ID:          defaultClusterID,
 		Name:        clusterName,
 		Description: tr(c, "setup.default_cluster_desc"),
 		Tags:        []string{"default"},
@@ -81,7 +83,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 	})
 
 	var createdKey *model.SSHKey
-	if req.GenerateDefaultKey {
+	if req.GenerateDefaultKey || req.EnrollLocalHost {
 		if kp, err := crypto.GenerateSSHKeyPair("ed25519", "webops-default"); err == nil {
 			if encPriv, err := s.vault.Encrypt(kp.PrivateKey); err == nil {
 				k := &model.SSHKey{
@@ -97,6 +99,21 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 					createdKey = k
 				}
 			}
+		}
+	}
+
+	var localEnroll *enrollLocalResult
+	var localEnrollWarning string
+	if req.EnrollLocalHost {
+		res, err := s.enrollLocalHost(c.Request.Context(), reqLang(c), enrollLocalOpts{
+			ClusterID: defaultClusterID,
+			SSHKey:    createdKey,
+		})
+		if err != nil {
+			localEnrollWarning = err.Error()
+		} else {
+			localEnroll = res
+			localEnrollWarning = res.Warning
 		}
 	}
 
@@ -117,11 +134,17 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 		CreatedAt:     time.Now().UTC(),
 	})
 
-	c.JSON(http.StatusOK, gin.H{
-		"token":      token,
-		"user":       user,
-		"defaultKey": createdKey,
-	})
+	resp := gin.H{
+		"token":             token,
+		"user":              user,
+		"defaultKey":        createdKey,
+		"localHostEnrolled": localEnroll != nil,
+		"localHostWarning":  localEnrollWarning,
+	}
+	if localEnroll != nil {
+		resp["localHost"] = localEnroll.Host
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (s *Server) handleLogin(c *gin.Context) {

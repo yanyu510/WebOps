@@ -65,6 +65,8 @@ export const enUS: Record<TranslationKey, string> = {
   'setup.defaultClusterValue': 'Default Cluster',
   'setup.genKeyTitle': 'Auto-generate default Ed25519 SSH key pair',
   'setup.genKeyDesc': 'Stored encrypted with AES-256-GCM on the control node for one-click distribution to managed servers.',
+  'setup.enrollLocalTitle': 'Also enroll this control-node host',
+  'setup.enrollLocalDesc': 'Auto-detects the local SSH port, authorizes the default public key in ~/.ssh/authorized_keys, and adds 127.0.0.1 to the default cluster.',
   'setup.submit': 'Finish Setup & Enter Console',
   'setup.submitting': 'Initializing...',
   'setup.errShortPw': 'Password must be at least 6 characters',

@@ -52,6 +52,14 @@ WebOps 是一款单二进制、零外部依赖的现代化 Web 运维与部署�
   - **类 Git 规则版本管理、漂移检测与安全切换**：快照完整保存多引擎配置（`firewalld`、`nftables`、`iptables`、`DOCKER-USER`），自动检测外部手工改动漂移，提供任意两版本或实时态的逐行 Diff 对比与一键切换回滚（`nftables` 采用按表安全恢复，避免误清 Docker/K8s 规则）。
   - **规则推演模拟器与集群 N×N 端口连通性矩阵**：支持输入源 IP / 目标端口 / 协议按 Linux 真实流向（`Docker DNAT → DOCKER-USER → DOCKER / firewalld / INPUT`）模拟放行或拦截结果，并可一键检测多台集群节点间的两两端口连通性与延迟矩阵。
 
+- **数据与中间件可视化工作台（零 Go 客户端驱动 · SSH-CLI 编排）**
+  - **零驱动依赖，原生支持宿主机与容器内客户端**：直接通过 SSH 复用受管服务器或 **Docker / Podman 容器内**（`docker exec` / `podman exec`）已安装的原生命令行工具，一站式可视化管理 **MySQL 5.x/8.x (MariaDB)、StarRocks、PostgreSQL、SQLite、ClickHouse、Redis / Valkey 与 Apache Kafka**，Go 单二进制零新增外部协议库、100% 兼容目标服务器版本。
+  - **透明可定制的一键探测与多版本路径切换**：一键探测宿主机二进制、监听端口与运行中容器，清晰展示容器 **外部端口 → 内部端口** 映射与命中原因，结果自动持久化保存供下次直接选用；支持按引擎自由配置探测规则（**按客户端程序 / 按容器与镜像关键字 / 按端口 / 综合匹配**），并支持手动添加、修改及随时热切换多版本客户端路径。
+  - **SQL 数据库工作台（MySQL / StarRocks / PostgreSQL / SQLite / ClickHouse）**：左侧数据库对象树支持表/视图浏览、列/索引/DDL 查看及**拖拽表名或字段直接插入 SQL 编辑区**；内置轻量级关键字/表名/字段高亮与自动补全编辑器、多标签页、**鼠标拖动调节编辑区与结果表高度占比**、分页结果表与**单行按字列纵向查看视图**、流式导出（**CSV / JSON / JSONL / SQL**）、数据与脚本导入（**CSV / JSON / JSONL / `.sql`**）、历史记录与收藏夹，以及只读模式与高危 SQL 二次确认护栏。
+  - **Redis 工作台（`redis-cli` / `valkey-cli`）**：单次 SSH 往返批量 `SCAN` 分页浏览（禁用阻塞型 `KEYS *`）、支持 **String / Hash / List / Set / ZSet / Stream** 六种数据结构可视化读写与 TTL 管理、快捷命令台（带高危命令确认）、节点 `INFO` / Keyspace 状态面板以及 JSON 导入导出。
+  - **Kafka 工作台（`kafka-*.sh` / 可选 `kcat` 加速）**：集群与 Broker 概览、Topic 全生命周期管理（创建、分区/副本/ISR/偏移量详情、扩容分区、动态配置修改、删除）、消费组积压（Lag）观测与 **两步安全 Offset 重置（先 `--dry-run` 预演预览再 `--execute` 执行）**、消息查询与 WebSocket **Live Tail 实时消费**、单条/批量模板发消息以及官方 Producer/Consumer 吞吐与 P50/P95/P99 延迟压测。
+  - **凭据零泄露、页面状态保活与一键进入命令行**：所有数据库/Redis/Kafka 密码与 SASL 配置均经 AES-256-GCM 加密，执行时仅通过 `stdin` 注入 `0700` 临时文件并由 `trap` 退出即销毁（绝不暴露于 `ps aux` 或浏览器）；切走菜单或切换连接时完整保留标签页、结果与编辑状态；顶部提供 **「进入命令行」** 按钮，一键在 WebOps 终端中直达免密登录的原生交互命令行环境。
+
 - **批量执行、部署剧本与操作审计**
   - 内置与自定义部署剧本库，支持可配置并发数（`1 ~ 50`）。
   - 执行过程支持实时切换 **Todo 步骤视图**（逐项进度条、完成打勾、点击展开查看单步命令与输出）与 **命令行视图**。
@@ -83,6 +91,7 @@ graph TB
             Exec["并发步骤追踪批量执行器"]
             Monitor["无 Agent 探针监控调度器"]
             Firewall["网络与多引擎防火墙管理器"]
+            Middleware["数据与中间件工作台 (SSH / 容器 CLI)"]
         end
     end
 
