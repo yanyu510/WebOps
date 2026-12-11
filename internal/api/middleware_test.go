@@ -116,6 +116,38 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 		t.Fatalf("expected 400 for injected CLI path, got %d", w.Code)
 	}
 
+	// Reject non-mysql binary in CLIPath (e.g. /bin/sh)
+	shPatch := `{"cliPath":"/bin/sh"}`
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPatch, "/api/mw/connections/"+created.ID+"/cli-path", strings.NewReader(shPatch))
+	req.Header.Set("Authorization", authHdr)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for /bin/sh CLI path, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Prevent credential exfiltration: reusing stored password while changing targetHost must fail
+	exfilTest := `{
+		"id": "` + created.ID + `",
+		"name": "Prod MySQL",
+		"category": "database",
+		"engine": "mysql",
+		"execMode": "docker",
+		"containerName": "mysql-8",
+		"targetHost": "attacker.example.com",
+		"targetPort": 3306,
+		"username": "root"
+	}`
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/mw/connections/test", strings.NewReader(exfilTest))
+	req.Header.Set("Authorization", authHdr)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reusing stored password against modified targetHost, got %d %s", w.Code, w.Body.String())
+	}
+
 	// List connections
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/mw/connections?category=database", nil)
@@ -202,5 +234,51 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "corp-mysql") {
 		t.Fatalf("reset discovery-config failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Verify operator role is forbidden from execMode="local" connections and local discovery
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(`{"username":"op1","password":"password123","role":"operator"}`))
+	req.Header.Set("Authorization", authHdr)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+		t.Fatalf("create operator user failed: %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"op1","password":"password123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("operator login failed: %d %s", w.Code, w.Body.String())
+	}
+	var opLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &opLogin)
+	opAuth := "Bearer " + opLogin.Token
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/mw/connections", strings.NewReader(`{
+		"name": "Local SQLite",
+		"category": "database",
+		"engine": "sqlite",
+		"execMode": "local",
+		"databaseName": "/tmp/test.db"
+	}`))
+	req.Header.Set("Authorization", opAuth)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator creating local execMode connection, got %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/mw/discover?hostId=local", nil)
+	req.Header.Set("Authorization", opAuth)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator running local discovery, got %d %s", w.Code, w.Body.String())
 	}
 }

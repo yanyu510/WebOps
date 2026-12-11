@@ -136,12 +136,18 @@ func InstallLocalAuthorizedKey(homeDir, pubKey string) error {
 	keyCore := fields[0] + " " + fields[1]
 
 	sshDir := filepath.Join(homeDir, ".ssh")
+	if fi, lerr := os.Lstat(sshDir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to use symlinked %s directory", sshDir)
+	}
 	if err := os.MkdirAll(sshDir, 0700); err != nil {
 		return fmt.Errorf("create %s: %w", sshDir, err)
 	}
 	_ = os.Chmod(sshDir, 0700)
 
 	authPath := filepath.Join(sshDir, "authorized_keys")
+	if fi, lerr := os.Lstat(authPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to modify symlinked %s", authPath)
+	}
 	existing, err := os.ReadFile(authPath)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read %s: %w", authPath, err)
@@ -329,6 +335,14 @@ func (s *Server) handleEnrollLocalHost(c *gin.Context) {
 		Name      string `json:"name"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	if req.Port < 0 || req.Port > 65535 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid SSH port"})
+		return
+	}
+	if len(req.Name) > 120 || strings.ContainsAny(req.Name, "\r\n\x00") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid host name"})
+		return
+	}
 
 	res, err := s.enrollLocalHost(c.Request.Context(), reqLang(c), enrollLocalOpts{
 		ClusterID: req.ClusterID,

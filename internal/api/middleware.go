@@ -68,22 +68,45 @@ func dedupeStrings(items []string) []string {
 	return out
 }
 
-func (s *Server) buildMWConnection(req mwConnRequest, existing *model.MiddlewareConnection) (*model.MiddlewareConnection, error) {
-	if err := middleware.ValidateCLIPath(req.CLIPath); err != nil {
+func (s *Server) buildMWConnection(req mwConnRequest, existing *model.MiddlewareConnection, isAdmin bool) (*model.MiddlewareConnection, error) {
+	engine := strings.ToLower(strings.TrimSpace(req.Engine))
+	execMode := strings.TrimSpace(req.ExecMode)
+	if execMode == "" {
+		execMode = "host"
+	}
+	if execMode == "local" && !isAdmin {
+		return nil, fmt.Errorf("FORBIDDEN: control-plane local execution requires admin role")
+	}
+	if err := middleware.ValidateCLIPathForEngine(engine, req.CLIPath); err != nil {
 		return nil, err
 	}
 	for _, cand := range req.CLICandidates {
-		if err := middleware.ValidateCLIPath(cand); err != nil {
+		if err := middleware.ValidateCLIPathForEngine(engine, cand); err != nil {
 			return nil, err
 		}
 	}
-	if req.ExecMode == "docker" || req.ExecMode == "podman" {
+	if execMode == "docker" || execMode == "podman" {
 		if err := middleware.ValidateContainerName(req.ContainerName); err != nil {
 			return nil, err
 		}
 	}
 	if err := middleware.ValidateHostSpec(req.TargetHost); err != nil {
 		return nil, err
+	}
+	if err := middleware.ValidateSingleLineField("username", req.Username, 128); err != nil {
+		return nil, err
+	}
+	if err := middleware.ValidateSingleLineField("databaseName", req.DatabaseName, 300); err != nil {
+		return nil, err
+	}
+	opts := middleware.ParseConnOptions(req.OptionsJSON)
+	if err := middleware.ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
+		return nil, err
+	}
+	if opts.KafkaKcatPath != "" {
+		if err := middleware.ValidateCLIPathForEngine("kcat", opts.KafkaKcatPath); err != nil {
+			return nil, err
+		}
 	}
 
 	cands := req.CLICandidates
@@ -94,10 +117,10 @@ func (s *Server) buildMWConnection(req mwConnRequest, existing *model.Middleware
 
 	conn := &model.MiddlewareConnection{
 		Name:          strings.TrimSpace(req.Name),
-		Category:      inferMWCategory(req.Engine, req.Category),
-		Engine:        strings.TrimSpace(req.Engine),
+		Category:      inferMWCategory(engine, req.Category),
+		Engine:        engine,
 		HostID:        strings.TrimSpace(req.HostID),
-		ExecMode:      strings.TrimSpace(req.ExecMode),
+		ExecMode:      execMode,
 		ContainerName: strings.TrimSpace(req.ContainerName),
 		CLIPath:       strings.TrimSpace(req.CLIPath),
 		CLICandidates: cands,
@@ -109,20 +132,35 @@ func (s *Server) buildMWConnection(req mwConnRequest, existing *model.Middleware
 		ReadOnly:      req.ReadOnly,
 		Tags:          req.Tags,
 	}
-	if conn.ExecMode == "" {
-		conn.ExecMode = "host"
-	}
 	if conn.OptionsJSON == "" {
 		conn.OptionsJSON = "{}"
 	}
 	if existing != nil {
 		conn.ID = existing.ID
-		conn.PasswordEnc = existing.PasswordEnc
-		conn.ExtraSecretEnc = existing.ExtraSecretEnc
 		conn.LastStatus = existing.LastStatus
 		conn.LastVersion = existing.LastVersion
 		conn.LastError = existing.LastError
 		conn.CreatedAt = existing.CreatedAt
+
+		// Prevent credential exfiltration: never reuse stored encrypted secrets when target endpoint changed
+		endpointChanged := existing.Engine != conn.Engine ||
+			existing.ExecMode != conn.ExecMode ||
+			existing.HostID != conn.HostID ||
+			existing.ContainerName != conn.ContainerName ||
+			existing.TargetHost != conn.TargetHost ||
+			existing.TargetPort != conn.TargetPort
+
+		if endpointChanged {
+			if existing.PasswordEnc != "" && req.Password == "" && !req.ClearPassword {
+				return nil, fmt.Errorf("target endpoint changed: please re-enter password for security")
+			}
+			if existing.ExtraSecretEnc != "" && req.ExtraSecret == "" && !req.ClearExtra {
+				return nil, fmt.Errorf("target endpoint changed: please re-enter extra credentials for security")
+			}
+		} else {
+			conn.PasswordEnc = existing.PasswordEnc
+			conn.ExtraSecretEnc = existing.ExtraSecretEnc
+		}
 	}
 	if req.ClearPassword {
 		conn.PasswordEnc = ""
@@ -181,6 +219,10 @@ func (s *Server) handleMWResetDiscoveryConfig(c *gin.Context) {
 
 func (s *Server) handleMWDiscover(c *gin.Context) {
 	hostID := strings.TrimSpace(c.Query("hostId"))
+	if (hostID == "" || hostID == "local") && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "control-plane local discovery requires admin role"})
+		return
+	}
 	cacheKey := "mw_discovery:" + hostID
 	if hostID == "" {
 		cacheKey = "mw_discovery:local"
@@ -237,8 +279,12 @@ func (s *Server) handleMWCreateConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name and engine are required"})
 		return
 	}
-	conn, err := s.buildMWConnection(req, nil)
+	conn, err := s.buildMWConnection(req, nil, c.GetString("role") == "admin")
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "FORBIDDEN:") {
+			c.JSON(http.StatusForbidden, gin.H{"error": strings.TrimSpace(strings.TrimPrefix(err.Error(), "FORBIDDEN:"))})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -266,8 +312,16 @@ func (s *Server) handleMWUpdateConnection(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	conn, err := s.buildMWConnection(req, existing)
+	if existing.ExecMode == "local" && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "modifying control-plane local connections requires admin role"})
+		return
+	}
+	conn, err := s.buildMWConnection(req, existing, c.GetString("role") == "admin")
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "FORBIDDEN:") {
+			c.JSON(http.StatusForbidden, gin.H{"error": strings.TrimSpace(strings.TrimPrefix(err.Error(), "FORBIDDEN:"))})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -289,6 +343,10 @@ func (s *Server) handleMWPatchCLIPath(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
 		return
 	}
+	if existing.ExecMode == "local" && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "modifying control-plane local connections requires admin role"})
+		return
+	}
 	var req struct {
 		CLIPath       string   `json:"cliPath"`
 		CLICandidates []string `json:"cliCandidates"`
@@ -297,12 +355,12 @@ func (s *Server) handleMWPatchCLIPath(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if err := middleware.ValidateCLIPath(req.CLIPath); err != nil {
+	if err := middleware.ValidateCLIPathForEngine(existing.Engine, req.CLIPath); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	for _, cand := range req.CLICandidates {
-		if err := middleware.ValidateCLIPath(cand); err != nil {
+		if err := middleware.ValidateCLIPathForEngine(existing.Engine, cand); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -320,6 +378,7 @@ func (s *Server) handleMWPatchCLIPath(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	s.recordAudit(c, "middleware.connection.cli_path", "middleware", fmt.Sprintf("%s (%s)", existing.Name, existing.CLIPath), nil, "success")
 	c.JSON(http.StatusOK, existing)
 }
 
@@ -347,8 +406,12 @@ func (s *Server) handleMWTestAdHoc(c *gin.Context) {
 	if req.ID != "" {
 		existing, _ = s.store.GetMiddlewareConnection(req.ID)
 	}
-	conn, err := s.buildMWConnection(req, existing)
+	conn, err := s.buildMWConnection(req, existing, c.GetString("role") == "admin")
 	if err != nil {
+		if strings.HasPrefix(err.Error(), "FORBIDDEN:") {
+			c.JSON(http.StatusForbidden, gin.H{"error": strings.TrimSpace(strings.TrimPrefix(err.Error(), "FORBIDDEN:"))})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -779,6 +842,10 @@ func (s *Server) handleRedisImport(c *gin.Context) {
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.Entries) > 2000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "import limited to at most 2000 keys per request"})
 		return
 	}
 	n, err := s.mwMgr.RedisImportJSON(c.Request.Context(), conn, req.DB, req.Entries)

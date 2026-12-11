@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,12 +34,21 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 	if err := ValidateHostSpec(targetHost); err != nil {
 		return "", "", err
 	}
-	if err := ValidateCLIPath(conn.CLIPath); err != nil {
+	if err := ValidateCLIPathForEngine(conn.Engine, conn.CLIPath); err != nil {
+		return "", "", err
+	}
+	if err := ValidateSingleLineField("username", conn.Username, 128); err != nil {
+		return "", "", err
+	}
+	if err := ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
 		return "", "", err
 	}
 	dbName := strings.TrimSpace(database)
 	if dbName == "" {
 		dbName = strings.TrimSpace(conn.DatabaseName)
+	}
+	if err := ValidateSingleLineField("database", dbName, 300); err != nil {
+		return "", "", err
 	}
 
 	cleanPw := strings.ReplaceAll(strings.ReplaceAll(pw, "\r", ""), "\n", "")
@@ -58,8 +68,9 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		sb.WriteString(mkTempDirPreamble)
 		sb.WriteString("IFS= read -r __pw\n")
 		sb.WriteString("cat > \"$__d/query.sql\"\n")
+		escapedMySQLPw := escapeMySQLCnfValue(cleanPw)
 		if pw != "" {
-			sb.WriteString(`printf '[client]\npassword=%s\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
+			sb.WriteString(`printf '[client]\npassword="%s"\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
 		}
 		var args []string
 		args = append(args, ShellQuote(bin))
@@ -82,7 +93,7 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 			args = append(args, ShellQuote(dbName))
 		}
 		sb.WriteString(strings.Join(args, " ") + " < \"$__d/query.sql\"\n")
-		return sb.String(), cleanPw + "\n" + sqlText + "\n", nil
+		return sb.String(), escapedMySQLPw + "\n" + sqlText + "\n", nil
 
 	case "postgres":
 		bin := resolveCLIBin(conn.CLIPath, "psql")
@@ -97,14 +108,16 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		sb.WriteString(mkTempDirPreamble)
 		sb.WriteString("IFS= read -r __pw\n")
 		sb.WriteString("cat > \"$__d/query.sql\"\n")
-		escapedPw := strings.ReplaceAll(strings.ReplaceAll(cleanPw, `\`, `\\`), `:`, `\:`)
+		escapedPw := escapePGPassField(cleanPw)
 		if pw != "" {
 			user := conn.Username
 			if user == "" {
 				user = "*"
+			} else {
+				user = escapePGPassField(user)
 			}
 			sb.WriteString(fmt.Sprintf(`printf '%%s:%%s:*:%%s:%%s\n' %s %s %s "$__pw" > "$__d/pgpass" && chmod 600 "$__d/pgpass"`+"\n",
-				ShellQuote(targetHost), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
+				ShellQuote(escapePGPassField(targetHost)), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
 			sb.WriteString(`export PGPASSFILE="$__d/pgpass"` + "\n")
 		}
 		if opts.TLS {
@@ -128,11 +141,12 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		var sb strings.Builder
 		sb.WriteString(mkTempDirPreamble)
 		sb.WriteString("cat > \"$__d/query.sql\"\n")
+		sb.WriteString(fmt.Sprintf("SAFE_FLAG=\"\"; if %s -safe :memory: 'SELECT 1' >/dev/null 2>&1; then SAFE_FLAG=\"-safe\"; fi\n", ShellQuote(bin)))
 		if format == "csv" {
-			sb.WriteString(fmt.Sprintf("%s -csv -header %s < \"$__d/query.sql\"\n", ShellQuote(bin), ShellQuote(dbName)))
+			sb.WriteString(fmt.Sprintf("%s $SAFE_FLAG -csv -header %s < \"$__d/query.sql\"\n", ShellQuote(bin), ShellQuote(dbName)))
 		} else {
 			// Prefer -json (SQLite 3.33+), auto-fallback to -csv -header on older sqlite3
-			sb.WriteString(fmt.Sprintf("if %s -json :memory: 'SELECT 1' >/dev/null 2>&1; then\n  %s -json %s < \"$__d/query.sql\"\nelse\n  printf '__CSV_FALLBACK__\\n'\n  %s -csv -header %s < \"$__d/query.sql\"\nfi\n",
+			sb.WriteString(fmt.Sprintf("if %s $SAFE_FLAG -json :memory: 'SELECT 1' >/dev/null 2>&1; then\n  %s $SAFE_FLAG -json %s < \"$__d/query.sql\"\nelse\n  printf '__CSV_FALLBACK__\\n'\n  %s $SAFE_FLAG -csv -header %s < \"$__d/query.sql\"\nfi\n",
 				ShellQuote(bin), ShellQuote(bin), ShellQuote(dbName), ShellQuote(bin), ShellQuote(dbName)))
 		}
 		return sb.String(), sqlText + "\n", nil
@@ -151,11 +165,12 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		}
 		var sb strings.Builder
 		sb.WriteString(mkTempDirPreamble)
-		sb.WriteString("IFS= read -r __pw\n")
+		sb.WriteString("IFS= read -r __xml_pw\n")
+		sb.WriteString("IFS= read -r __raw_pw\n")
 		sb.WriteString("cat > \"$__d/query.sql\"\n")
 		xmlPw := xmlEscape(cleanPw)
 		if pw != "" {
-			sb.WriteString(`printf '<config><password>%s</password></config>\n' "$__pw" > "$__d/ch.xml" && chmod 600 "$__d/ch.xml"` + "\n")
+			sb.WriteString(`printf '<config><password>%s</password></config>\n' "$__xml_pw" > "$__d/ch.xml" && chmod 600 "$__d/ch.xml"` + "\n")
 		}
 		var args []string
 		args = append(args, ShellQuote(bin))
@@ -183,9 +198,9 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 			if opts.TLS || httpPort == 8443 {
 				scheme = "https"
 			}
-			urlStr := fmt.Sprintf("%s://%s:%d/?default_format=%s", scheme, targetHost, httpPort, chFmt)
+			urlStr := fmt.Sprintf("%s://%s:%d/?default_format=%s", scheme, targetHost, httpPort, url.QueryEscape(chFmt))
 			if dbName != "" {
-				urlStr += "&database=" + dbName
+				urlStr += "&database=" + url.QueryEscape(dbName)
 			}
 			var curlArgs []string
 			curlArgs = append(curlArgs, "curl", "-fsS", "-X", "POST", ShellQuote(urlStr), "--data-binary", `@"$__d/query.sql"`)
@@ -193,7 +208,7 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 				curlArgs = append(curlArgs, "-H", ShellQuote("X-ClickHouse-User: "+conn.Username))
 			}
 			if pw != "" {
-				sb.WriteString(`printf 'X-ClickHouse-Key: %s\n' "$__pw" > "$__d/ch_hdr" && chmod 600 "$__d/ch_hdr"` + "\n")
+				sb.WriteString(`printf 'X-ClickHouse-Key: %s\n' "$__raw_pw" > "$__d/ch_hdr" && chmod 600 "$__d/ch_hdr"` + "\n")
 				curlArgs = append(curlArgs, "-H", `@"$__d/ch_hdr"`)
 			}
 			if port == 8123 || port == 8443 {
@@ -202,11 +217,11 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 				sb.WriteString(fmt.Sprintf("if command -v %s >/dev/null 2>&1 || [ -x %s ]; then\n  %s\nelse\n  %s\nfi\n",
 					ShellQuote(bin), ShellQuote(bin), cliCmd, strings.Join(curlArgs, " ")))
 			}
-			return sb.String(), cleanPw + "\n" + sqlText + "\n", nil
+			return sb.String(), xmlPw + "\n" + cleanPw + "\n" + sqlText + "\n", nil
 		}
 
 		sb.WriteString(cliCmd + "\n")
-		return sb.String(), xmlPw + "\n" + sqlText + "\n", nil
+		return sb.String(), xmlPw + "\n" + cleanPw + "\n" + sqlText + "\n", nil
 
 	default:
 		return "", "", fmt.Errorf("unsupported SQL engine: %s", conn.Engine)
@@ -631,6 +646,9 @@ func (m *Manager) ExecuteSQL(ctx context.Context, conn *model.MiddlewareConnecti
 	if sqlText == "" {
 		return nil, errors.New("SQL query cannot be empty")
 	}
+	if blocked, reason := HasClientMetaCommand(sqlText); blocked {
+		return nil, errors.New(reason)
+	}
 	if isViewer || conn.ReadOnly {
 		if !IsReadOnlySQL(sqlText) {
 			return nil, errors.New("read-only mode: only SELECT / SHOW / EXPLAIN / DESCRIBE queries are allowed")
@@ -742,8 +760,17 @@ func (m *Manager) StreamExportSQL(ctx context.Context, conn *model.MiddlewareCon
 			}
 		}
 		querySQL = "SELECT * FROM " + qualified
-		if strings.TrimSpace(whereClause) != "" {
-			querySQL += " WHERE " + strings.TrimSpace(whereClause)
+		if wc := strings.TrimSpace(whereClause); wc != "" {
+			if strings.Contains(wc, ";") || strings.Contains(wc, "--") || strings.Contains(wc, "/*") {
+				return errors.New("invalid WHERE clause: semicolons and SQL comments are not allowed")
+			}
+			if blocked, reason := HasClientMetaCommand(wc); blocked {
+				return errors.New(reason)
+			}
+			querySQL += " WHERE " + wc
+		}
+		if !IsReadOnlySQL(querySQL) {
+			return errors.New("export query must be strictly read-only")
 		}
 		if conn.Engine != "clickhouse" {
 			querySQL += ";"
@@ -790,7 +817,7 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		sb.WriteString(mkTempDirPreamble)
 		sb.WriteString("IFS= read -r __pw\n")
 		if pw != "" {
-			sb.WriteString(`printf '[client]\npassword=%s\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
+			sb.WriteString(`printf '[client]\npassword="%s"\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
 		}
 		args := []string{"mysqldump"}
 		if pw != "" {
@@ -803,7 +830,7 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		args = append(args, ShellQuote(database), ShellQuote(table))
 		sb.WriteString(strings.Join(args, " ") + "\n")
 		script = sb.String()
-		stdinData = cleanPw + "\n"
+		stdinData = escapeMySQLCnfValue(cleanPw) + "\n"
 
 	case "postgres":
 		port := conn.TargetPort
@@ -833,6 +860,9 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		stdinData = escapedPw + "\n"
 
 	case "sqlite":
+		if err := ValidateCLIPathForEngine("sqlite", conn.CLIPath); err != nil {
+			return err
+		}
 		bin := resolveCLIBin(conn.CLIPath, "sqlite3")
 		script = fmt.Sprintf("%s %s %s\n", ShellQuote(bin), ShellQuote(conn.DatabaseName), ShellQuote(".dump "+table))
 
@@ -873,6 +903,9 @@ func (m *Manager) ImportSQLData(ctx context.Context, conn *model.MiddlewareConne
 		sqlContent := strings.TrimSpace(string(rawBytes))
 		if sqlContent == "" {
 			return nil, errors.New("SQL script is empty")
+		}
+		if blocked, reason := HasClientMetaCommand(sqlContent); blocked {
+			return nil, errors.New(reason)
 		}
 		_, err := m.runSQLInternal(ctx, conn, database, sqlContent, 10, 5*time.Minute)
 		if err != nil {

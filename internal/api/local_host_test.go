@@ -52,6 +52,14 @@ func TestInstallLocalAuthorizedKeyAndEnrollIdempotency(t *testing.T) {
 		t.Fatalf("expected exactly 1 authorized_keys line with webops-local comment, got %q", string(data))
 	}
 
+	// Symlinked authorized_keys must be refused
+	symHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(symHome, ".ssh"), 0700)
+	_ = os.Symlink("/etc/hosts", filepath.Join(symHome, ".ssh", "authorized_keys"))
+	if err := InstallLocalAuthorizedKey(symHome, pub); err == nil {
+		t.Fatal("expected symlinked authorized_keys to be refused")
+	}
+
 	// Test enrollLocalHost creates key + host once, and re-enrolling reuses existing host without duplication
 	dir := t.TempDir()
 	cfg := &config.Config{

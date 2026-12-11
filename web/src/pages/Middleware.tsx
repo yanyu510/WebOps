@@ -527,7 +527,7 @@ export const MiddlewarePage: React.FC = () => {
                 )}
 
                 {/* Dedicated Button: Enter Interactive CLI Environment */}
-                {!isViewer && activeConn.execMode !== 'local' && (
+                {!isViewer && !activeConn.readOnly && activeConn.execMode !== 'local' && (
                   <button
                     onClick={() => handleOpenCLI(activeConn)}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)] hover:opacity-90"

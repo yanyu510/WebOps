@@ -114,10 +114,17 @@ func NormalizeDiscoveryConfig(cfg model.MWDiscoveryConfig) (model.MWDiscoveryCon
 	if len(cfg.Rules) == 0 {
 		return DefaultDiscoveryConfig(), nil
 	}
+	validEngines := map[string]bool{
+		"mysql": true, "starrocks": true, "postgres": true,
+		"sqlite": true, "clickhouse": true, "redis": true, "kafka": true,
+	}
 	validModes := map[string]bool{"any": true, "cli": true, "keyword": true, "port": true}
 	for i := range cfg.Rules {
 		r := &cfg.Rules[i]
 		r.Engine = strings.ToLower(strings.TrimSpace(r.Engine))
+		if !validEngines[r.Engine] {
+			return cfg, fmt.Errorf("unsupported engine in discovery rule: %q", r.Engine)
+		}
 		if r.Category == "" {
 			switch r.Engine {
 			case "redis":
@@ -137,7 +144,7 @@ func NormalizeDiscoveryConfig(cfg model.MWDiscoveryConfig) (model.MWDiscoveryCon
 			if b == "" {
 				continue
 			}
-			if err := ValidateCLIPath(b); err != nil {
+			if err := ValidateDiscoveryBinaryName(r.Engine, b); err != nil {
 				return cfg, fmt.Errorf("invalid binary %q in rule %s: %w", b, r.Engine, err)
 			}
 			cleanBins = append(cleanBins, b)
@@ -150,9 +157,8 @@ func NormalizeDiscoveryConfig(cfg model.MWDiscoveryConfig) (model.MWDiscoveryCon
 			if d == "" {
 				continue
 			}
-			// Allow * wildcard for versioned dirs like /opt/kafka*/bin, reject shell metachars
-			if strings.ContainsAny(d, "\r\n\x00;`$|&<>()\\\"'") {
-				return cfg, fmt.Errorf("invalid search dir %q in rule %s", d, r.Engine)
+			if err := ValidateDiscoverySearchDir(d); err != nil {
+				return cfg, fmt.Errorf("invalid search dir %q in rule %s: %w", d, r.Engine, err)
 			}
 			cleanDirs = append(cleanDirs, d)
 		}
@@ -161,9 +167,13 @@ func NormalizeDiscoveryConfig(cfg model.MWDiscoveryConfig) (model.MWDiscoveryCon
 		var cleanKw []string
 		for _, kw := range r.Keywords {
 			kw = strings.ToLower(strings.TrimSpace(kw))
-			if kw != "" {
-				cleanKw = append(cleanKw, kw)
+			if kw == "" {
+				continue
 			}
+			if strings.ContainsAny(kw, "\r\n\x00;`$|&<>()\\\"' \t") {
+				return cfg, fmt.Errorf("invalid keyword %q in rule %s", kw, r.Engine)
+			}
+			cleanKw = append(cleanKw, kw)
 		}
 		r.Keywords = cleanKw
 

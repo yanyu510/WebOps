@@ -35,23 +35,36 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 	mwConnID := strings.TrimSpace(c.Query("mwConnId"))
 
 	var startCmd, banner string
+	var cleanupCLI func()
 	if mwConnID != "" {
 		conn, cerr := s.store.GetMiddlewareConnection(mwConnID)
 		if cerr != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "middleware connection not found"})
 			return
 		}
-		_, scmd, bnr, perr := s.mwMgr.PrepareInteractiveCLI(c.Request.Context(), conn)
+		if conn.HostID != host.ID {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "middleware connection does not belong to target host"})
+			return
+		}
+		if conn.ReadOnly {
+			c.JSON(http.StatusForbidden, gin.H{"error": "interactive CLI is disabled for read-only connections"})
+			return
+		}
+		_, scmd, bnr, cln, perr := s.mwMgr.PrepareInteractiveCLI(c.Request.Context(), conn)
 		if perr != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": perr.Error()})
 			return
 		}
 		startCmd = scmd
 		banner = bnr
+		cleanupCLI = cln
 	}
 
 	ws, err := s.upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
+		if cleanupCLI != nil {
+			cleanupCLI()
+		}
 		return
 	}
 	defer ws.Close()

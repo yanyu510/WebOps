@@ -41,15 +41,38 @@ var (
 	safeIdentRe     = regexp.MustCompile(`^[a-zA-Z0-9_.$:@/-]{1,180}$`)
 	safeContainerRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	safeHostListRe  = regexp.MustCompile(`^[a-zA-Z0-9._:,/\[\]-]{1,512}$`)
-	safeCLIPathRe   = regexp.MustCompile(`^[a-zA-Z0-9_./+:@ -]{1,300}$`)
+	safeCLIPathRe   = regexp.MustCompile(`^[a-zA-Z0-9_./+:@-]+$`)
+	safeBinNameRe   = regexp.MustCompile(`^[a-zA-Z0-9._+-]{1,64}$`)
+	safeSearchDirRe = regexp.MustCompile(`^/[a-zA-Z0-9_.*+/-]{1,180}$`)
 	safeTopicRe     = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,249}$`)
 	safeGroupRe     = regexp.MustCompile(`^[a-zA-Z0-9._:@/-]{1,249}$`)
 	safeConfigKeyRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 )
 
+var allowedEngineBinPrefixes = map[string][]string{
+	"mysql":      {"mysql", "mariadb"},
+	"starrocks":  {"mysql", "mariadb"},
+	"postgres":   {"psql"},
+	"sqlite":     {"sqlite3"},
+	"clickhouse": {"clickhouse-client", "clickhouse"},
+	"redis":      {"redis-cli", "valkey-cli"},
+	"kafka":      {"kafka-topics", "kafka-"},
+	"kcat":       {"kcat", "kafkacat"},
+}
+
 func ValidateContainerName(name string) error {
 	if !safeContainerRe.MatchString(name) {
 		return fmt.Errorf("invalid container name: %q", name)
+	}
+	return nil
+}
+
+func ValidateSingleLineField(label, val string, maxLen int) error {
+	if maxLen > 0 && len(val) > maxLen {
+		return fmt.Errorf("%s exceeds max length (%d)", label, maxLen)
+	}
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return fmt.Errorf("invalid control character in %s", label)
 	}
 	return nil
 }
@@ -59,11 +82,73 @@ func ValidateCLIPath(p string) error {
 	if p == "" {
 		return nil
 	}
-	if strings.ContainsAny(p, "\r\n\x00;`$|&<>()\\\"'") {
+	if len(p) > 300 || strings.ContainsAny(p, "\r\n\x00;`$|&<>()\\\"' \t") {
 		return fmt.Errorf("invalid CLI path: %q", p)
 	}
 	if !safeCLIPathRe.MatchString(p) {
 		return fmt.Errorf("invalid CLI path: %q", p)
+	}
+	return nil
+}
+
+// ValidateCLIPathForEngine ensures custom CLI paths match the expected engine binary family
+// (blocking pointing CLIPath to /bin/sh, python, cat, etc.).
+func ValidateCLIPathForEngine(engine, p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return nil
+	}
+	if err := ValidateCLIPath(p); err != nil {
+		return err
+	}
+	if strings.Contains(p, "..") {
+		return fmt.Errorf("path traversal not allowed in CLI path: %q", p)
+	}
+	// Kafka CLIPath is a bin directory (e.g. /opt/kafka/bin), not a single executable
+	if engine == "kafka" {
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("Kafka CLI directory must be an absolute path: %q", p)
+		}
+		return nil
+	}
+	prefixes, ok := allowedEngineBinPrefixes[strings.ToLower(strings.TrimSpace(engine))]
+	if !ok {
+		return fmt.Errorf("unsupported engine: %q", engine)
+	}
+	base := strings.ToLower(p)
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	for _, pref := range prefixes {
+		if base == pref || strings.HasPrefix(base, pref+"-") || strings.HasPrefix(base, pref+".") || strings.HasPrefix(base, pref+"_") {
+			return nil
+		}
+	}
+	return fmt.Errorf("CLI binary %q is not an allowed %s client executable", base, engine)
+}
+
+func ValidateDiscoveryBinaryName(engine, name string) error {
+	name = strings.TrimSpace(name)
+	if !safeBinNameRe.MatchString(name) {
+		return fmt.Errorf("invalid binary name: %q", name)
+	}
+	prefixes, ok := allowedEngineBinPrefixes[strings.ToLower(strings.TrimSpace(engine))]
+	if !ok {
+		return fmt.Errorf("unsupported engine: %q", engine)
+	}
+	low := strings.ToLower(name)
+	for _, pref := range prefixes {
+		if low == pref || strings.HasPrefix(low, pref) {
+			return nil
+		}
+	}
+	return fmt.Errorf("binary %q is not an allowed %s client", name, engine)
+}
+
+func ValidateDiscoverySearchDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if !safeSearchDirRe.MatchString(dir) || strings.Contains(dir, "..") {
+		return fmt.Errorf("invalid search directory: %q", dir)
 	}
 	return nil
 }
@@ -154,12 +239,36 @@ func StripLeadingSQLComments(sql string) string {
 }
 
 var (
-	reSQLWriteInCTE   = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|MERGE|REPLACE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE)\b`)
-	reDangerousDrop   = regexp.MustCompile(`(?i)\b(DROP\s+(DATABASE|SCHEMA|TABLE|VIEW|INDEX|USER)|TRUNCATE\s+TABLE|TRUNCATE\s+)` )
-	reDangerousDelAll = regexp.MustCompile(`(?i)^\s*DELETE\s+FROM\s+[^;]+$`)
-	reDangerousUpdAll = regexp.MustCompile(`(?i)^\s*UPDATE\s+[^;]+\bSET\b[^;]+$`)
-	reHasWhere        = regexp.MustCompile(`(?i)\bWHERE\b`)
+	reSQLWriteInCTE      = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE|MERGE|REPLACE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE)\b`)
+	reDangerousDrop      = regexp.MustCompile(`(?i)\b(DROP\s+(DATABASE|SCHEMA|TABLE|VIEW|INDEX|USER)|TRUNCATE\s+TABLE|TRUNCATE\s+)`)
+	reDangerousDelAll    = regexp.MustCompile(`(?i)^\s*DELETE\s+FROM\s+[^;]+$`)
+	reDangerousUpdAll    = regexp.MustCompile(`(?i)^\s*UPDATE\s+[^;]+\bSET\b[^;]+$`)
+	reHasWhere           = regexp.MustCompile(`(?i)\bWHERE\b`)
+	reSQLReadOnlyBlocked = regexp.MustCompile(`(?i)\b(INTO\s+OUTFILE|INTO\s+DUMPFILE|LOAD_FILE\s*\(|LOAD\s+DATA|ATTACH\s+DATABASE|COPY\s+[\s\S]*\bPROGRAM\b|\bfile\s*\(|\burl\s*\(|\bs3\s*\(|\bremote\s*\()`)
+	reMySQLMetaCmd       = regexp.MustCompile(`(?i)^(system|source|tee|notee|charset|edit)\b`)
 )
+
+// HasClientMetaCommand detects CLI client meta-commands (sqlite3 .shell/.system/.read,
+// psql \! /\i /\o /\copy, mysql \! / system / source) that could execute OS commands
+// or access host files outside SQL execution.
+func HasClientMetaCommand(sqlText string) (bool, string) {
+	for _, rawLine := range strings.Split(sqlText, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, ".") {
+			return true, "SQLite CLI dot-commands are not permitted in SQL queries"
+		}
+		if strings.HasPrefix(trimmed, `\`) {
+			return true, "CLI backslash meta-commands are not permitted in SQL queries"
+		}
+		if reMySQLMetaCmd.MatchString(trimmed) {
+			return true, "CLI shell/file meta-commands are not permitted in SQL queries"
+		}
+	}
+	return false, ""
+}
 
 // SplitSQLStatements splits SQL text on semicolons outside quotes and comments.
 func SplitSQLStatements(sqlText string) []string {
@@ -270,6 +379,12 @@ func SplitSQLStatements(sqlText string) []string {
 
 // IsReadOnlySQL returns true if every statement in sqlText is a strictly read-only query.
 func IsReadOnlySQL(sqlText string) bool {
+	if blocked, _ := HasClientMetaCommand(sqlText); blocked {
+		return false
+	}
+	if reSQLReadOnlyBlocked.MatchString(sqlText) {
+		return false
+	}
 	stmts := SplitSQLStatements(sqlText)
 	if len(stmts) == 0 {
 		return true
@@ -286,9 +401,7 @@ func IsReadOnlySQL(sqlText string) bool {
 		first := strings.ToUpper(fields[0])
 		switch first {
 		case "SELECT", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "VALUES":
-			if first == "SELECT" && strings.Contains(strings.ToUpper(clean), "INTO OUTFILE") {
-				return false
-			}
+			// already checked reSQLReadOnlyBlocked above
 		case "PRAGMA":
 			if strings.Contains(clean, "=") {
 				return false

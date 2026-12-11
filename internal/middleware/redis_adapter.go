@@ -13,7 +13,10 @@ import (
 )
 
 func (m *Manager) buildRedisBaseCmd(conn *model.MiddlewareConnection, dbIdx int, hasPw bool) (string, error) {
-	if err := ValidateCLIPath(conn.CLIPath); err != nil {
+	if err := ValidateCLIPathForEngine("redis", conn.CLIPath); err != nil {
+		return "", err
+	}
+	if err := ValidateSingleLineField("username", conn.Username, 128); err != nil {
 		return "", err
 	}
 	targetHost := conn.TargetHost

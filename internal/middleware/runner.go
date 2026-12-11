@@ -281,23 +281,41 @@ func (m *Manager) TestConnection(ctx context.Context, conn *model.MiddlewareConn
 // PrepareInteractiveCLI creates a short-lived, auto-cleaning 0700 launcher script on the managed host
 // so ServeTerminalCommand can drop the user straight into mysql / psql / sqlite3 / clickhouse-client / redis-cli / kafka shell
 // without ever sending plaintext passwords to the browser or shell history.
-func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.MiddlewareConnection) (host *model.Host, startCmd string, banner string, err error) {
+func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.MiddlewareConnection) (host *model.Host, startCmd string, banner string, cleanup func(), err error) {
 	if conn.ExecMode == "local" {
-		return nil, "", "", errors.New("interactive Web terminal requires a managed SSH host")
+		return nil, "", "", nil, errors.New("interactive Web terminal requires a managed SSH host")
+	}
+	if conn.ReadOnly {
+		return nil, "", "", nil, errors.New("interactive CLI is disabled for read-only connections")
+	}
+	if err := ValidateCLIPathForEngine(conn.Engine, conn.CLIPath); err != nil {
+		return nil, "", "", nil, err
+	}
+	if err := ValidateHostSpec(conn.TargetHost); err != nil {
+		return nil, "", "", nil, err
+	}
+	if err := ValidateSingleLineField("username", conn.Username, 128); err != nil {
+		return nil, "", "", nil, err
+	}
+	if err := ValidateSingleLineField("database", conn.DatabaseName, 300); err != nil {
+		return nil, "", "", nil, err
 	}
 	host, err = m.resolveHost(conn)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", nil, err
 	}
 	pw, err := m.decryptSecret(conn.PasswordEnc)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("decrypt password: %w", err)
+		return nil, "", "", nil, fmt.Errorf("decrypt password: %w", err)
 	}
 	extraSecret, err := m.decryptSecret(conn.ExtraSecretEnc)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("decrypt extra secret: %w", err)
+		return nil, "", "", nil, fmt.Errorf("decrypt extra secret: %w", err)
 	}
 	opts := ParseConnOptions(conn.OptionsJSON)
+	if err := ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
+		return nil, "", "", nil, err
+	}
 
 	// Build an inner launch script that runs inside the target environment (host or container).
 	// For host mode, we stage credentials into a 0700 temp file on the host via stdin, then return `sh /tmp/.../run.sh`.
@@ -434,7 +452,7 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		bannerTitle = fmt.Sprintf("Kafka CLI (%s) -> %s", conn.Name, bootstrap)
 
 	default:
-		return nil, "", "", fmt.Errorf("unsupported engine for interactive CLI: %s", conn.Engine)
+		return nil, "", "", nil, fmt.Errorf("unsupported engine for interactive CLI: %s", conn.Engine)
 	}
 
 	// Stage the 0700 temp dir + credential files + run.sh on the target (host or container) via stdin.
@@ -442,14 +460,16 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 	stageBuilder.WriteString(`__d=$(umask 077 && (mktemp -d /tmp/.webops-cli.XXXXXX 2>/dev/null || { _td="/tmp/.webops-cli.$$.$(date +%s 2>/dev/null || echo 1)"; mkdir -p "$_td" && chmod 700 "$_td" && printf '%s' "$_td"; }))` + "\n")
 	stageBuilder.WriteString("IFS= read -r __pw\n")
 
+	cleanPw := strings.ReplaceAll(strings.ReplaceAll(pw, "\r", ""), "\n", "")
 	var stdinBuf strings.Builder
-	stdinBuf.WriteString(strings.ReplaceAll(strings.ReplaceAll(pw, "\r", ""), "\n", ""))
-	stdinBuf.WriteString("\n")
+	stdinBuf.WriteString(cleanPw + "\n")
 
 	switch conn.Engine {
 	case "mysql", "starrocks":
 		if pw != "" {
-			stageBuilder.WriteString(`printf '[client]\npassword=%s\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
+			stdinBuf.Reset()
+			stdinBuf.WriteString(escapeMySQLCnfValue(cleanPw) + "\n")
+			stageBuilder.WriteString(`printf '[client]\npassword="%s"\n' "$__pw" > "$__d/my.cnf" && chmod 600 "$__d/my.cnf"` + "\n")
 		}
 	case "postgres":
 		if pw != "" {
@@ -460,17 +480,18 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 			user := conn.Username
 			if user == "" {
 				user = "*"
+			} else {
+				user = escapePGPassField(user)
 			}
-			// Escape : and \ in pgpass password
-			escapedPw := strings.ReplaceAll(strings.ReplaceAll(pw, `\`, `\\`), `:`, `\:`)
+			escapedPw := escapePGPassField(cleanPw)
 			stdinBuf.Reset()
 			stdinBuf.WriteString(escapedPw + "\n")
 			stageBuilder.WriteString(fmt.Sprintf(`printf '%%s:%%s:*:%%s:%%s\n' %s %s %s "$__pw" > "$__d/pgpass" && chmod 600 "$__d/pgpass"`+"\n",
-				ShellQuote(targetHost), ShellQuote(fmt.Sprintf("%d", port)), ShellQuote(user)))
+				ShellQuote(escapePGPassField(targetHost)), ShellQuote(fmt.Sprintf("%d", port)), ShellQuote(user)))
 		}
 	case "clickhouse":
 		if pw != "" {
-			xmlPw := xmlEscape(pw)
+			xmlPw := xmlEscape(cleanPw)
 			stdinBuf.Reset()
 			stdinBuf.WriteString(xmlPw + "\n")
 			stageBuilder.WriteString(`printf '<config><password>%s</password></config>\n' "$__pw" > "$__d/ch.xml" && chmod 600 "$__d/ch.xml"` + "\n")
@@ -487,31 +508,41 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		}
 	}
 
-	runScript := fmt.Sprintf("#!/bin/sh\n__d=%s\ntrap 'rm -rf \"$__d\"' EXIT INT TERM HUP\n%s\n", `"$(dirname "$0")"`, launchBody)
+	// Self-cleaning launcher: marks started flag so watchdog won't remove active session dir, then removes on EXIT/INT/TERM/HUP
+	runScript := fmt.Sprintf("#!/bin/sh\n__d=%s\n: > \"$__d/.started\"\ntrap 'rm -rf \"$__d\"' EXIT INT TERM HUP\n%s\n", `"$(dirname "$0")"`, launchBody)
 	stageBuilder.WriteString("cat > \"$__d/run.sh\" <<'__WEBOPS_CLI_EOF__'\n")
 	stageBuilder.WriteString(runScript)
 	stageBuilder.WriteString("__WEBOPS_CLI_EOF__\n")
 	stageBuilder.WriteString("chmod 700 \"$__d/run.sh\"\n")
+	// Orphaned temp-dir safety watchdog: if run.sh is not launched within 30s, wipe $__d automatically
+	stageBuilder.WriteString("(sleep 30; [ ! -f \"$__d/.started\" ] && rm -rf \"$__d\") >/dev/null 2>&1 &\n")
 	stageBuilder.WriteString("printf '%s' \"$__d/run.sh\"\n")
 
 	res, err := m.Exec(ctx, conn, stageBuilder.String(), stdinBuf.String(), 15*time.Second)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("prepare interactive CLI: %v (%s)", err, strings.TrimSpace(res.Stderr))
+		return nil, "", "", nil, fmt.Errorf("prepare interactive CLI: %v (%s)", err, strings.TrimSpace(res.Stderr))
 	}
 	remoteRunScript := strings.TrimSpace(res.Stdout)
-	if remoteRunScript == "" || !strings.HasPrefix(remoteRunScript, "/tmp/.webops-cli.") {
-		return nil, "", "", fmt.Errorf("unexpected launcher path: %q", remoteRunScript)
+	if remoteRunScript == "" || !strings.HasPrefix(remoteRunScript, "/tmp/.webops-cli.") || strings.Contains(remoteRunScript, "..") {
+		return nil, "", "", nil, fmt.Errorf("unexpected launcher path: %q", remoteRunScript)
+	}
+	remoteDir := remoteRunScript[:strings.LastIndex(remoteRunScript, "/")]
+	cleanup = func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = m.Exec(cctx, conn, "rm -rf "+ShellQuote(remoteDir), "", 5*time.Second)
 	}
 
 	if conn.ExecMode == "docker" || conn.ExecMode == "podman" {
 		if err := ValidateContainerName(conn.ContainerName); err != nil {
-			return nil, "", "", err
+			cleanup()
+			return nil, "", "", nil, err
 		}
 		startCmd = fmt.Sprintf("%s exec -it %s sh %s", conn.ExecMode, ShellQuote(conn.ContainerName), ShellQuote(remoteRunScript))
 	} else {
 		startCmd = fmt.Sprintf("sh %s", ShellQuote(remoteRunScript))
 	}
-	return host, startCmd, bannerTitle, nil
+	return host, startCmd, bannerTitle, cleanup, nil
 }
 
 func resolveCLIBin(customPath, defaultBin string) string {
@@ -520,6 +551,22 @@ func resolveCLIBin(customPath, defaultBin string) string {
 		return defaultBin
 	}
 	return p
+}
+
+func escapeMySQLCnfValue(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return r.Replace(s)
+}
+
+func escapePGPassField(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `:`, `\:`)
+	return r.Replace(s)
+}
+
+func escapeJAASString(s string) string {
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r", ""), "\n", "")
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `;`, `\;`)
+	return r.Replace(s)
 }
 
 func xmlEscape(s string) string {

@@ -30,7 +30,7 @@ func TestSecurityValidatorsAndClassifiers(t *testing.T) {
 		t.Fatal("expected bad container name to fail")
 	}
 
-	// SQL read-only & dangerous checks
+	// SQL read-only, client meta-command & dangerous checks
 	if !IsReadOnlySQL("-- comment\nSELECT * FROM users;") {
 		t.Fatal("SELECT with leading comment should be read-only")
 	}
@@ -39,6 +39,48 @@ func TestSecurityValidatorsAndClassifiers(t *testing.T) {
 	}
 	if IsReadOnlySQL("SELECT 1; DROP TABLE users;") {
 		t.Fatal("multi-statement with DROP must NOT be read-only")
+	}
+	// Block CLI meta-command RCE escapes (sqlite3 .shell, psql \!, mysql system)
+	if IsReadOnlySQL("SELECT 1\n.shell id") {
+		t.Fatal("SQLite .shell escape MUST be blocked in read-only mode")
+	}
+	if IsReadOnlySQL("SELECT 1\n\\! id") {
+		t.Fatal("psql/mysql \\! escape MUST be blocked in read-only mode")
+	}
+	if ok, _ := HasClientMetaCommand("SELECT 1\nsystem id"); !ok {
+		t.Fatal("mysql system meta-command MUST be blocked")
+	}
+	if IsReadOnlySQL("SELECT * FROM users INTO DUMPFILE '/tmp/x'") {
+		t.Fatal("INTO DUMPFILE MUST be blocked in read-only mode")
+	}
+	if IsReadOnlySQL("SELECT file('/etc/passwd')") {
+		t.Fatal("ClickHouse file() MUST be blocked in read-only mode")
+	}
+
+	// Engine binary basename allowlist blocks pointing CLIPath to /bin/sh or python
+	if err := ValidateCLIPathForEngine("mysql", "/opt/mysql-8.4/bin/mysql"); err != nil {
+		t.Fatalf("valid mysql path rejected: %v", err)
+	}
+	if err := ValidateCLIPathForEngine("mysql", "/bin/sh"); err == nil {
+		t.Fatal("expected /bin/sh to be rejected for mysql engine")
+	}
+	if err := ValidateCLIPathForEngine("sqlite", "/usr/bin/python3"); err == nil {
+		t.Fatal("expected python3 to be rejected for sqlite engine")
+	}
+	if err := ValidateCLIPathForEngine("kafka", "relative/bin"); err == nil {
+		t.Fatal("expected relative path to be rejected for kafka bin dir")
+	}
+
+	// Discovery rule engine injection blocked
+	badCfg := DefaultDiscoveryConfig()
+	badCfg.Rules[0].Engine = `mysql"; id #`
+	if _, err := NormalizeDiscoveryConfig(badCfg); err == nil {
+		t.Fatal("expected injected engine name in discovery config to fail")
+	}
+	badCfg2 := DefaultDiscoveryConfig()
+	badCfg2.Rules[0].Binaries = []string{"sh"}
+	if _, err := NormalizeDiscoveryConfig(badCfg2); err == nil {
+		t.Fatal("expected non-client binary 'sh' in discovery config to fail")
 	}
 	if ok, _ := IsDangerousSQL("DELETE FROM orders;"); !ok {
 		t.Fatal("DELETE without WHERE should be flagged dangerous")
@@ -304,6 +346,15 @@ func TestLocalSQLiteEndToEnd(t *testing.T) {
 	qRes, err := mgr.ExecuteSQL(ctx, conn, sqliteFile, "SELECT id, name FROM items ORDER BY id;", 1, 50, true, false, "viewer")
 	if err != nil || qRes.RowCount != 2 || qRes.Rows[0][1] != "alpha" {
 		t.Fatalf("unexpected query result: %+v err=%v", qRes, err)
+	}
+
+	// Export CSV must reject SQL injection via whereClause
+	var badExport bytes.Buffer
+	if err := mgr.StreamExportSQL(ctx, conn, sqliteFile, "items", "1=1; DROP TABLE items", "", "csv", &badExport); err == nil {
+		t.Fatal("expected malicious whereClause with semicolon to be rejected")
+	}
+	if _, err := mgr.ExecuteSQL(ctx, conn, sqliteFile, "SELECT 1\n.shell id", 1, 10, false, true, "admin"); err == nil {
+		t.Fatal("expected .shell meta-command to be rejected even for admin")
 	}
 
 	var exportBuf bytes.Buffer

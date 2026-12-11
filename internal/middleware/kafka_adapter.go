@@ -62,8 +62,8 @@ func buildKafkaPropertiesContent(conn *model.MiddlewareConnection, opts ConnOpti
 		} else {
 			loginModule = "org.apache.kafka.common.security.plain.PlainLoginModule"
 		}
-		u := strings.ReplaceAll(conn.Username, `"`, `\"`)
-		p := strings.ReplaceAll(pw, `"`, `\"`)
+		u := escapeJAASString(conn.Username)
+		p := escapeJAASString(pw)
 		lines = append(lines, fmt.Sprintf(`sasl.jaas.config=%s required username="%s" password="%s";`, loginModule, u, p))
 	}
 	if strings.TrimSpace(opts.KafkaExtraProperties) != "" {
@@ -78,12 +78,30 @@ func buildKafkaPropertiesContent(conn *model.MiddlewareConnection, opts ConnOpti
 // buildKafkaPreamble sets up ktool() helper (supporting both *.sh and non-.sh Kafka binaries),
 // optional kcat discovery, and 0600 temp client.properties delivered strictly via stdin.
 func (m *Manager) buildKafkaPreamble(conn *model.MiddlewareConnection) (preamble string, propsStdin string, hasProps bool, err error) {
-	if err := ValidateCLIPath(conn.CLIPath); err != nil {
+	if err := ValidateCLIPathForEngine("kafka", conn.CLIPath); err != nil {
 		return "", "", false, err
 	}
 	bootstrap := kafkaBootstrap(conn)
 	if err := ValidateHostSpec(bootstrap); err != nil {
 		return "", "", false, err
+	}
+	opts := ParseConnOptions(conn.OptionsJSON)
+	if err := ValidateCLIPathForEngine("kcat", opts.KafkaKcatPath); err != nil {
+		return "", "", false, err
+	}
+	if opts.KafkaSecurityProtocol != "" {
+		switch opts.KafkaSecurityProtocol {
+		case "PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL":
+		default:
+			return "", "", false, fmt.Errorf("invalid Kafka security protocol: %q", opts.KafkaSecurityProtocol)
+		}
+	}
+	if opts.KafkaSASLMechanism != "" {
+		switch opts.KafkaSASLMechanism {
+		case "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":
+		default:
+			return "", "", false, fmt.Errorf("invalid Kafka SASL mechanism: %q", opts.KafkaSASLMechanism)
+		}
 	}
 	pw, err := m.decryptSecret(conn.PasswordEnc)
 	if err != nil {
@@ -93,7 +111,6 @@ func (m *Manager) buildKafkaPreamble(conn *model.MiddlewareConnection) (preamble
 	if err != nil {
 		return "", "", false, err
 	}
-	opts := ParseConnOptions(conn.OptionsJSON)
 	binDir := strings.TrimRight(strings.TrimSpace(conn.CLIPath), "/")
 
 	var sb strings.Builder
