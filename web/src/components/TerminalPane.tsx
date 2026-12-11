@@ -236,39 +236,48 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       fitRef.current = fitAddon;
 
       setStatus('connecting');
+      let disposed = false;
       const mwParam = pane.mwConnId ? `&mwConnId=${encodeURIComponent(pane.mwConnId)}` : '';
-      const wsUrl = buildWsUrl(`/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}${mwParam}`);
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
-      wsRef.current = ws;
+      const wsPath = `/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}${mwParam}`;
 
-      ws.onopen = () => {
-        setStatus('connected');
-        fitAddon.fit();
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
-      };
+      void buildWsUrl(wsPath)
+        .then((wsUrl) => {
+          if (disposed) return;
+          const ws = new WebSocket(wsUrl);
+          ws.binaryType = 'arraybuffer';
+          wsRef.current = ws;
 
-      ws.onmessage = (ev) => {
-        if (ev.data instanceof ArrayBuffer) {
-          term.write(new Uint8Array(ev.data));
-        } else if (typeof ev.data === 'string') {
-          try {
-            const parsed = JSON.parse(ev.data);
-            if (parsed.type === 'pong') return;
-          } catch {
-            // plain text
-          }
-          term.write(ev.data);
-        }
-      };
+          ws.onopen = () => {
+            setStatus('connected');
+            fitAddon.fit();
+            ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+          };
 
-      ws.onclose = () => {
-        setStatus('closed');
-      };
+          ws.onmessage = (ev) => {
+            if (ev.data instanceof ArrayBuffer) {
+              term.write(new Uint8Array(ev.data));
+            } else if (typeof ev.data === 'string') {
+              try {
+                const parsed = JSON.parse(ev.data);
+                if (parsed.type === 'pong') return;
+              } catch {
+                // plain text
+              }
+              term.write(ev.data);
+            }
+          };
 
-      ws.onerror = () => {
-        setStatus('closed');
-      };
+          ws.onclose = () => {
+            setStatus('closed');
+          };
+
+          ws.onerror = () => {
+            setStatus('closed');
+          };
+        })
+        .catch(() => {
+          if (!disposed) setStatus('closed');
+        });
 
       const dataDisp = term.onData((data) => {
         const { globalSyncMode: gSync, syncEnabled: pSync, onBroadcastInput: broadcast } = syncRef.current;
@@ -283,7 +292,8 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
         try {
           if (el.clientWidth < 40 || el.clientHeight < 40) return;
           fitAddon.fit();
-          if (ws.readyState === WebSocket.OPEN) {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
           }
         } catch {
@@ -293,17 +303,19 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       resizeObserver.observe(el);
 
       const pingTimer = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'ping' }));
         }
       }, 25000);
 
       return () => {
+        disposed = true;
         window.clearInterval(pingTimer);
         resizeObserver.disconnect();
         osc7Disp.dispose();
         dataDisp.dispose();
-        ws.close();
+        wsRef.current?.close();
         term.dispose();
         wsRef.current = null;
         termRef.current = null;

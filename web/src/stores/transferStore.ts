@@ -80,51 +80,62 @@ export const useTransferStore = create<TransferState>((set, get) => {
     }));
   };
 
+  const pendingSockets = new Set<string>();
+
   const subscribeJobWS = (jobId: string) => {
-    if (sockets.has(jobId)) return;
-    const ws = new WebSocket(buildWsUrl(`/api/ws/transfers/${jobId}`));
-    sockets.set(jobId, ws);
+    if (sockets.has(jobId) || pendingSockets.has(jobId)) return;
+    pendingSockets.add(jobId);
+    void buildWsUrl(`/api/ws/transfers/${jobId}`)
+      .then((wsUrl) => {
+        pendingSockets.delete(jobId);
+        if (sockets.has(jobId)) return;
+        const ws = new WebSocket(wsUrl);
+        sockets.set(jobId, ws);
 
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'snapshot' && msg.job) {
-          set((s) => ({ jobs: upsertJob(s.jobs, msg.job) }));
-        } else if (msg.type === 'host_progress' && msg.hostResult) {
-          const hr: TransferHostResult = msg.hostResult;
-          patchJob(jobId, (prev) => {
-            const list = [...(prev.hostResults || [])];
-            const idx = list.findIndex((x) => x.hostId === hr.hostId);
-            if (idx >= 0) list[idx] = hr;
-            else list.push(hr);
-            return { ...prev, hostResults: list };
-          });
-        } else if (msg.type === 'job_status') {
-          patchJob(jobId, (prev) => ({
-            ...prev,
-            status: msg.jobStatus || prev.status,
-            uploadedBytes:
-              typeof msg.uploadedBytes === 'number' && msg.uploadedBytes > 0
-                ? msg.uploadedBytes
-                : prev.uploadedBytes,
-            relayHostId: msg.relayHostId || prev.relayHostId,
-            relayHostName: msg.relayHostName || prev.relayHostName,
-          }));
-        } else if (msg.type === 'job_done') {
-          patchJob(jobId, (prev) => ({ ...prev, status: msg.jobStatus || prev.status }));
-          closeSocket(jobId);
-          void get().fetchJobs();
-        }
-      } catch {
-        // ignore
-      }
-    };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'snapshot' && msg.job) {
+              set((s) => ({ jobs: upsertJob(s.jobs, msg.job) }));
+            } else if (msg.type === 'host_progress' && msg.hostResult) {
+              const hr: TransferHostResult = msg.hostResult;
+              patchJob(jobId, (prev) => {
+                const list = [...(prev.hostResults || [])];
+                const idx = list.findIndex((x) => x.hostId === hr.hostId);
+                if (idx >= 0) list[idx] = hr;
+                else list.push(hr);
+                return { ...prev, hostResults: list };
+              });
+            } else if (msg.type === 'job_status') {
+              patchJob(jobId, (prev) => ({
+                ...prev,
+                status: msg.jobStatus || prev.status,
+                uploadedBytes:
+                  typeof msg.uploadedBytes === 'number' && msg.uploadedBytes > 0
+                    ? msg.uploadedBytes
+                    : prev.uploadedBytes,
+                relayHostId: msg.relayHostId || prev.relayHostId,
+                relayHostName: msg.relayHostName || prev.relayHostName,
+              }));
+            } else if (msg.type === 'job_done') {
+              patchJob(jobId, (prev) => ({ ...prev, status: msg.jobStatus || prev.status }));
+              closeSocket(jobId);
+              void get().fetchJobs();
+            }
+          } catch {
+            // ignore
+          }
+        };
 
-    ws.onclose = () => {
-      if (sockets.get(jobId) === ws) {
-        sockets.delete(jobId);
-      }
-    };
+        ws.onclose = () => {
+          if (sockets.get(jobId) === ws) {
+            sockets.delete(jobId);
+          }
+        };
+      })
+      .catch(() => {
+        pendingSockets.delete(jobId);
+      });
   };
 
   const pumpClientChunks = async (jobId: string) => {

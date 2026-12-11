@@ -86,7 +86,7 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 	// 3. Initialize admin via Web setup wizard endpoint
 	rr = doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
 		"username":           "admin",
-		"password":           "admin1234",
+		"password":           "Str0ngPass!99",
 		"generateDefaultKey": true,
 		"defaultClusterName": "AI-Cluster",
 	})
@@ -104,7 +104,7 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 	// 4. Re-init must be rejected with 409
 	rr = doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
 		"username": "admin2",
-		"password": "password123",
+		"password": "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("expected 409 on double init, got %d", rr.Code)
@@ -350,11 +350,17 @@ func TestSecurityHardening(t *testing.T) {
 	if rr.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("missing Referrer-Policy: no-referrer, got %q", rr.Header().Get("Referrer-Policy"))
 	}
+	if !bytes.Contains([]byte(rr.Header().Get("Content-Security-Policy")), []byte("script-src 'self'")) {
+		t.Fatalf("missing strict Content-Security-Policy, got %q", rr.Header().Get("Content-Security-Policy"))
+	}
+	if rr.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on /api response, got %q", rr.Header().Get("Cache-Control"))
+	}
 
 	// Initialize admin
 	rr = doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
 		"username": "admin",
-		"password": "adminPassword123",
+		"password": "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
@@ -367,7 +373,7 @@ func TestSecurityHardening(t *testing.T) {
 	// 2. Role validation & RBAC enforcement
 	rr = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
 		"username": "badrole",
-		"password": "password123",
+		"password": "Str0ngPass!99",
 		"role":     "superadmin",
 	})
 	if rr.Code != http.StatusBadRequest {
@@ -383,7 +389,7 @@ func TestSecurityHardening(t *testing.T) {
 	} {
 		rr = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
 			"username": u.name,
-			"password": "password123",
+			"password": "Str0ngPass!99",
 			"role":     u.role,
 		})
 		if rr.Code != http.StatusCreated {
@@ -407,8 +413,8 @@ func TestSecurityHardening(t *testing.T) {
 		return out.Token
 	}
 
-	viewerToken := loginAs("bob-viewer", "password123")
-	opToken := loginAs("alice-op", "password123")
+	viewerToken := loginAs("bob-viewer", "Str0ngPass!99")
+	opToken := loginAs("alice-op", "Str0ngPass!99")
 
 	// Viewer: read allowed, mutations & exec forbidden (403)
 	if rr := doJSON(t, router, http.MethodGet, "/api/hosts", viewerToken, nil); rr.Code != http.StatusOK {
@@ -421,7 +427,7 @@ func TestSecurityHardening(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/hosts", map[string]any{"name": "h1", "host": "10.0.0.1", "username": "root", "authType": "password", "password": "pw"}},
 		{http.MethodPost, "/api/tasks/exec", map[string]any{"hostIds": []string{"x"}, "command": "id"}},
-		{http.MethodPost, "/api/users", map[string]any{"username": "u2", "password": "password123", "role": "viewer"}},
+		{http.MethodPost, "/api/users", map[string]any{"username": "u2", "password": "Str0ngPass!99", "role": "viewer"}},
 		{http.MethodPut, "/api/ai/config", map[string]any{"provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}},
 		{http.MethodPost, "/api/ssh-keys/generate", map[string]any{"name": "k1", "keyType": "ed25519"}},
 	} {
@@ -451,7 +457,7 @@ func TestSecurityHardening(t *testing.T) {
 		path   string
 		body   any
 	}{
-		{http.MethodPost, "/api/users", map[string]any{"username": "u3", "password": "password123", "role": "viewer"}},
+		{http.MethodPost, "/api/users", map[string]any{"username": "u3", "password": "Str0ngPass!99", "role": "viewer"}},
 		{http.MethodPut, "/api/ai/config", map[string]any{"provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}},
 		{http.MethodPost, "/api/ssh-keys/generate", map[string]any{"name": "k2", "keyType": "ed25519"}},
 		{http.MethodPost, "/api/hosts/" + createdHost.ID + "/trust-hostkey", nil},
@@ -522,7 +528,7 @@ func TestSecurityHardening(t *testing.T) {
 	}
 	rr = doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
 		"username": "admin",
-		"password": "adminPassword123",
+		"password": "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusTooManyRequests {
 		t.Fatalf("11th login attempt expected 429 Too Many Requests, got %d: %s", rr.Code, rr.Body.String())
@@ -566,7 +572,7 @@ func TestBackendI18nFollowsLanguageHeader(t *testing.T) {
 	// Setup with Accept-Language: en creates English default cluster name
 	rr := doJSONWithLang(t, router, http.MethodPost, "/api/setup/init", "", "en", map[string]any{
 		"username": "admin",
-		"password": "adminPassword123",
+		"password": "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
@@ -635,7 +641,7 @@ func TestFirewallVersioningAndRBAC(t *testing.T) {
 
 	rr := doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
 		"username": "admin",
-		"password": "adminPassword123",
+		"password": "Str0ngPass!99",
 	})
 	var adminInit struct {
 		Token string `json:"token"`
@@ -645,12 +651,12 @@ func TestFirewallVersioningAndRBAC(t *testing.T) {
 	// Create viewer user
 	_ = doJSON(t, router, http.MethodPost, "/api/users", adminInit.Token, map[string]any{
 		"username": "net-viewer",
-		"password": "password123",
+		"password": "Str0ngPass!99",
 		"role":     "viewer",
 	})
 	rr = doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
 		"username": "net-viewer",
-		"password": "password123",
+		"password": "Str0ngPass!99",
 	})
 	var viewerLogin struct {
 		Token string `json:"token"`

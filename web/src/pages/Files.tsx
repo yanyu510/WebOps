@@ -24,7 +24,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api, getToken } from '../api/client';
+import { api, buildDownloadUrl } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
@@ -241,12 +241,16 @@ export const FilesPage: React.FC = () => {
     const downloadUrl = `/api/files/${sftpHostId}/download?path=${encodeURIComponent(entry.path)}`;
     // Stream large (>100MB) single files directly via native browser download so RAM isn't buffered.
     if (!entry.isDir && entry.size > 100 * 1024 * 1024) {
-      const a = document.createElement('a');
-      a.href = `${downloadUrl}&token=${encodeURIComponent(getToken() || '')}`;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      try {
+        const a = document.createElement('a');
+        a.href = await buildDownloadUrl(downloadUrl);
+        a.download = entry.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err: any) {
+        setSftpErr(`${L('下载失败', 'Download failed')}: ${err.message}`);
+      }
       return;
     }
     setDownloadingPath(entry.path);

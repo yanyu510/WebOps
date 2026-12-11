@@ -6,11 +6,12 @@ import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
 import { toast } from '../stores/feedbackStore';
 import { useTheme } from '../stores/themeStore';
+import { evaluatePassword, PasswordStrengthBar } from '../components/PasswordStrengthBar';
 
 export const SetupWizard: React.FC = () => {
-  const { locale, toggleLocale, t } = useI18n();
+  const { locale, toggleLocale, t, L } = useI18n();
   const { isDark, toggleTheme } = useTheme();
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [defaultClusterName, setDefaultClusterName] = useState(() => t('setup.defaultClusterValue'));
@@ -25,8 +26,14 @@ export const SetupWizard: React.FC = () => {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    if (password.length < 6) {
-      setError(t('setup.errShortPw'));
+    const pwEval = evaluatePassword(password, username);
+    if (!pwEval.valid) {
+      setError(
+        L(
+          '密码至少需要 10 位，包含大小写字母、数字、特殊字符中至少 3 类，且不能包含用户名',
+          'Password must be at least 10 characters with 3 of uppercase/lowercase/digits/symbols, and must not contain the username'
+        )
+      );
       return;
     }
     if (password !== confirmPassword) {
@@ -102,6 +109,8 @@ export const SetupWizard: React.FC = () => {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
+              autoComplete="username"
+              placeholder={L('请输入管理员用户名', 'Enter administrator username')}
               className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
             />
           </div>
@@ -116,7 +125,7 @@ export const SetupWizard: React.FC = () => {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                placeholder={t('setup.passwordPlaceholder')}
+                placeholder={L('至少 10 位强密码', '10+ chars strong password')}
                 className="ops-input w-full rounded-lg px-3.5 py-2.5 text-[14px]"
               />
             </div>
@@ -134,6 +143,7 @@ export const SetupWizard: React.FC = () => {
               />
             </div>
           </div>
+          <PasswordStrengthBar password={password} username={username} />
 
           <div>
             <label className="mb-1.5 block text-[13px] font-medium text-[var(--text-secondary)]">

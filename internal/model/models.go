@@ -3,11 +3,34 @@ package model
 import "time"
 
 type User struct {
-	ID           string    `json:"id"`
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"-"`
-	Role         string    `json:"role"` // admin, operator, viewer
-	CreatedAt    time.Time `json:"createdAt"`
+	ID                     string    `json:"id"`
+	Username               string    `json:"username"`
+	PasswordHash           string    `json:"-"`
+	Role                   string    `json:"role"` // admin, operator, viewer
+	TokenVersion           int       `json:"-"`
+	TOTPEnabled            bool      `json:"totpEnabled"`
+	TOTPSecretEnc          string    `json:"-"`
+	TOTPRecoveryHashesJSON string    `json:"-"`
+	TOTPLastStep           int64     `json:"-"`
+	RecoveryCodesRemaining int       `json:"recoveryCodesRemaining"`
+	PasskeyOnly            bool      `json:"passkeyOnly"`
+	CreatedAt              time.Time `json:"createdAt"`
+}
+
+type Passkey struct {
+	ID             string     `json:"id"`
+	UserID         string     `json:"userId"`
+	Name           string     `json:"name"`
+	CredentialID   string     `json:"credentialId"`
+	PublicKeyDER   string     `json:"-"`
+	Alg            int        `json:"alg"` // -7 ES256, -257 RS256, -8 EdDSA
+	AAGUID         string     `json:"aaguid,omitempty"`
+	SignCount      uint32     `json:"signCount"`
+	Transports     []string   `json:"transports"`
+	BackupEligible bool       `json:"backupEligible"`
+	BackupState    bool       `json:"backupState"`
+	CreatedAt      time.Time  `json:"createdAt"`
+	LastUsedAt     *time.Time `json:"lastUsedAt,omitempty"`
 }
 
 type Cluster struct {

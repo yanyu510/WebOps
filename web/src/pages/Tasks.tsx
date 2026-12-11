@@ -90,54 +90,66 @@ export const TasksPage: React.FC = () => {
   // Live stream active task over WebSocket
   useEffect(() => {
     if (!activeTask || activeTask.status !== 'running') return;
-    const ws = new WebSocket(buildWsUrl(`/api/ws/tasks/${activeTask.id}`));
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'snapshot' && msg.task) {
-          setActiveTask(msg.task);
-        } else if (msg.type === 'host_start' && msg.hostResult) {
-          updateHostRes(msg.hostResult);
-        } else if (msg.type === 'host_output') {
-          setActiveTask((prev) => {
-            if (!prev || prev.id !== msg.taskId) return prev;
-            return {
-              ...prev,
-              hostResults: (prev.hostResults || []).map((hr) =>
-                hr.hostId === msg.hostId ? { ...hr, output: (hr.output || '') + msg.chunk } : hr
-              ),
-            };
-          });
-        } else if (msg.type === 'host_steps' && Array.isArray(msg.steps)) {
-          setActiveTask((prev) => {
-            if (!prev || prev.id !== msg.taskId) return prev;
-            return {
-              ...prev,
-              hostResults: (prev.hostResults || []).map((hr) =>
-                hr.hostId === msg.hostId ? { ...hr, steps: msg.steps } : hr
-              ),
-            };
-          });
-        } else if (msg.type === 'host_done' && msg.hostResult) {
-          updateHostRes(msg.hostResult);
-        } else if (msg.type === 'task_done') {
-          setActiveTask((prev) =>
-            prev
-              ? {
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    void buildWsUrl(`/api/ws/tasks/${activeTask.id}`)
+      .then((wsUrl) => {
+        if (disposed) return;
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'snapshot' && msg.task) {
+              setActiveTask(msg.task);
+            } else if (msg.type === 'host_start' && msg.hostResult) {
+              updateHostRes(msg.hostResult);
+            } else if (msg.type === 'host_output') {
+              setActiveTask((prev) => {
+                if (!prev || prev.id !== msg.taskId) return prev;
+                return {
                   ...prev,
-                  status: msg.taskStatus,
-                  successNum: msg.successNum,
-                  failedNum: msg.failedNum,
-                }
-              : prev
-          );
-          void loadData();
-        }
-      } catch {
+                  hostResults: (prev.hostResults || []).map((hr) =>
+                    hr.hostId === msg.hostId ? { ...hr, output: (hr.output || '') + msg.chunk } : hr
+                  ),
+                };
+              });
+            } else if (msg.type === 'host_steps' && Array.isArray(msg.steps)) {
+              setActiveTask((prev) => {
+                if (!prev || prev.id !== msg.taskId) return prev;
+                return {
+                  ...prev,
+                  hostResults: (prev.hostResults || []).map((hr) =>
+                    hr.hostId === msg.hostId ? { ...hr, steps: msg.steps } : hr
+                  ),
+                };
+              });
+            } else if (msg.type === 'host_done' && msg.hostResult) {
+              updateHostRes(msg.hostResult);
+            } else if (msg.type === 'task_done') {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: msg.taskStatus,
+                      successNum: msg.successNum,
+                      failedNum: msg.failedNum,
+                    }
+                  : prev
+              );
+              void loadData();
+            }
+          } catch {
+            // ignore
+          }
+        };
+      })
+      .catch(() => {
         // ignore
-      }
+      });
+    return () => {
+      disposed = true;
+      ws?.close();
     };
-    return () => ws.close();
   }, [activeTask?.id, activeTask?.status]);
 
   const updateHostRes = (hr: TaskHostResult) => {

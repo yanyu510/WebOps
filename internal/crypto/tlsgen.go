@@ -70,7 +70,8 @@ func EnsureSelfSignedCert(dataDir string) (certPath, keyPath string, generated b
 			CommonName:   "WebOps Control Plane",
 		},
 		NotBefore:             now.Add(-5 * time.Minute),
-		NotAfter:              now.Add(10 * 365 * 24 * time.Hour),
+		// 397 days complies with modern Apple/Chrome max trusted leaf certificate lifetime (auto-renews 7 days prior)
+		NotAfter:              now.Add(397 * 24 * time.Hour),
 		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,

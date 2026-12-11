@@ -2,7 +2,25 @@ export interface User {
   id: string;
   username: string;
   role: 'admin' | 'operator' | 'viewer' | string;
+  totpEnabled?: boolean;
+  recoveryCodesRemaining?: number;
+  passkeyOnly?: boolean;
   createdAt: string;
+}
+
+export interface Passkey {
+  id: string;
+  userId: string;
+  name: string;
+  credentialId: string;
+  alg: number;
+  aaguid?: string;
+  signCount: number;
+  transports: string[];
+  backupEligible: boolean;
+  backupState: boolean;
+  createdAt: string;
+  lastUsedAt?: string | null;
 }
 
 export interface Cluster {

@@ -17,6 +17,7 @@ import {
   ScrollText,
   Server,
   Shield,
+  ShieldCheck,
   Sun,
   Terminal as TerminalIcon,
   X,
@@ -30,6 +31,7 @@ import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
 import { MiddlewarePage } from '../pages/Middleware';
 import { TerminalPage } from '../pages/Terminal';
+import { AccountSecurityModal } from './AccountSecurityModal';
 import { GlobalQuickOpsDock } from './GlobalQuickOpsDock';
 
 const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any>; end?: boolean }[] = [
@@ -58,6 +60,7 @@ export const Layout: React.FC = () => {
   const quickShortcut = isMac ? '⌘J' : 'Ctrl+J';
   const location = useLocation();
   const navigate = useNavigate();
+  const [securityModalOpen, setSecurityModalOpen] = useState(false);
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -280,6 +283,17 @@ export const Layout: React.FC = () => {
                 </span>
               </div>
               <button
+                type="button"
+                onClick={() => setSecurityModalOpen(true)}
+                title={L('账号与 2FA 安全设置', 'Account & 2FA Security')}
+                className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+              >
+                <ShieldCheck className="h-4 w-4" />
+                {user?.totpEnabled && (
+                  <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-[var(--bg-sidebar)]" />
+                )}
+              </button>
+              <button
                 onClick={() => {
                   logout();
                   navigate('/login');
@@ -350,19 +364,42 @@ export const Layout: React.FC = () => {
 
               <div className="flex items-center justify-between px-1">
                 <div className="min-w-0">
-                  <div className="truncate text-[13px] font-semibold text-[var(--text-primary)]">{user?.username}</div>
+                  <div className="flex items-center gap-1.5 truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                    <span className="truncate">{user?.username}</span>
+                    {user?.totpEnabled && (
+                      <span
+                        title={L('已开启 2FA 双因素认证', '2FA Enabled')}
+                        className="inline-flex shrink-0 items-center rounded bg-[var(--status-ok-soft)] px-1 py-0.5 font-mono text-[9.5px] font-semibold text-[var(--status-ok-text)]"
+                      >
+                        2FA
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[12px] text-[var(--text-muted)]">{user?.role}</div>
                 </div>
-                <button
-                  onClick={() => {
-                    logout();
-                    navigate('/login');
-                  }}
-                  title={t('nav.logout')}
-                  className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--status-danger-text)]"
-                >
-                  <LogOut className="h-4 w-4" />
-                </button>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSecurityModalOpen(true);
+                      if (isMobile) setMobileOpen(false);
+                    }}
+                    title={L('账号与 2FA 安全设置', 'Account & 2FA Security')}
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-text)]"
+                  >
+                    <ShieldCheck className="h-4 w-4" />
+                  </button>
+                  <button
+                    onClick={() => {
+                      logout();
+                      navigate('/login');
+                    }}
+                    title={t('nav.logout')}
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--status-danger-text)]"
+                  >
+                    <LogOut className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -478,6 +515,9 @@ export const Layout: React.FC = () => {
 
       {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}
       <GlobalQuickOpsDock />
+
+      {/* Account Security, 2FA & Session Management Modal */}
+      <AccountSecurityModal open={securityModalOpen} onClose={() => setSecurityModalOpen(false)} />
     </div>
   );
 };

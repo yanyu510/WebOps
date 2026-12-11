@@ -13,6 +13,37 @@ var ErrNotFound = errors.New("not found")
 
 // ---- Users ----
 
+func countRecoveryHashes(raw string) int {
+	if raw == "" || raw == "[]" {
+		return 0
+	}
+	var arr []string
+	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
+		return 0
+	}
+	return len(arr)
+}
+
+func scanUserRow(scanner interface{ Scan(dest ...any) error }) (*model.User, error) {
+	u := &model.User{}
+	var totpInt, passkeyOnlyInt int
+	err := scanner.Scan(
+		&u.ID, &u.Username, &u.PasswordHash, &u.Role,
+		&u.TokenVersion, &totpInt, &u.TOTPSecretEnc, &u.TOTPRecoveryHashesJSON, &u.TOTPLastStep,
+		&passkeyOnlyInt, &u.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if u.TokenVersion < 1 {
+		u.TokenVersion = 1
+	}
+	u.TOTPEnabled = totpInt != 0
+	u.PasskeyOnly = passkeyOnlyInt != 0
+	u.RecoveryCodesRemaining = countRecoveryHashes(u.TOTPRecoveryHashesJSON)
+	return u, nil
+}
+
 func (s *Store) CountUsers() (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
@@ -20,19 +51,36 @@ func (s *Store) CountUsers() (int, error) {
 }
 
 func (s *Store) CreateUser(u *model.User) error {
+	if u.TokenVersion < 1 {
+		u.TokenVersion = 1
+	}
+	if u.TOTPRecoveryHashesJSON == "" {
+		u.TOTPRecoveryHashesJSON = "[]"
+	}
+	totpInt, passkeyOnlyInt := 0, 0
+	if u.TOTPEnabled {
+		totpInt = 1
+	}
+	if u.PasskeyOnly {
+		passkeyOnlyInt = 1
+	}
 	_, err := s.db.Exec(
-		`INSERT INTO users (id, username, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)`,
-		u.ID, u.Username, u.PasswordHash, u.Role, u.CreatedAt.UTC(),
+		`INSERT INTO users (id, username, password_hash, role, token_version, totp_enabled, totp_secret_enc, totp_recovery_hashes_json, totp_last_step, passkey_only, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.Username, u.PasswordHash, u.Role,
+		u.TokenVersion, totpInt, u.TOTPSecretEnc, u.TOTPRecoveryHashesJSON, u.TOTPLastStep, passkeyOnlyInt,
+		u.CreatedAt.UTC(),
 	)
 	return err
 }
 
 func (s *Store) GetUserByUsername(username string) (*model.User, error) {
-	u := &model.User{}
-	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, role, created_at FROM users WHERE username = ?`,
+	row := s.db.QueryRow(
+		`SELECT id, username, password_hash, role, token_version, totp_enabled, totp_secret_enc, totp_recovery_hashes_json, totp_last_step, passkey_only, created_at
+		 FROM users WHERE username = ?`,
 		username,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt)
+	)
+	u, err := scanUserRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -40,11 +88,12 @@ func (s *Store) GetUserByUsername(username string) (*model.User, error) {
 }
 
 func (s *Store) GetUserByID(id string) (*model.User, error) {
-	u := &model.User{}
-	err := s.db.QueryRow(
-		`SELECT id, username, password_hash, role, created_at FROM users WHERE id = ?`,
+	row := s.db.QueryRow(
+		`SELECT id, username, password_hash, role, token_version, totp_enabled, totp_secret_enc, totp_recovery_hashes_json, totp_last_step, passkey_only, created_at
+		 FROM users WHERE id = ?`,
 		id,
-	).Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt)
+	)
+	u, err := scanUserRow(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -52,15 +101,18 @@ func (s *Store) GetUserByID(id string) (*model.User, error) {
 }
 
 func (s *Store) ListUsers() ([]*model.User, error) {
-	rows, err := s.db.Query(`SELECT id, username, password_hash, role, created_at FROM users ORDER BY created_at ASC`)
+	rows, err := s.db.Query(
+		`SELECT id, username, password_hash, role, token_version, totp_enabled, totp_secret_enc, totp_recovery_hashes_json, totp_last_step, passkey_only, created_at
+		 FROM users ORDER BY created_at ASC`,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var list []*model.User
 	for rows.Next() {
-		u := &model.User{}
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.CreatedAt); err != nil {
+		u, err := scanUserRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		list = append(list, u)
@@ -68,8 +120,223 @@ func (s *Store) ListUsers() ([]*model.User, error) {
 	return list, rows.Err()
 }
 
-func (s *Store) UpdateUserPassword(id, passwordHash string) error {
-	res, err := s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, passwordHash, id)
+func (s *Store) UpdateUserPassword(id, passwordHash string) (int, error) {
+	res, err := s.db.Exec(
+		`UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?`,
+		passwordHash, id,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return s.GetUserTokenVersion(id)
+}
+
+func (s *Store) GetUserTokenVersion(id string) (int, error) {
+	var v int
+	err := s.db.QueryRow(`SELECT token_version FROM users WHERE id = ?`, id).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if v < 1 {
+		v = 1
+	}
+	return v, nil
+}
+
+func (s *Store) BumpUserTokenVersion(id string) (int, error) {
+	res, err := s.db.Exec(`UPDATE users SET token_version = token_version + 1 WHERE id = ?`, id)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return s.GetUserTokenVersion(id)
+}
+
+func (s *Store) EnableUserTOTP(id, secretEnc, recoveryHashesJSON string, lastStep int64) (int, error) {
+	res, err := s.db.Exec(
+		`UPDATE users
+		 SET totp_enabled = 1, totp_secret_enc = ?, totp_recovery_hashes_json = ?, totp_last_step = ?, token_version = token_version + 1
+		 WHERE id = ?`,
+		secretEnc, recoveryHashesJSON, lastStep, id,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return s.GetUserTokenVersion(id)
+}
+
+func (s *Store) DisableUserTOTP(id string) (int, error) {
+	res, err := s.db.Exec(
+		`UPDATE users
+		 SET totp_enabled = 0, totp_secret_enc = '', totp_recovery_hashes_json = '[]', totp_last_step = 0, token_version = token_version + 1
+		 WHERE id = ?`,
+		id,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return s.GetUserTokenVersion(id)
+}
+
+func (s *Store) UpdateUserTOTPLastStep(id string, step int64) error {
+	_, err := s.db.Exec(`UPDATE users SET totp_last_step = ? WHERE id = ?`, step, id)
+	return err
+}
+
+func (s *Store) UpdateUserRecoveryHashes(id, hashesJSON string) error {
+	_, err := s.db.Exec(`UPDATE users SET totp_recovery_hashes_json = ? WHERE id = ?`, hashesJSON, id)
+	return err
+}
+
+func (s *Store) SetUserPasskeyOnly(id string, enabled bool) (int, error) {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	res, err := s.db.Exec(
+		`UPDATE users SET passkey_only = ?, token_version = token_version + 1 WHERE id = ?`,
+		val, id,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return 0, ErrNotFound
+	}
+	return s.GetUserTokenVersion(id)
+}
+
+func (s *Store) CountPasskeysByUser(userID string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM user_passkeys WHERE user_id = ?`, userID).Scan(&n)
+	return n, err
+}
+
+// ---- Passkeys (WebAuthn) ----
+
+func scanPasskeyRow(scanner interface{ Scan(dest ...any) error }) (*model.Passkey, error) {
+	p := &model.Passkey{}
+	var transportsJSON string
+	var beInt, bsInt int
+	var lastUsed sql.NullTime
+	err := scanner.Scan(
+		&p.ID, &p.UserID, &p.Name, &p.CredentialID, &p.PublicKeyDER, &p.Alg,
+		&p.AAGUID, &p.SignCount, &transportsJSON, &beInt, &bsInt, &p.CreatedAt, &lastUsed,
+	)
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(transportsJSON), &p.Transports)
+	if p.Transports == nil {
+		p.Transports = []string{}
+	}
+	p.BackupEligible = beInt != 0
+	p.BackupState = bsInt != 0
+	if lastUsed.Valid {
+		t := lastUsed.Time
+		p.LastUsedAt = &t
+	}
+	return p, nil
+}
+
+func (s *Store) CreatePasskey(p *model.Passkey) error {
+	transportsJSON, _ := json.Marshal(nonNilSlice(p.Transports))
+	beInt, bsInt := 0, 0
+	if p.BackupEligible {
+		beInt = 1
+	}
+	if p.BackupState {
+		bsInt = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO user_passkeys
+		 (id, user_id, name, credential_id, public_key_der, alg, aaguid, sign_count, transports_json, backup_eligible, backup_state, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.UserID, p.Name, p.CredentialID, p.PublicKeyDER, p.Alg,
+		p.AAGUID, p.SignCount, string(transportsJSON), beInt, bsInt, p.CreatedAt.UTC(),
+	)
+	return err
+}
+
+func (s *Store) ListPasskeysByUser(userID string) ([]*model.Passkey, error) {
+	rows, err := s.db.Query(
+		`SELECT id, user_id, name, credential_id, public_key_der, alg, aaguid, sign_count, transports_json, backup_eligible, backup_state, created_at, last_used_at
+		 FROM user_passkeys WHERE user_id = ? ORDER BY created_at DESC`,
+		userID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []*model.Passkey{}
+	for rows.Next() {
+		p, err := scanPasskeyRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	return list, rows.Err()
+}
+
+func (s *Store) GetPasskeyByCredentialID(credentialID string) (*model.Passkey, error) {
+	row := s.db.QueryRow(
+		`SELECT id, user_id, name, credential_id, public_key_der, alg, aaguid, sign_count, transports_json, backup_eligible, backup_state, created_at, last_used_at
+		 FROM user_passkeys WHERE credential_id = ?`,
+		credentialID,
+	)
+	p, err := scanPasskeyRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return p, err
+}
+
+func (s *Store) UpdatePasskeyUsage(id string, signCount uint32, backupState bool, usedAt time.Time) error {
+	bsInt := 0
+	if backupState {
+		bsInt = 1
+	}
+	_, err := s.db.Exec(
+		`UPDATE user_passkeys SET sign_count = ?, backup_state = ?, last_used_at = ? WHERE id = ?`,
+		signCount, bsInt, usedAt.UTC(), id,
+	)
+	return err
+}
+
+func (s *Store) RenamePasskey(id, userID, name string) error {
+	res, err := s.db.Exec(`UPDATE user_passkeys SET name = ? WHERE id = ? AND user_id = ?`, name, id, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeletePasskey(id, userID string) error {
+	res, err := s.db.Exec(`DELETE FROM user_passkeys WHERE id = ? AND user_id = ?`, id, userID)
 	if err != nil {
 		return err
 	}

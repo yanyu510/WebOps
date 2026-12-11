@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,8 +19,11 @@ type Config struct {
 	TLSCertFile      string
 	TLSKeyFile       string
 	AllowedOrigins   []string
+	TrustedProxies   []string
+	WebAuthnRPID     string
 	MasterKey        []byte
 	JWTSecret        []byte
+	JWTTTL           time.Duration
 	MonitorInterval  time.Duration
 	MetricRetention  time.Duration
 	UploadStagingDir string
@@ -78,6 +82,22 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		}
 	}
 
+	var trustedProxies []string
+	if rawProxies := strings.TrimSpace(os.Getenv("WEBOPS_TRUSTED_PROXIES")); rawProxies != "" {
+		for _, part := range strings.Split(rawProxies, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				trustedProxies = append(trustedProxies, p)
+			}
+		}
+	}
+
+	jwtTTL := 12 * time.Hour
+	if rawHours := strings.TrimSpace(os.Getenv("WEBOPS_JWT_TTL_HOURS")); rawHours != "" {
+		if h, err := strconv.Atoi(rawHours); err == nil && h >= 1 && h <= 168 {
+			jwtTTL = time.Duration(h) * time.Hour
+		}
+	}
+
 	return &Config{
 		ListenAddr:       listenAddr,
 		DataDir:          absDataDir,
@@ -86,8 +106,11 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		TLSCertFile:      os.Getenv("WEBOPS_TLS_CERT"),
 		TLSKeyFile:       os.Getenv("WEBOPS_TLS_KEY"),
 		AllowedOrigins:   allowedOrigins,
+		TrustedProxies:   trustedProxies,
+		WebAuthnRPID:     strings.TrimSpace(os.Getenv("WEBOPS_RP_ID")),
 		MasterKey:        masterKey,
 		JWTSecret:        jwtSecret,
+		JWTTTL:           jwtTTL,
 		MonitorInterval:  10 * time.Second,
 		MetricRetention:  24 * time.Hour,
 		UploadStagingDir: stagingDir,

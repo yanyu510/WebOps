@@ -56,8 +56,32 @@ CREATE TABLE IF NOT EXISTS users (
 	username TEXT NOT NULL UNIQUE,
 	password_hash TEXT NOT NULL,
 	role TEXT NOT NULL DEFAULT 'admin',
+	token_version INTEGER NOT NULL DEFAULT 1,
+	totp_enabled INTEGER NOT NULL DEFAULT 0,
+	totp_secret_enc TEXT NOT NULL DEFAULT '',
+	totp_recovery_hashes_json TEXT NOT NULL DEFAULT '[]',
+	totp_last_step INTEGER NOT NULL DEFAULT 0,
+	passkey_only INTEGER NOT NULL DEFAULT 0,
 	created_at DATETIME NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS user_passkeys (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	credential_id TEXT NOT NULL UNIQUE,
+	public_key_der TEXT NOT NULL,
+	alg INTEGER NOT NULL DEFAULT -7,
+	aaguid TEXT NOT NULL DEFAULT '',
+	sign_count INTEGER NOT NULL DEFAULT 0,
+	transports_json TEXT NOT NULL DEFAULT '[]',
+	backup_eligible INTEGER NOT NULL DEFAULT 0,
+	backup_state INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL,
+	last_used_at DATETIME,
+	FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_user_passkeys_user ON user_passkeys(user_id);
 
 CREATE TABLE IF NOT EXISTS clusters (
 	id TEXT PRIMARY KEY,
@@ -329,6 +353,12 @@ CREATE INDEX IF NOT EXISTS idx_mw_saved_conn ON mw_saved_queries(connection_id, 
 	_, _ = s.db.Exec(`ALTER TABLE transfer_jobs ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 8`)
 	_, _ = s.db.Exec(`ALTER TABLE transfer_jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE transfer_host_results ADD COLUMN via_relay TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN totp_secret_enc TEXT NOT NULL DEFAULT ''`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN totp_recovery_hashes_json TEXT NOT NULL DEFAULT '[]'`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE users ADD COLUMN passkey_only INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 

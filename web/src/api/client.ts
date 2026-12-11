@@ -14,11 +14,25 @@ export function setToken(token: string | null) {
   }
 }
 
-export function buildWsUrl(path: string): string {
+export async function requestOneTimeTicket(path: string): Promise<string> {
+  const res = await apiRequest<{ ticket: string; expiresIn: number }>('/api/auth/ticket', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+  return res.ticket;
+}
+
+export async function buildWsUrl(path: string): Promise<string> {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const token = getToken() || '';
+  const ticket = await requestOneTimeTicket(path);
   const sep = path.includes('?') ? '&' : '?';
-  return `${proto}//${window.location.host}${path}${sep}token=${encodeURIComponent(token)}`;
+  return `${proto}//${window.location.host}${path}${sep}ticket=${encodeURIComponent(ticket)}`;
+}
+
+export async function buildDownloadUrl(path: string): Promise<string> {
+  const ticket = await requestOneTimeTicket(path);
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}ticket=${encodeURIComponent(ticket)}`;
 }
 
 export async function apiRequest<T = any>(

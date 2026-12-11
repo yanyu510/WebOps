@@ -42,7 +42,7 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 	router := srv.Router()
 
 	// Initialize admin user
-	initBody := `{"username":"admin","password":"password123","defaultCluster":"default","generateDefaultKey":false}`
+	initBody := `{"username":"admin","password":"Str0ngPass!99","defaultCluster":"default","generateDefaultKey":false}`
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/setup/init", strings.NewReader(initBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -238,7 +238,7 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 
 	// Verify operator role is forbidden from execMode="local" connections and local discovery
 	w = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(`{"username":"op1","password":"password123","role":"operator"}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(`{"username":"op1","password":"Str0ngPass!99","role":"operator"}`))
 	req.Header.Set("Authorization", authHdr)
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(w, req)
@@ -247,7 +247,7 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 	}
 
 	w = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"op1","password":"password123"}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"op1","password":"Str0ngPass!99"}`))
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {

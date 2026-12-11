@@ -27,7 +27,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api, getToken } from '../api/client';
+import { api, buildDownloadUrl } from '../api/client';
 import { useI18n } from '../i18n';
 import { confirmDialog, toast } from '../stores/feedbackStore';
 import type { AIChatMessage, AIConfig, AIStatus, FileEntry, TerminalHistoryItem } from '../types';
@@ -339,12 +339,16 @@ export const TerminalAssistantPanel: React.FC<Props> = ({
     if (!activeHostId) return;
     const downloadUrl = `/api/files/${activeHostId}/download?path=${encodeURIComponent(entry.path)}`;
     if (!entry.isDir && entry.size > 100 * 1024 * 1024) {
-      const a = document.createElement('a');
-      a.href = `${downloadUrl}&token=${encodeURIComponent(getToken() || '')}`;
-      a.download = entry.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      try {
+        const a = document.createElement('a');
+        a.href = await buildDownloadUrl(downloadUrl);
+        a.download = entry.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch (err: any) {
+        setFilesErr(`${L('下载失败', 'Download failed')}: ${err.message}`);
+      }
       return;
     }
     setDownloadingFilePath(entry.path);

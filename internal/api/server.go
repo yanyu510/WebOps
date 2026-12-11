@@ -95,6 +95,10 @@ type Server struct {
 	taskHub      *sshmgr.TaskHub
 	transferHub  *sshmgr.TransferHub
 	loginLimiter *loginRateLimiter
+	tokenVers    *tokenVersionCache
+	tickets      *oneTimeTicketStore
+	mfaState     *mfaStateStore
+	webauthn     *webauthnStateStore
 	upgrader     websocket.Upgrader
 }
 
@@ -117,6 +121,10 @@ func NewServer(
 		taskHub:      sshmgr.NewTaskHub(),
 		transferHub:  sshmgr.NewTransferHub(),
 		loginLimiter: newLoginRateLimiter(5*time.Minute, 10),
+		tokenVers:    newTokenVersionCache(5 * time.Second),
+		tickets:      newOneTimeTicketStore(30 * time.Second),
+		mfaState:     newMFAStateStore(),
+		webauthn:     newWebAuthnStateStore(),
 	}
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  8192,
@@ -160,10 +168,17 @@ func (s *Server) Router() *gin.Engine {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	r := gin.New()
+	if len(s.cfg.TrustedProxies) > 0 {
+		_ = r.SetTrustedProxies(s.cfg.TrustedProxies)
+	} else {
+		// Do not trust spoofable X-Forwarded-For headers unless explicitly configured
+		_ = r.SetTrustedProxies(nil)
+	}
 	r.Use(gin.Recovery())
-	r.Use(securityHeadersMiddleware())
+	r.Use(s.securityHeadersMiddleware())
 	r.Use(s.corsMiddleware())
 	r.Use(localeMiddleware())
+	r.Use(apiBodyLimitMiddleware(4 << 20)) // 4 MiB default cap on non-upload API payloads
 	// Allow large file uploads (streamed to disk)
 	r.MaxMultipartMemory = 32 << 20 // 32MB in memory, rest spills to temp files
 
@@ -175,6 +190,9 @@ func (s *Server) Router() *gin.Engine {
 		api.GET("/setup/status", s.handleSetupStatus)
 		api.POST("/setup/init", s.handleSetupInit)
 		api.POST("/auth/login", s.handleLogin)
+		api.POST("/auth/login/2fa", s.handleLogin2FA)
+		api.POST("/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
+		api.POST("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
 
 		authed := api.Group("")
 		authed.Use(s.authMiddleware())
@@ -188,8 +206,21 @@ func (s *Server) Router() *gin.Engine {
 			// Auth & Users
 			authed.GET("/auth/me", s.handleMe)
 			authed.POST("/auth/password", s.handleChangePassword)
+			authed.POST("/auth/logout-all", s.handleLogoutAll)
+			authed.POST("/auth/ticket", s.handleIssueTicket)
+			authed.POST("/auth/2fa/setup", s.handle2FASetup)
+			authed.POST("/auth/2fa/enable", s.handle2FAEnable)
+			authed.POST("/auth/2fa/disable", s.handle2FADisable)
+			authed.POST("/auth/2fa/regenerate-recovery", s.handle2FARegenerateRecovery)
+			authed.GET("/auth/passkeys", s.handleListPasskeys)
+			authed.PUT("/auth/passkeys/policy", s.handleUpdatePasskeyPolicy)
+			authed.POST("/auth/passkeys/register/begin", s.handlePasskeyRegisterBegin)
+			authed.POST("/auth/passkeys/register/finish", s.handlePasskeyRegisterFinish)
+			authed.PATCH("/auth/passkeys/:id", s.handleRenamePasskey)
+			authed.DELETE("/auth/passkeys/:id", s.handleDeletePasskey)
 			authed.GET("/users", s.handleListUsers)
 			adminOnly.POST("/users", s.handleCreateUser)
+			adminOnly.POST("/users/:id/reset-2fa", s.handleAdminResetUser2FA)
 
 			// Clusters (read for all authed; write for operator/admin)
 			authed.GET("/clusters", s.handleListClusters)
@@ -383,11 +414,39 @@ func (s *Server) Router() *gin.Engine {
 	return r
 }
 
-func securityHeadersMiddleware() gin.HandlerFunc {
+func (s *Server) securityHeadersMiddleware() gin.HandlerFunc {
+	const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	enableHSTS := s.cfg != nil && s.cfg.TLSEnabled && s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != ""
 	return func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Referrer-Policy", "no-referrer")
+		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		c.Header("Content-Security-Policy", csp)
+		if enableHSTS {
+			c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+			c.Header("Cache-Control", "no-store")
+			c.Header("Pragma", "no-cache")
+		}
+		c.Next()
+	}
+}
+
+func apiBodyLimitMiddleware(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p := c.Request.URL.Path
+		if c.Request.Body != nil && strings.HasPrefix(p, "/api/") {
+			// Exempt streaming file upload, chunk transfer, file write, and data import endpoints
+			isUpload := strings.HasSuffix(p, "/upload") ||
+				strings.HasSuffix(p, "/chunk") ||
+				strings.HasSuffix(p, "/import") ||
+				strings.HasSuffix(p, "/write")
+			if !isUpload {
+				c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+			}
+		}
 		c.Next()
 	}
 }
@@ -454,24 +513,50 @@ func requireRole(allowed ...string) gin.HandlerFunc {
 }
 
 type authClaims struct {
-	UserID   string `json:"uid"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
+	UserID       string `json:"uid"`
+	Username     string `json:"username"`
+	Role         string `json:"role"`
+	TokenVersion int    `json:"ver"`
 	jwt.RegisteredClaims
 }
 
 func (s *Server) signToken(u *model.User) (string, error) {
+	ttl := s.cfg.JWTTTL
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	ver := u.TokenVersion
+	if ver < 1 {
+		ver = 1
+	}
 	claims := authClaims{
-		UserID:   u.ID,
-		Username: u.Username,
-		Role:     u.Role,
+		UserID:       u.ID,
+		Username:     u.Username,
+		Role:         u.Role,
+		TokenVersion: ver,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(72 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(s.cfg.JWTSecret)
+}
+
+func (s *Server) currentTokenVersion(userID string) (int, error) {
+	if s.tokenVers != nil {
+		if v, ok := s.tokenVers.Get(userID); ok {
+			return v, nil
+		}
+	}
+	v, err := s.store.GetUserTokenVersion(userID)
+	if err != nil {
+		return 0, err
+	}
+	if s.tokenVers != nil {
+		s.tokenVers.Set(userID, v)
+	}
+	return v, nil
 }
 
 func (s *Server) authMiddleware() gin.HandlerFunc {
@@ -481,32 +566,57 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 			rawToken = strings.TrimSpace(authHeader[7:])
 		}
-		if rawToken == "" {
-			rawToken = c.Query("token")
-		}
-		if rawToken == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.missing_token")})
+
+		// Primary path: Authorization: Bearer <jwt>
+		if rawToken != "" {
+			claims := &authClaims{}
+			tok, err := jwt.ParseWithClaims(
+				rawToken,
+				claims,
+				func(token *jwt.Token) (any, error) {
+					return s.cfg.JWTSecret, nil
+				},
+				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+			)
+			if err != nil || !tok.Valid {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+				return
+			}
+			curVer, err := s.currentTokenVersion(claims.UserID)
+			if err != nil || claims.TokenVersion != curVer {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+				return
+			}
+
+			c.Set("userId", claims.UserID)
+			c.Set("username", claims.Username)
+			c.Set("role", claims.Role)
+			c.Set("tokenVersion", curVer)
+			c.Next()
 			return
 		}
 
-		claims := &authClaims{}
-		tok, err := jwt.ParseWithClaims(
-			rawToken,
-			claims,
-			func(token *jwt.Token) (any, error) {
-				return s.cfg.JWTSecret, nil
-			},
-			jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		)
-		if err != nil || !tok.Valid {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+		// Secondary path: short-lived single-use ?ticket= strictly for WS and GET download endpoints
+		if ticket := strings.TrimSpace(c.Query("ticket")); ticket != "" && c.Request.Method == http.MethodGet && isTicketEligiblePath(c.Request.URL.Path) {
+			entry, ok := s.tickets.Consume(ticket, c.Request.URL.Path)
+			if !ok {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+				return
+			}
+			curVer, err := s.currentTokenVersion(entry.UserID)
+			if err != nil || entry.TokenVersion != curVer {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+				return
+			}
+			c.Set("userId", entry.UserID)
+			c.Set("username", entry.Username)
+			c.Set("role", entry.Role)
+			c.Set("tokenVersion", curVer)
+			c.Next()
 			return
 		}
 
-		c.Set("userId", claims.UserID)
-		c.Set("username", claims.Username)
-		c.Set("role", claims.Role)
-		c.Next()
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.missing_token")})
 	}
 }
 

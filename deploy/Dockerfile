@@ -7,7 +7,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build Go Single Binary with Embedded Frontend
-FROM golang:1.24-alpine AS go-builder
+FROM golang:1.27.5-alpine AS go-builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

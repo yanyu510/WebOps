@@ -114,7 +114,7 @@ graph TB
 
 ### 1. Build and Run Locally
 
-Requirements: **Go 1.24+** and **Node.js 20+**.
+Requirements: **Go 1.27.5+** and **Node.js 20+**.
 
 ```bash
 make build

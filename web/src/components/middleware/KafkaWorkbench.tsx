@@ -368,7 +368,7 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     }
   };
 
-  const startLiveTail = () => {
+  const startLiveTail = async () => {
     if (!msgTopic) {
       toast.warning(L('请选择 Topic', 'Select a topic'));
       return;
@@ -377,27 +377,33 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     setMessages([]);
     setTailActive(true);
     setTailPaused(false);
-    const ws = new WebSocket(
-      buildWsUrl(`/api/ws/mw/kafka/${conn.id}/tail?topic=${encodeURIComponent(msgTopic)}&partition=${msgPartition}`)
-    );
-    tailWsRef.current = ws;
-    ws.onmessage = (ev) => {
-      if (tailPausedRef.current) return;
-      try {
-        const parsed = JSON.parse(ev.data);
-        if (parsed.type === 'message' && parsed.data) {
-          setMessages((prev) => [parsed.data, ...prev].slice(0, 500));
-        } else if (parsed.type === 'error') {
-          toast.error(parsed.error);
-          stopLiveTail();
+    try {
+      const wsUrl = await buildWsUrl(
+        `/api/ws/mw/kafka/${conn.id}/tail?topic=${encodeURIComponent(msgTopic)}&partition=${msgPartition}`
+      );
+      const ws = new WebSocket(wsUrl);
+      tailWsRef.current = ws;
+      ws.onmessage = (ev) => {
+        if (tailPausedRef.current) return;
+        try {
+          const parsed = JSON.parse(ev.data);
+          if (parsed.type === 'message' && parsed.data) {
+            setMessages((prev) => [parsed.data, ...prev].slice(0, 500));
+          } else if (parsed.type === 'error') {
+            toast.error(parsed.error);
+            stopLiveTail();
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-    };
-    ws.onclose = () => {
+      };
+      ws.onclose = () => {
+        setTailActive(false);
+      };
+    } catch (err: any) {
       setTailActive(false);
-    };
+      toast.error(err.message);
+    }
   };
 
   const handleProduce = async () => {

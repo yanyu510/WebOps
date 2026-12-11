@@ -52,7 +52,7 @@ func (v *Vault) Decrypt(encoded string) (string, error) {
 		return "", fmt.Errorf("decode base64: %w", err)
 	}
 	nonceSize := v.aead.NonceSize()
-	if len(raw) < nonceSize {
+	if len(raw) < nonceSize+v.aead.Overhead() {
 		return "", errors.New("ciphertext too short")
 	}
 	nonce, ciphertext := raw[:nonceSize], raw[nonceSize:]
@@ -63,8 +63,13 @@ func (v *Vault) Decrypt(encoded string) (string, error) {
 	return string(plain), nil
 }
 
+const PasswordBcryptCost = 12
+
 func HashPassword(password string) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if len(password) > MaxPasswordBytes {
+		return "", errors.New("password exceeds maximum 72-byte bcrypt limit")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), PasswordBcryptCost)
 	if err != nil {
 		return "", err
 	}

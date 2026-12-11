@@ -26,27 +26,35 @@ const MonitorStreamBridge: React.FC = () => {
     let reconnectTimer: number | null = null;
     let stopped = false;
 
-    const connect = () => {
+    const connect = async () => {
       if (stopped) return;
-      ws = new WebSocket(buildWsUrl('/api/ws/monitor'));
-      ws.onmessage = (ev) => {
-        try {
-          const data = JSON.parse(ev.data);
-          if (data && Array.isArray(data.hosts)) {
-            setOverview(data);
+      try {
+        const wsUrl = await buildWsUrl('/api/ws/monitor');
+        if (stopped) return;
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (ev) => {
+          try {
+            const data = JSON.parse(ev.data);
+            if (data && Array.isArray(data.hosts)) {
+              setOverview(data);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-      };
-      ws.onclose = () => {
+        };
+        ws.onclose = () => {
+          if (!stopped) {
+            reconnectTimer = window.setTimeout(() => void connect(), 4000);
+          }
+        };
+      } catch {
         if (!stopped) {
-          reconnectTimer = window.setTimeout(connect, 4000);
+          reconnectTimer = window.setTimeout(() => void connect(), 5000);
         }
-      };
+      }
     };
 
-    connect();
+    void connect();
     return () => {
       stopped = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
