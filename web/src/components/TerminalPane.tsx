@@ -236,7 +236,8 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       fitRef.current = fitAddon;
 
       setStatus('connecting');
-      const wsUrl = buildWsUrl(`/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}`);
+      const mwParam = pane.mwConnId ? `&mwConnId=${encodeURIComponent(pane.mwConnId)}` : '';
+      const wsUrl = buildWsUrl(`/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}${mwParam}`);
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;

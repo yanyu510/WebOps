@@ -571,4 +571,313 @@ export interface ConnectivityMatrixResult {
   cells: ConnectivityCell[];
 }
 
+// ---------- Middleware & Database Studio ----------
+
+export type MWCategory = 'database' | 'redis' | 'kafka';
+export type MWEngine = 'mysql' | 'starrocks' | 'postgres' | 'sqlite' | 'clickhouse' | 'redis' | 'kafka';
+export type MWExecMode = 'host' | 'docker' | 'podman' | 'local';
+
+export interface MiddlewareConnection {
+  id: string;
+  name: string;
+  category: MWCategory;
+  engine: MWEngine;
+  hostId: string;
+  hostName?: string;
+  execMode: MWExecMode;
+  containerName?: string;
+  cliPath?: string;
+  cliCandidates: string[];
+  targetHost: string;
+  targetPort: number;
+  databaseName?: string;
+  username?: string;
+  hasPassword: boolean;
+  optionsJson?: string;
+  hasExtraSecret: boolean;
+  readOnly: boolean;
+  tags: string[];
+  lastStatus: 'unknown' | 'ok' | 'error' | string;
+  lastVersion?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MWContainerPort {
+  hostIp?: string;
+  hostPort?: number;
+  containerPort: number;
+  protocol?: string;
+}
+
+export type MWDiscoveryMatchMode = 'any' | 'cli' | 'keyword' | 'port';
+
+export interface MWDiscoveryRule {
+  engine: MWEngine;
+  category: MWCategory;
+  enabled: boolean;
+  matchMode: MWDiscoveryMatchMode;
+  binaries: string[];
+  searchDirs: string[];
+  keywords: string[];
+  ports: number[];
+  defaultPort: number;
+}
+
+export interface MWDiscoveryConfig {
+  scanHost: boolean;
+  scanContainers: boolean;
+  maxContainers: number;
+  rules: MWDiscoveryRule[];
+}
+
+export interface MWDiscoveredCLI {
+  engine: MWEngine;
+  category: MWCategory;
+  execMode: MWExecMode;
+  containerName?: string;
+  containerImage?: string;
+  containerPorts?: MWContainerPort[];
+  path: string;
+  version?: string;
+  portHint?: number;
+  kcatPath?: string;
+  matchedBy?: string[];
+}
+
+export interface MWDiscoveryResult {
+  hostId: string;
+  hostName: string;
+  execMode: MWExecMode;
+  dockerAvailable: boolean;
+  podmanAvailable: boolean;
+  listeningPorts: number[];
+  items: MWDiscoveredCLI[];
+  discoveredAt?: string;
+  cached?: boolean;
+}
+
+export interface MWTestResult {
+  success: boolean;
+  version?: string;
+  latencyMs: number;
+  detail?: string;
+  error?: string;
+}
+
+export interface MWQueryHistory {
+  id: number;
+  connectionId: string;
+  category: string;
+  databaseName?: string;
+  queryText: string;
+  durationMs: number;
+  rowCount: number;
+  status: string;
+  error?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface MWSavedQuery {
+  id: string;
+  connectionId: string;
+  name: string;
+  category: string;
+  databaseName?: string;
+  queryText: string;
+  description?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SQLTableInfo {
+  name: string;
+  type: string;
+  engine?: string;
+  rows: number;
+  sizeBytes: number;
+  comment?: string;
+}
+
+export interface SQLColumnMeta {
+  name: string;
+  type: string;
+  nullable: boolean;
+  key?: string;
+  default?: string;
+  extra?: string;
+  comment?: string;
+}
+
+export interface SQLIndexMeta {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  type?: string;
+}
+
+export interface SQLTableDetail {
+  database: string;
+  table: string;
+  columns: SQLColumnMeta[];
+  indexes: SQLIndexMeta[];
+  ddl: string;
+}
+
+export interface SQLQueryResult {
+  columns: string[];
+  rows: any[][];
+  rowCount: number;
+  truncated: boolean;
+  hasMore: boolean;
+  affectedRows: number;
+  durationMs: number;
+  message?: string;
+  page: number;
+  pageSize: number;
+}
+
+export interface SQLImportResult {
+  success: boolean;
+  insertedRows: number;
+  failedRows: number;
+  durationMs: number;
+  message?: string;
+  errors?: string[];
+}
+
+export interface RedisKeyItem {
+  key: string;
+  type: string;
+  ttl: number;
+  length: number;
+}
+
+export interface RedisScanResult {
+  cursor: string;
+  keys: RedisKeyItem[];
+  done: boolean;
+  db: number;
+}
+
+export interface RedisKeyDetail {
+  key: string;
+  type: string;
+  ttl: number;
+  length: number;
+  value: any;
+}
+
+export interface RedisInfoSummary {
+  version: string;
+  mode: string;
+  uptimeSec: number;
+  connectedClients: number;
+  usedMemoryHuman: string;
+  usedMemoryBytes: number;
+  hitRate: number;
+  totalKeys: number;
+  keyspace: Record<string, string>;
+  sections: Record<string, Record<string, string>>;
+  slowlog: { id: number; timestamp: number; durationUs: number; command: string }[];
+}
+
+export interface KafkaBrokerInfo {
+  id: string;
+  endpoint: string;
+  rack?: string;
+  version?: string;
+  isController?: boolean;
+}
+
+export interface KafkaClusterInfo {
+  brokers: KafkaBrokerInfo[];
+  clusterId?: string;
+  mode?: string;
+  hasKcat: boolean;
+  binDir?: string;
+}
+
+export interface KafkaTopicSummary {
+  name: string;
+  partitions: number;
+  replicationFactor: number;
+  internal: boolean;
+  approxMessages: number;
+}
+
+export interface KafkaPartitionInfo {
+  partition: number;
+  leader: number;
+  replicas: number[];
+  isr: number[];
+  earliestOffset: number;
+  latestOffset: number;
+  messages: number;
+}
+
+export interface KafkaTopicDetail {
+  name: string;
+  partitions: KafkaPartitionInfo[];
+  configs: Record<string, string>;
+  totalMessages: number;
+}
+
+export interface KafkaGroupSummary {
+  groupId: string;
+  state?: string;
+  members: number;
+  topics: string[];
+  totalLag: number;
+}
+
+export interface KafkaGroupOffsetRow {
+  group: string;
+  topic: string;
+  partition: number;
+  currentOffset: number;
+  logEndOffset: number;
+  lag: number;
+  consumerId?: string;
+  host?: string;
+  clientId?: string;
+}
+
+export interface KafkaOffsetResetResult {
+  group: string;
+  topic: string;
+  executed: boolean;
+  rows: { topic: string; partition: number; newOffset: number }[];
+  rawOutput?: string;
+}
+
+export interface KafkaMessage {
+  topic: string;
+  partition: number;
+  offset: number;
+  timestamp?: string;
+  key?: string;
+  value: string;
+  headers?: Record<string, string>;
+}
+
+export interface KafkaBenchResult {
+  mode: string;
+  topic: string;
+  records: number;
+  recordsPerSec: number;
+  mbPerSec: number;
+  avgLatencyMs: number;
+  maxLatencyMs: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  durationMs: number;
+  rawSummary?: string;
+}
+
+
 

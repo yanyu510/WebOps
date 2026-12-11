@@ -514,4 +514,322 @@ type ConnectivityMatrixResult struct {
 	Cells []ConnectivityCell `json:"cells"`
 }
 
+// ---------- Middleware & Database Studio (SSH-CLI Orchestration) ----------
+
+type MiddlewareConnection struct {
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	Category       string    `json:"category"` // database, redis, kafka
+	Engine         string    `json:"engine"`   // mysql, starrocks, postgres, sqlite, clickhouse, redis, kafka
+	HostID         string    `json:"hostId"`   // managed host ID (empty when execMode == "local")
+	HostName       string    `json:"hostName,omitempty"`
+	ExecMode       string    `json:"execMode"`                // host, docker, podman, local
+	ContainerName  string    `json:"containerName,omitempty"` // container name/ID for docker/podman
+	CLIPath        string    `json:"cliPath,omitempty"`       // active CLI binary path or Kafka bin directory
+	CLICandidates  []string  `json:"cliCandidates"`           // discovered or user-added paths for quick switching
+	TargetHost     string    `json:"targetHost"`              // target host or Kafka bootstrap servers
+	TargetPort     int       `json:"targetPort"`
+	DatabaseName   string    `json:"databaseName,omitempty"` // default DB / SQLite path / Redis DB index
+	Username       string    `json:"username,omitempty"`
+	PasswordEnc    string    `json:"-"`
+	HasPassword    bool      `json:"hasPassword"`
+	OptionsJSON    string    `json:"optionsJson,omitempty"`
+	ExtraSecretEnc string    `json:"-"`
+	HasExtraSecret bool      `json:"hasExtraSecret"`
+	ReadOnly       bool      `json:"readOnly"`
+	Tags           []string  `json:"tags"`
+	LastStatus     string    `json:"lastStatus"` // unknown, ok, error
+	LastVersion    string    `json:"lastVersion,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
+type MWQueryHistory struct {
+	ID           int64     `json:"id"`
+	ConnectionID string    `json:"connectionId"`
+	Category     string    `json:"category"`
+	DatabaseName string    `json:"databaseName,omitempty"`
+	QueryText    string    `json:"queryText"`
+	DurationMs   int64     `json:"durationMs"`
+	RowCount     int       `json:"rowCount"`
+	Status       string    `json:"status"` // success, error
+	Error        string    `json:"error,omitempty"`
+	CreatedBy    string    `json:"createdBy"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+type MWSavedQuery struct {
+	ID           string    `json:"id"`
+	ConnectionID string    `json:"connectionId"`
+	Name         string    `json:"name"`
+	Category     string    `json:"category"`
+	DatabaseName string    `json:"databaseName,omitempty"`
+	QueryText    string    `json:"queryText"`
+	Description  string    `json:"description,omitempty"`
+	CreatedBy    string    `json:"createdBy"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+type MWContainerPort struct {
+	HostIP        string `json:"hostIp,omitempty"`
+	HostPort      int    `json:"hostPort,omitempty"`
+	ContainerPort int    `json:"containerPort"`
+	Protocol      string `json:"protocol,omitempty"` // tcp, udp
+}
+
+type MWDiscoveryRule struct {
+	Engine      string   `json:"engine"`      // mysql, starrocks, postgres, sqlite, clickhouse, redis, kafka
+	Category    string   `json:"category"`    // database, redis, kafka
+	Enabled     bool     `json:"enabled"`     // whether to probe this engine
+	MatchMode   string   `json:"matchMode"`   // any, cli, keyword, port
+	Binaries    []string `json:"binaries"`    // executable names (e.g. mysql, mariadb)
+	SearchDirs  []string `json:"searchDirs"`  // extra directories to search
+	Keywords    []string `json:"keywords"`    // container name / image name keywords
+	Ports       []int    `json:"ports"`       // ports to match (host listening or container internal/external)
+	DefaultPort int      `json:"defaultPort"` // default port hint
+}
+
+type MWDiscoveryConfig struct {
+	ScanHost       bool              `json:"scanHost"`
+	ScanContainers bool              `json:"scanContainers"`
+	MaxContainers  int               `json:"maxContainers"`
+	Rules          []MWDiscoveryRule `json:"rules"`
+}
+
+type MWDiscoveredCLI struct {
+	Engine         string            `json:"engine"`   // mysql, starrocks, postgres, sqlite, clickhouse, redis, kafka
+	Category       string            `json:"category"` // database, redis, kafka
+	ExecMode       string            `json:"execMode"` // host, docker, podman, local
+	ContainerName  string            `json:"containerName,omitempty"`
+	ContainerImage string            `json:"containerImage,omitempty"`
+	ContainerPorts []MWContainerPort `json:"containerPorts,omitempty"`
+	Path           string            `json:"path"`
+	Version        string            `json:"version,omitempty"`
+	PortHint       int               `json:"portHint,omitempty"`
+	KcatPath       string            `json:"kcatPath,omitempty"`
+	MatchedBy      []string          `json:"matchedBy,omitempty"` // transparent match reasons: cli:..., keyword:..., port:...
+}
+
+type MWDiscoveryResult struct {
+	HostID          string            `json:"hostId"`
+	HostName        string            `json:"hostName"`
+	ExecMode        string            `json:"execMode"`
+	DockerAvailable bool              `json:"dockerAvailable"`
+	PodmanAvailable bool              `json:"podmanAvailable"`
+	ListeningPorts  []int             `json:"listeningPorts"`
+	Items           []MWDiscoveredCLI `json:"items"`
+	DiscoveredAt    string            `json:"discoveredAt,omitempty"`
+	Cached          bool              `json:"cached,omitempty"`
+}
+
+type MWTestResult struct {
+	Success   bool   `json:"success"`
+	Version   string `json:"version,omitempty"`
+	LatencyMs int64  `json:"latencyMs"`
+	Detail    string `json:"detail,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type SQLColumnMeta struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Nullable bool   `json:"nullable"`
+	Key      string `json:"key,omitempty"`
+	Default  string `json:"default,omitempty"`
+	Extra    string `json:"extra,omitempty"`
+	Comment  string `json:"comment,omitempty"`
+}
+
+type SQLIndexMeta struct {
+	Name    string   `json:"name"`
+	Columns []string `json:"columns"`
+	Unique  bool     `json:"unique"`
+	Type    string   `json:"type,omitempty"`
+}
+
+type SQLTableInfo struct {
+	Name      string `json:"name"`
+	Type      string `json:"type"` // TABLE, VIEW, MATERIALIZED VIEW
+	Engine    string `json:"engine,omitempty"`
+	Rows      int64  `json:"rows"`
+	SizeBytes int64  `json:"sizeBytes"`
+	Comment   string `json:"comment,omitempty"`
+}
+
+type SQLTableDetail struct {
+	Database string          `json:"database"`
+	Table    string          `json:"table"`
+	Columns  []SQLColumnMeta `json:"columns"`
+	Indexes  []SQLIndexMeta  `json:"indexes"`
+	DDL      string          `json:"ddl"`
+}
+
+type SQLQueryResult struct {
+	Columns      []string `json:"columns"`
+	Rows         [][]any  `json:"rows"`
+	RowCount     int      `json:"rowCount"`
+	Truncated    bool     `json:"truncated"`
+	HasMore      bool     `json:"hasMore"`
+	AffectedRows int64    `json:"affectedRows"`
+	DurationMs   int64    `json:"durationMs"`
+	Message      string   `json:"message,omitempty"`
+	Page         int      `json:"page"`
+	PageSize     int      `json:"pageSize"`
+}
+
+type SQLImportResult struct {
+	Success      bool     `json:"success"`
+	InsertedRows int64    `json:"insertedRows"`
+	FailedRows   int64    `json:"failedRows"`
+	DurationMs   int64    `json:"durationMs"`
+	Message      string   `json:"message,omitempty"`
+	Errors       []string `json:"errors,omitempty"`
+}
+
+type RedisKeyItem struct {
+	Key    string `json:"key"`
+	Type   string `json:"type"`
+	TTL    int64  `json:"ttl"`
+	Length int64  `json:"length"`
+}
+
+type RedisScanResult struct {
+	Cursor string         `json:"cursor"`
+	Keys   []RedisKeyItem `json:"keys"`
+	Done   bool           `json:"done"`
+	DB     int            `json:"db"`
+}
+
+type RedisKeyDetail struct {
+	Key    string `json:"key"`
+	Type   string `json:"type"`
+	TTL    int64  `json:"ttl"`
+	Length int64  `json:"length"`
+	Value  any    `json:"value"`
+}
+
+type RedisSlowlogItem struct {
+	ID         int64  `json:"id"`
+	Timestamp  int64  `json:"timestamp"`
+	DurationUs int64  `json:"durationUs"`
+	Command    string `json:"command"`
+}
+
+type RedisInfoSummary struct {
+	Version          string                       `json:"version"`
+	Mode             string                       `json:"mode"`
+	UptimeSec        int64                        `json:"uptimeSec"`
+	ConnectedClients int64                        `json:"connectedClients"`
+	UsedMemoryHuman  string                       `json:"usedMemoryHuman"`
+	UsedMemoryBytes  int64                        `json:"usedMemoryBytes"`
+	HitRate          float64                      `json:"hitRate"`
+	TotalKeys        int64                        `json:"totalKeys"`
+	Keyspace         map[string]string            `json:"keyspace"`
+	Sections         map[string]map[string]string `json:"sections"`
+	Slowlog          []RedisSlowlogItem           `json:"slowlog"`
+}
+
+type KafkaBrokerInfo struct {
+	ID           string `json:"id"`
+	Endpoint     string `json:"endpoint"`
+	Rack         string `json:"rack,omitempty"`
+	Version      string `json:"version,omitempty"`
+	IsController bool   `json:"isController,omitempty"`
+}
+
+type KafkaClusterInfo struct {
+	Brokers   []KafkaBrokerInfo `json:"brokers"`
+	ClusterID string            `json:"clusterId,omitempty"`
+	Mode      string            `json:"mode,omitempty"`
+	HasKcat   bool              `json:"hasKcat"`
+	BinDir    string            `json:"binDir,omitempty"`
+}
+
+type KafkaTopicSummary struct {
+	Name              string `json:"name"`
+	Partitions        int    `json:"partitions"`
+	ReplicationFactor int    `json:"replicationFactor"`
+	Internal          bool   `json:"internal"`
+	ApproxMessages    int64  `json:"approxMessages"`
+}
+
+type KafkaPartitionInfo struct {
+	Partition      int   `json:"partition"`
+	Leader         int   `json:"leader"`
+	Replicas       []int `json:"replicas"`
+	ISR            []int `json:"isr"`
+	EarliestOffset int64 `json:"earliestOffset"`
+	LatestOffset   int64 `json:"latestOffset"`
+	Messages       int64 `json:"messages"`
+}
+
+type KafkaTopicDetail struct {
+	Name          string               `json:"name"`
+	Partitions    []KafkaPartitionInfo `json:"partitions"`
+	Configs       map[string]string    `json:"configs"`
+	TotalMessages int64                `json:"totalMessages"`
+}
+
+type KafkaGroupSummary struct {
+	GroupID  string   `json:"groupId"`
+	State    string   `json:"state,omitempty"`
+	Members  int      `json:"members"`
+	Topics   []string `json:"topics"`
+	TotalLag int64    `json:"totalLag"`
+}
+
+type KafkaGroupOffsetRow struct {
+	Group         string `json:"group"`
+	Topic         string `json:"topic"`
+	Partition     int    `json:"partition"`
+	CurrentOffset int64  `json:"currentOffset"`
+	LogEndOffset  int64  `json:"logEndOffset"`
+	Lag           int64  `json:"lag"`
+	ConsumerID    string `json:"consumerId,omitempty"`
+	Host          string `json:"host,omitempty"`
+	ClientID      string `json:"clientId,omitempty"`
+}
+
+type KafkaOffsetResetRow struct {
+	Topic     string `json:"topic"`
+	Partition int    `json:"partition"`
+	NewOffset int64  `json:"newOffset"`
+}
+
+type KafkaOffsetResetResult struct {
+	Group     string                `json:"group"`
+	Topic     string                `json:"topic"`
+	Executed  bool                  `json:"executed"`
+	Rows      []KafkaOffsetResetRow `json:"rows"`
+	RawOutput string                `json:"rawOutput,omitempty"`
+}
+
+type KafkaMessage struct {
+	Topic     string            `json:"topic"`
+	Partition int               `json:"partition"`
+	Offset    int64             `json:"offset"`
+	Timestamp string            `json:"timestamp,omitempty"`
+	Key       string            `json:"key,omitempty"`
+	Value     string            `json:"value"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+type KafkaBenchResult struct {
+	Mode          string  `json:"mode"` // producer, consumer
+	Topic         string  `json:"topic"`
+	Records       int64   `json:"records"`
+	RecordsPerSec float64 `json:"recordsPerSec"`
+	MBPerSec      float64 `json:"mbPerSec"`
+	AvgLatencyMs  float64 `json:"avgLatencyMs"`
+	MaxLatencyMs  float64 `json:"maxLatencyMs"`
+	P50Ms         float64 `json:"p50Ms"`
+	P95Ms         float64 `json:"p95Ms"`
+	P99Ms         float64 `json:"p99Ms"`
+	DurationMs    int64   `json:"durationMs"`
+	RawSummary    string  `json:"rawSummary,omitempty"`
+}
+
+
 

@@ -8,6 +8,7 @@ export interface TerminalPaneConfig {
   hostName: string;
   hostAddr: string;
   syncEnabled: boolean;
+  mwConnId?: string;
 }
 
 export type TerminalLayout = '1x1' | '1x2' | '2x1' | '2x2' | '2x3' | '3x3';
@@ -38,6 +39,7 @@ interface AppState {
 
   // Terminal actions
   openTerminalHosts: (hosts: Host[], enableSync?: boolean) => void;
+  openMiddlewareTerminal: (host: Host, mwConnId: string, label: string) => void;
   addTerminalPane: (host: Host) => void;
   removeTerminalPane: (paneId: string) => void;
   togglePaneSync: (paneId: string) => void;
@@ -130,6 +132,26 @@ export const useAppStore = create<AppState>((set, get) => ({
       terminalLayout: layout,
       syncMode: enableSync || newPanes.length > 1,
     });
+  },
+
+  openMiddlewareTerminal: (host, mwConnId, label) => {
+    const pane: TerminalPaneConfig = {
+      paneId: `mw-${mwConnId}-${Math.random().toString(36).slice(2, 7)}`,
+      hostId: host.id,
+      hostName: label,
+      hostAddr: `${host.host}:${host.port}`,
+      syncEnabled: false,
+      mwConnId,
+    };
+    const cur = get().terminalPanes;
+    const next = [...cur, pane];
+    let layout = get().terminalLayout;
+    if (next.length === 1) layout = '1x1';
+    else if (next.length === 2 && layout === '1x1') layout = '1x2';
+    else if (next.length > 2 && (layout === '1x1' || layout === '1x2' || layout === '2x1')) layout = '2x2';
+    else if (next.length > 4 && layout === '2x2') layout = '2x3';
+    else if (next.length > 6) layout = '3x3';
+    set({ terminalPanes: next, terminalLayout: layout, syncMode: false });
   },
 
   addTerminalPane: (host) => {

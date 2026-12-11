@@ -61,7 +61,10 @@ export async function apiRequest<T = any>(
     const msg =
       (data && typeof data === 'object' && data.error) ||
       (locale === 'en' ? `Request failed (${res.status})` : `请求失败 (${res.status})`);
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status?: number; data?: any };
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data as T;
 }
@@ -152,6 +155,16 @@ export const api = {
       method: 'PUT',
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }),
+  patch: <T = any>(url: string, body?: any) =>
+    apiRequest<T>(url, {
+      method: 'PATCH',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    }),
   del: <T = any>(url: string) => apiRequest<T>(url, { method: 'DELETE' }),
+  delete: <T = any>(url: string, body?: any) =>
+    apiRequest<T>(url, {
+      method: 'DELETE',
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    }),
   download: apiDownload,
 };

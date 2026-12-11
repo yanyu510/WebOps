@@ -113,6 +113,7 @@ export const App: React.FC = () => {
           <Route path="files" element={<FilesPage />} />
           <Route path="monitor" element={<MonitorPage />} />
           <Route path="network" element={<NetworkPage />} />
+          <Route path="middleware" element={null} />
           <Route path="tasks" element={<TasksPage />} />
           <Route path="audit" element={<AuditLogsPage />} />
         </Route>

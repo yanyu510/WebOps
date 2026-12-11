@@ -13,6 +13,7 @@ export const enUS: Record<TranslationKey, string> = {
   'nav.files': 'Files & Sync Upload',
   'nav.monitor': 'Cluster Monitor',
   'nav.network': 'Network & Firewall',
+  'nav.middleware': 'Data & Middleware',
   'nav.tasks': 'Batch Tasks & Playbooks',
   'nav.audit': 'Audit & Security',
   'nav.nodesOnline': 'Nodes Online',

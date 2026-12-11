@@ -32,6 +32,23 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 	}
 	cols, _ := strconv.Atoi(c.DefaultQuery("cols", "100"))
 	rows, _ := strconv.Atoi(c.DefaultQuery("rows", "30"))
+	mwConnID := strings.TrimSpace(c.Query("mwConnId"))
+
+	var startCmd, banner string
+	if mwConnID != "" {
+		conn, cerr := s.store.GetMiddlewareConnection(mwConnID)
+		if cerr != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "middleware connection not found"})
+			return
+		}
+		_, scmd, bnr, perr := s.mwMgr.PrepareInteractiveCLI(c.Request.Context(), conn)
+		if perr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": perr.Error()})
+			return
+		}
+		startCmd = scmd
+		banner = bnr
+	}
 
 	ws, err := s.upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -39,6 +56,11 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 	}
 	defer ws.Close()
 
+	if mwConnID != "" {
+		s.recordAudit(c, "middleware.cli.open", "middleware", fmt.Sprintf("%s (%s)", host.Name, banner), nil, "success")
+		_ = s.sshMgr.ServeTerminalCommand(c.Request.Context(), host, ws, cols, rows, startCmd, banner)
+		return
+	}
 	s.recordAudit(c, "terminal.open", "host", fmt.Sprintf("%s (%s:%d)", host.Name, host.Host, host.Port), nil, "success")
 	_ = s.sshMgr.ServeTerminal(c.Request.Context(), host, ws, cols, rows)
 }

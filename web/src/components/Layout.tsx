@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  Database,
   FolderUp,
   Globe,
   KeyRound,
@@ -27,6 +28,7 @@ import { useAppStore } from '../stores/appStore';
 import { useQuickOpsStore } from '../stores/quickOpsStore';
 import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
+import { MiddlewarePage } from '../pages/Middleware';
 import { TerminalPage } from '../pages/Terminal';
 import { GlobalQuickOpsDock } from './GlobalQuickOpsDock';
 
@@ -38,6 +40,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any
   { to: '/files', key: 'nav.files', icon: FolderUp },
   { to: '/monitor', key: 'nav.monitor', icon: Activity },
   { to: '/network', key: 'nav.network', icon: Shield },
+  { to: '/middleware', key: 'nav.middleware', icon: Database },
   { to: '/tasks', key: 'nav.tasks', icon: PlaySquare },
   { to: '/audit', key: 'nav.audit', icon: ScrollText },
 ];
@@ -67,15 +70,24 @@ export const Layout: React.FC = () => {
 
   const isTerminalRoute =
     location.pathname === '/terminal' || location.pathname.startsWith('/terminal/');
+  const isMiddlewareRoute =
+    location.pathname === '/middleware' || location.pathname.startsWith('/middleware/');
   const [terminalMounted, setTerminalMounted] = useState<boolean>(
     isTerminalRoute || terminalPanes.length > 0
   );
+  const [middlewareMounted, setMiddlewareMounted] = useState<boolean>(isMiddlewareRoute);
 
   useEffect(() => {
     if (isTerminalRoute || terminalPanes.length > 0) {
       setTerminalMounted(true);
     }
   }, [isTerminalRoute, terminalPanes.length]);
+
+  useEffect(() => {
+    if (isMiddlewareRoute) {
+      setMiddlewareMounted(true);
+    }
+  }, [isMiddlewareRoute]);
 
   useEffect(() => {
     void fetchTransfers();
@@ -455,7 +467,13 @@ export const Layout: React.FC = () => {
             <TerminalPage isActive={isTerminalRoute} />
           </div>
         )}
-        {!isTerminalRoute && <Outlet />}
+        {/* Keep /middleware mounted across route switches to preserve SQL tabs, results, Redis/Kafka state */}
+        {middlewareMounted && (
+          <div className={isMiddlewareRoute ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+            <MiddlewarePage />
+          </div>
+        )}
+        {!isTerminalRoute && !isMiddlewareRoute && <Outlet />}
       </main>
 
       {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}

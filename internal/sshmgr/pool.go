@@ -316,6 +316,11 @@ func (m *Manager) ExecOutput(ctx context.Context, host *model.Host, cmd string) 
 	return m.execOutputWithStdin(ctx, host, cmd, "")
 }
 
+// ExecOutputWithStdin runs a command on the host with the given stdin payload.
+func (m *Manager) ExecOutputWithStdin(ctx context.Context, host *model.Host, cmd string, stdinData string) (stdout string, stderr string, exitCode int, err error) {
+	return m.execOutputWithStdin(ctx, host, cmd, stdinData)
+}
+
 func (m *Manager) execOutputWithStdin(ctx context.Context, host *model.Host, cmd string, stdinData string) (stdout string, stderr string, exitCode int, err error) {
 	client, err := m.GetClient(ctx, host)
 	if err != nil {

@@ -257,6 +257,64 @@ CREATE TABLE IF NOT EXISTS firewall_snapshots (
 	FOREIGN KEY(host_id) REFERENCES hosts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_fw_snap_host_ver ON firewall_snapshots(host_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS middleware_connections (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	category TEXT NOT NULL,
+	engine TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	exec_mode TEXT NOT NULL DEFAULT 'host',
+	container_name TEXT NOT NULL DEFAULT '',
+	cli_path TEXT NOT NULL DEFAULT '',
+	cli_candidates_json TEXT NOT NULL DEFAULT '[]',
+	target_host TEXT NOT NULL DEFAULT '127.0.0.1',
+	target_port INTEGER NOT NULL DEFAULT 0,
+	database_name TEXT NOT NULL DEFAULT '',
+	username TEXT NOT NULL DEFAULT '',
+	password_enc TEXT NOT NULL DEFAULT '',
+	options_json TEXT NOT NULL DEFAULT '{}',
+	extra_secret_enc TEXT NOT NULL DEFAULT '',
+	read_only INTEGER NOT NULL DEFAULT 0,
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	last_status TEXT NOT NULL DEFAULT 'unknown',
+	last_version TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mw_conn_cat ON middleware_connections(category, engine);
+
+CREATE TABLE IF NOT EXISTS mw_query_history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	connection_id TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT 'database',
+	database_name TEXT NOT NULL DEFAULT '',
+	query_text TEXT NOT NULL,
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	row_count INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'success',
+	error TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	FOREIGN KEY(connection_id) REFERENCES middleware_connections(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_mw_hist_conn ON mw_query_history(connection_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS mw_saved_queries (
+	id TEXT PRIMARY KEY,
+	connection_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	category TEXT NOT NULL DEFAULT 'database',
+	database_name TEXT NOT NULL DEFAULT '',
+	query_text TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL,
+	FOREIGN KEY(connection_id) REFERENCES middleware_connections(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_mw_saved_conn ON mw_saved_queries(connection_id, updated_at DESC);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {

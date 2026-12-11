@@ -22,6 +22,12 @@ type TerminalClientMsg struct {
 }
 
 func (m *Manager) ServeTerminal(ctx context.Context, host *model.Host, ws *websocket.Conn, initCols, initRows int) error {
+	return m.ServeTerminalCommand(ctx, host, ws, initCols, initRows, "", "")
+}
+
+// ServeTerminalCommand opens an interactive PTY WebSocket session on the host.
+// If startCmd is empty, an interactive login shell is started; otherwise startCmd is launched directly in the PTY.
+func (m *Manager) ServeTerminalCommand(ctx context.Context, host *model.Host, ws *websocket.Conn, initCols, initRows int, startCmd string, banner string) error {
 	if initCols <= 0 {
 		initCols = 100
 	}
@@ -43,7 +49,11 @@ func (m *Manager) ServeTerminal(ctx context.Context, host *model.Host, ws *webso
 		return ws.WriteMessage(websocket.BinaryMessage, b)
 	}
 
-	_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[36m[WebOps] Connecting to %s@%s:%d...\x1b[0m\r\n", host.Username, host.Host, host.Port)))
+	if banner != "" {
+		_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[36m[WebOps] %s\x1b[0m\r\n", banner)))
+	} else {
+		_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[36m[WebOps] Connecting to %s@%s:%d...\x1b[0m\r\n", host.Username, host.Host, host.Port)))
+	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	client, err := m.GetClient(dialCtx, host)
@@ -94,9 +104,16 @@ func (m *Manager) ServeTerminal(ctx context.Context, host *model.Host, ws *webso
 		return err
 	}
 
-	if err := sess.Shell(); err != nil {
-		_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[31m[WebOps] Start shell failed: %v\x1b[0m\r\n", err)))
-		return err
+	if startCmd != "" {
+		if err := sess.Start(startCmd); err != nil {
+			_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[31m[WebOps] Start CLI session failed: %v\x1b[0m\r\n", err)))
+			return err
+		}
+	} else {
+		if err := sess.Shell(); err != nil {
+			_ = writeBinary([]byte(fmt.Sprintf("\r\n\x1b[31m[WebOps] Start shell failed: %v\x1b[0m\r\n", err)))
+			return err
+		}
 	}
 
 	done := make(chan struct{})

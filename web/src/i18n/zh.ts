@@ -11,6 +11,7 @@ export const zhCN = {
   'nav.files': '文件与多机上传',
   'nav.monitor': '多机状态监控',
   'nav.network': '网络与防火墙',
+  'nav.middleware': '数据与中间件',
   'nav.tasks': '批量执行与部署',
   'nav.audit': '审计与系统',
   'nav.nodesOnline': '节点在线',

@@ -20,6 +20,7 @@ import (
 	"webops/internal/embed"
 	"webops/internal/firewall"
 	"webops/internal/i18n"
+	"webops/internal/middleware"
 	"webops/internal/model"
 	"webops/internal/monitor"
 	"webops/internal/sshmgr"
@@ -88,6 +89,7 @@ type Server struct {
 	vault        *crypto.Vault
 	sshMgr       *sshmgr.Manager
 	fwMgr        *firewall.Manager
+	mwMgr        *middleware.Manager
 	monitor      *monitor.Scheduler
 	aiEngine     *ai.Engine
 	taskHub      *sshmgr.TaskHub
@@ -109,6 +111,7 @@ func NewServer(
 		vault:        vault,
 		sshMgr:       sshMgr,
 		fwMgr:        firewall.NewManager(store, sshMgr),
+		mwMgr:        middleware.NewManager(store, vault, sshMgr),
 		monitor:      mon,
 		aiEngine:     ai.NewEngine(store, cfg.DataDir),
 		taskHub:      sshmgr.NewTaskHub(),
@@ -292,6 +295,58 @@ func (s *Server) Router() *gin.Engine {
 			op.POST("/network/:hostId/firewall/versions/:versionId/switch", s.handleSwitchFirewallVersion)
 			op.DELETE("/network/:hostId/firewall/versions/:versionId", s.handleDeleteFirewallVersion)
 			op.POST("/network/connectivity-matrix", s.handleConnectivityMatrix)
+
+			// Middleware & Database Studio (SSH-CLI Orchestration)
+			authed.GET("/mw/discover", s.handleMWDiscover)
+			authed.GET("/mw/discovery-config", s.handleMWGetDiscoveryConfig)
+			op.PUT("/mw/discovery-config", s.handleMWUpdateDiscoveryConfig)
+			op.POST("/mw/discovery-config/reset", s.handleMWResetDiscoveryConfig)
+			authed.GET("/mw/connections", s.handleMWListConnections)
+			op.POST("/mw/connections", s.handleMWCreateConnection)
+			op.PUT("/mw/connections/:id", s.handleMWUpdateConnection)
+			op.PATCH("/mw/connections/:id/cli-path", s.handleMWPatchCLIPath)
+			op.DELETE("/mw/connections/:id", s.handleMWDeleteConnection)
+			op.POST("/mw/connections/test", s.handleMWTestAdHoc)
+			authed.POST("/mw/connections/:id/test", s.handleMWTestSaved)
+
+			authed.GET("/mw/connections/:id/history", s.handleMWListHistory)
+			op.DELETE("/mw/connections/:id/history", s.handleMWClearHistory)
+			authed.GET("/mw/connections/:id/saved-queries", s.handleMWListSavedQueries)
+			op.POST("/mw/connections/:id/saved-queries", s.handleMWSaveQuery)
+			op.DELETE("/mw/saved-queries/:queryId", s.handleMWDeleteSavedQuery)
+
+			// SQL Studio
+			authed.GET("/mw/sql/:id/databases", s.handleSQLDatabases)
+			authed.GET("/mw/sql/:id/tables", s.handleSQLTables)
+			authed.GET("/mw/sql/:id/table-detail", s.handleSQLTableDetail)
+			authed.POST("/mw/sql/:id/query", s.handleSQLQuery)
+			authed.POST("/mw/sql/:id/export", s.handleSQLExport)
+			op.POST("/mw/sql/:id/import", s.handleSQLImport)
+
+			// Redis Studio
+			authed.GET("/mw/redis/:id/scan", s.handleRedisScan)
+			authed.GET("/mw/redis/:id/key", s.handleRedisGetKey)
+			op.POST("/mw/redis/:id/key", s.handleRedisMutateKey)
+			op.DELETE("/mw/redis/:id/keys", s.handleRedisDeleteKeys)
+			authed.POST("/mw/redis/:id/command", s.handleRedisCommand)
+			authed.GET("/mw/redis/:id/info", s.handleRedisInfo)
+			authed.GET("/mw/redis/:id/export", s.handleRedisExport)
+			op.POST("/mw/redis/:id/import", s.handleRedisImport)
+
+			// Kafka Studio
+			authed.GET("/mw/kafka/:id/cluster", s.handleKafkaCluster)
+			authed.GET("/mw/kafka/:id/topics", s.handleKafkaListTopics)
+			authed.GET("/mw/kafka/:id/topics/:topic", s.handleKafkaTopicDetail)
+			op.POST("/mw/kafka/:id/topics", s.handleKafkaCreateTopic)
+			op.PUT("/mw/kafka/:id/topics/:topic", s.handleKafkaAlterTopic)
+			op.DELETE("/mw/kafka/:id/topics/:topic", s.handleKafkaDeleteTopic)
+			authed.GET("/mw/kafka/:id/groups", s.handleKafkaListGroups)
+			authed.GET("/mw/kafka/:id/groups/:group", s.handleKafkaDescribeGroup)
+			op.POST("/mw/kafka/:id/groups/:group/reset-offsets", s.handleKafkaResetOffsets)
+			authed.POST("/mw/kafka/:id/messages/query", s.handleKafkaQueryMessages)
+			op.POST("/mw/kafka/:id/messages/produce", s.handleKafkaProduceMessages)
+			op.POST("/mw/kafka/:id/benchmark", s.handleKafkaBenchmark)
+			authed.GET("/ws/mw/kafka/:id/tail", s.handleKafkaLiveTailWS)
 		}
 	}
 
