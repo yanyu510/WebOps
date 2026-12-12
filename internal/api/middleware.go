@@ -1128,6 +1128,11 @@ func (s *Server) handleKafkaLiveTailWS(c *gin.Context) {
 			}
 		}
 	}
+	if err := sc.Err(); err != nil {
+		b, _ := json.Marshal(gin.H{"type": "error", "error": err.Error()})
+		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = ws.WriteMessage(websocket.TextMessage, b)
+	}
 	if errTxt := strings.TrimSpace(stream.Stderr.String()); errTxt != "" {
 		b, _ := json.Marshal(gin.H{"type": "status", "message": errTxt})
 		_ = ws.WriteMessage(websocket.TextMessage, b)
