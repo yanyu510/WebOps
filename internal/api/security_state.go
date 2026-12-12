@@ -2,6 +2,8 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"strings"
 	"sync"
@@ -14,6 +16,67 @@ func randomHexToken(numBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func randomURLToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func hashRefreshToken(raw string) string {
+	sum := sha256.Sum256([]byte("webops-refresh:" + raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// ---- Revoked JTI blacklist (in-memory + SQLite persisted) ----
+
+type jtiBlacklist struct {
+	mu      sync.RWMutex
+	entries map[string]time.Time
+}
+
+func newJTIBlacklist(initial map[string]time.Time) *jtiBlacklist {
+	m := make(map[string]time.Time, len(initial))
+	now := time.Now().UTC()
+	for k, exp := range initial {
+		if exp.After(now) {
+			m[k] = exp
+		}
+	}
+	return &jtiBlacklist{entries: m}
+}
+
+func (b *jtiBlacklist) Revoke(jti string, expiresAt time.Time) {
+	if jti == "" {
+		return
+	}
+	now := time.Now().UTC()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.entries) > 1024 {
+		for k, exp := range b.entries {
+			if !exp.After(now) {
+				delete(b.entries, k)
+			}
+		}
+	}
+	b.entries[jti] = expiresAt.UTC()
+}
+
+func (b *jtiBlacklist) IsRevoked(jti string) bool {
+	if jti == "" {
+		return false
+	}
+	b.mu.RLock()
+	exp, ok := b.entries[jti]
+	b.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return time.Now().UTC().Before(exp)
 }
 
 // ---- Token version cache (for instant session revocation with low DB overhead) ----

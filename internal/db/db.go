@@ -83,6 +83,31 @@ CREATE TABLE IF NOT EXISTS user_passkeys (
 );
 CREATE INDEX IF NOT EXISTS idx_user_passkeys_user ON user_passkeys(user_id);
 
+CREATE TABLE IF NOT EXISTS refresh_sessions (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	family_id TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	token_version INTEGER NOT NULL DEFAULT 1,
+	replaced_by_hash TEXT NOT NULL DEFAULT '',
+	revoked INTEGER NOT NULL DEFAULT 0,
+	user_agent TEXT NOT NULL DEFAULT '',
+	client_ip TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	expires_at DATETIME NOT NULL,
+	last_used_at DATETIME,
+	FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_user ON refresh_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_family ON refresh_sessions(family_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_expires ON refresh_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS revoked_jtis (
+	jti TEXT PRIMARY KEY,
+	expires_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revoked_jtis_exp ON revoked_jtis(expires_at);
+
 CREATE TABLE IF NOT EXISTS clusters (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL UNIQUE,

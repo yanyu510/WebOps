@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -11,8 +12,45 @@ import (
 	"github.com/google/uuid"
 
 	"webops/internal/crypto"
+	"webops/internal/db"
 	"webops/internal/model"
 )
+
+func (s *Server) issueSessionPair(c *gin.Context, user *model.User) (accessToken string, err error) {
+	accessToken, err = s.signToken(user)
+	if err != nil {
+		return "", err
+	}
+	refreshRaw, err := randomURLToken(32)
+	if err != nil {
+		return "", err
+	}
+	ver := user.TokenVersion
+	if ver < 1 {
+		ver = 1
+	}
+	now := time.Now().UTC()
+	ua := c.Request.UserAgent()
+	if len(ua) > 256 {
+		ua = ua[:256]
+	}
+	rs := &db.RefreshSession{
+		ID:           uuid.NewString(),
+		UserID:       user.ID,
+		FamilyID:     uuid.NewString(),
+		TokenHash:    hashRefreshToken(refreshRaw),
+		TokenVersion: ver,
+		UserAgent:    ua,
+		ClientIP:     c.ClientIP(),
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(s.refreshTokenTTL()),
+	}
+	if err := s.store.CreateRefreshSession(rs); err != nil {
+		return "", err
+	}
+	s.setSessionCookies(c, accessToken, refreshRaw)
+	return accessToken, nil
+}
 
 func validatePasswordOrError(c *gin.Context, password, username string) string {
 	switch crypto.ValidatePasswordStrength(password, username) {
@@ -179,7 +217,7 @@ func (s *Server) handleSetupInit(c *gin.Context) {
 		}
 	}
 
-	token, err := s.signToken(user)
+	token, err := s.issueSessionPair(c, user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -276,7 +314,7 @@ func (s *Server) handleLogin(c *gin.Context) {
 
 	s.resetAuthLimit(clientIP, username)
 
-	token, err := s.signToken(user)
+	token, err := s.issueSessionPair(c, user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -353,7 +391,7 @@ func (s *Server) handleLogin2FA(c *gin.Context) {
 		user = refreshed
 	}
 
-	token, err := s.signToken(user)
+	token, err := s.issueSessionPair(c, user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -450,6 +488,166 @@ func (s *Server) handleIssueTicket(c *gin.Context) {
 	})
 }
 
+func (s *Server) handleRefreshSession(c *gin.Context) {
+	if !s.verifyCookieCSRF(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": tr(c, "auth.csrf_blocked")})
+		return
+	}
+	rawRefresh, err := c.Cookie(refreshCookieName)
+	rawRefresh = strings.TrimSpace(rawRefresh)
+	if err != nil || rawRefresh == "" {
+		s.clearSessionCookies(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+		return
+	}
+
+	rs, err := s.store.GetRefreshSessionByHash(hashRefreshToken(rawRefresh))
+	if err != nil {
+		s.clearSessionCookies(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+		return
+	}
+
+	// Reuse detection: presenting an already-rotated/revoked refresh token indicates potential theft.
+	// Immediately revoke the entire token family and bump the user's token_version.
+	if rs.Revoked || rs.ReplacedByHash != "" {
+		s.handleRefreshReuseDetected(c, rs)
+		return
+	}
+
+	now := time.Now().UTC()
+	if now.After(rs.ExpiresAt) {
+		_ = s.store.RevokeRefreshFamily(rs.FamilyID)
+		s.clearSessionCookies(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+		return
+	}
+
+	user, err := s.store.GetUserByID(rs.UserID)
+	if err != nil || user.TokenVersion != rs.TokenVersion {
+		_ = s.store.RevokeRefreshFamily(rs.FamilyID)
+		s.clearSessionCookies(c)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+		return
+	}
+
+	newRefreshRaw, err := randomURLToken(32)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	newHash := hashRefreshToken(newRefreshRaw)
+	ua := c.Request.UserAgent()
+	if len(ua) > 256 {
+		ua = ua[:256]
+	}
+	nextRS := &db.RefreshSession{
+		ID:           uuid.NewString(),
+		UserID:       user.ID,
+		FamilyID:     rs.FamilyID,
+		TokenHash:    newHash,
+		TokenVersion: user.TokenVersion,
+		UserAgent:    ua,
+		ClientIP:     c.ClientIP(),
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(s.refreshTokenTTL()),
+	}
+	if err := s.store.RotateRefreshSession(rs.ID, newHash, nextRS); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			s.handleRefreshReuseDetected(c, rs)
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	accessToken, err := s.signToken(user)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	s.setSessionCookies(c, accessToken, newRefreshRaw)
+	c.JSON(http.StatusOK, gin.H{
+		"ok":    true,
+		"token": accessToken,
+		"user":  user,
+	})
+}
+
+func (s *Server) handleRefreshReuseDetected(c *gin.Context, rs *db.RefreshSession) {
+	_ = s.store.RevokeRefreshFamily(rs.FamilyID)
+	if newVer, err := s.store.BumpUserTokenVersion(rs.UserID); err == nil && s.tokenVers != nil {
+		s.tokenVers.Set(rs.UserID, newVer)
+	}
+	username := rs.UserID
+	if u, err := s.store.GetUserByID(rs.UserID); err == nil {
+		username = u.Username
+	}
+	_ = s.store.InsertAuditLog(&model.AuditLog{
+		UserID:        rs.UserID,
+		Username:      username,
+		Action:        "security.refresh_reuse",
+		TargetType:    "session",
+		TargetSummary: rs.FamilyID,
+		DetailJSON:    `{"action":"revoked_family_and_bumped_token_version"}`,
+		ClientIP:      c.ClientIP(),
+		Status:        "failed",
+		CreatedAt:     time.Now().UTC(),
+	})
+	s.clearSessionCookies(c)
+	c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+}
+
+func (s *Server) handleLogout(c *gin.Context) {
+	rawBearer := ""
+	if ah := c.GetHeader("Authorization"); strings.HasPrefix(strings.ToLower(ah), "bearer ") {
+		rawBearer = strings.TrimSpace(ah[7:])
+	}
+	// If invoked with cookies (no Bearer header), verify CSRF so third-party sites cannot force logout
+	if rawBearer == "" && !s.verifyCookieCSRF(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": tr(c, "auth.csrf_blocked")})
+		return
+	}
+
+	accessRaw := rawBearer
+	if accessRaw == "" {
+		if cookie, err := c.Cookie(accessCookieName); err == nil {
+			accessRaw = strings.TrimSpace(cookie)
+		}
+	}
+	if accessRaw != "" {
+		if claims, _, ok := s.parseAndValidateAccessToken(accessRaw); ok && claims.ID != "" {
+			exp := time.Now().UTC().Add(s.accessTokenTTL())
+			if claims.ExpiresAt != nil {
+				exp = claims.ExpiresAt.Time
+			}
+			if s.jtiRevoked != nil {
+				s.jtiRevoked.Revoke(claims.ID, exp)
+			}
+			_ = s.store.RevokeJTI(claims.ID, exp)
+			_ = s.store.InsertAuditLog(&model.AuditLog{
+				UserID:        claims.UserID,
+				Username:      claims.Username,
+				Action:        "auth.logout",
+				TargetType:    "user",
+				TargetSummary: claims.Username,
+				ClientIP:      c.ClientIP(),
+				Status:        "success",
+				CreatedAt:     time.Now().UTC(),
+			})
+		}
+	}
+
+	if rawRefresh, err := c.Cookie(refreshCookieName); err == nil && strings.TrimSpace(rawRefresh) != "" {
+		if rs, err := s.store.GetRefreshSessionByHash(hashRefreshToken(strings.TrimSpace(rawRefresh))); err == nil {
+			_ = s.store.RevokeRefreshFamily(rs.FamilyID)
+		}
+	}
+
+	s.clearSessionCookies(c)
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
 func (s *Server) handleLogoutAll(c *gin.Context) {
 	uid := c.GetString("userId")
 	newVer, err := s.store.BumpUserTokenVersion(uid)
@@ -457,9 +655,11 @@ func (s *Server) handleLogoutAll(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(uid)
 	if s.tokenVers != nil {
 		s.tokenVers.Set(uid, newVer)
 	}
+	s.clearSessionCookies(c)
 	s.recordAudit(c, "auth.logout_all", "user", c.GetString("username"), nil, "success")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -492,11 +692,12 @@ func (s *Server) handleChangePassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(u.ID)
 	u.TokenVersion = newVer
 	if s.tokenVers != nil {
 		s.tokenVers.Set(u.ID, newVer)
 	}
-	freshToken, err := s.signToken(u)
+	freshToken, err := s.issueSessionPair(c, u)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -582,6 +783,7 @@ func (s *Server) handle2FAEnable(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(u.ID)
 	s.mfaState.ClearSetupSecret(u.ID)
 	if s.tokenVers != nil {
 		s.tokenVers.Set(u.ID, newVer)
@@ -594,7 +796,7 @@ func (s *Server) handle2FAEnable(c *gin.Context) {
 		u.TOTPEnabled = true
 		u.RecoveryCodesRemaining = len(plainCodes)
 	}
-	freshToken, err := s.signToken(u)
+	freshToken, err := s.issueSessionPair(c, u)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -640,6 +842,7 @@ func (s *Server) handle2FADisable(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(u.ID)
 	if s.tokenVers != nil {
 		s.tokenVers.Set(u.ID, newVer)
 	}
@@ -651,7 +854,7 @@ func (s *Server) handle2FADisable(c *gin.Context) {
 		u.TOTPEnabled = false
 		u.RecoveryCodesRemaining = 0
 	}
-	freshToken, err := s.signToken(u)
+	freshToken, err := s.issueSessionPair(c, u)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -722,6 +925,7 @@ func (s *Server) handleAdminResetUser2FA(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(target.ID)
 	if s.tokenVers != nil {
 		s.tokenVers.Set(target.ID, newVer)
 	}

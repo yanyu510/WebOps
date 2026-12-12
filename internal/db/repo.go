@@ -347,6 +347,160 @@ func (s *Store) DeletePasskey(id, userID string) error {
 	return nil
 }
 
+// ---- Refresh Sessions & Revoked JTIs ----
+
+type RefreshSession struct {
+	ID             string
+	UserID         string
+	FamilyID       string
+	TokenHash      string
+	TokenVersion   int
+	ReplacedByHash string
+	Revoked        bool
+	UserAgent      string
+	ClientIP       string
+	CreatedAt      time.Time
+	ExpiresAt      time.Time
+	LastUsedAt     *time.Time
+}
+
+func (s *Store) CreateRefreshSession(rs *RefreshSession) error {
+	// Opportunistically prune expired sessions
+	_, _ = s.db.Exec(`DELETE FROM refresh_sessions WHERE expires_at < ?`, time.Now().UTC().Add(-24*time.Hour))
+	rev := 0
+	if rs.Revoked {
+		rev = 1
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO refresh_sessions
+		 (id, user_id, family_id, token_hash, token_version, replaced_by_hash, revoked, user_agent, client_ip, created_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rs.ID, rs.UserID, rs.FamilyID, rs.TokenHash, rs.TokenVersion,
+		rs.ReplacedByHash, rev, rs.UserAgent, rs.ClientIP, rs.CreatedAt.UTC(), rs.ExpiresAt.UTC(),
+	)
+	return err
+}
+
+func (s *Store) GetRefreshSessionByHash(tokenHash string) (*RefreshSession, error) {
+	rs := &RefreshSession{}
+	var revInt int
+	var lastUsed sql.NullTime
+	err := s.db.QueryRow(
+		`SELECT id, user_id, family_id, token_hash, token_version, replaced_by_hash, revoked, user_agent, client_ip, created_at, expires_at, last_used_at
+		 FROM refresh_sessions WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(
+		&rs.ID, &rs.UserID, &rs.FamilyID, &rs.TokenHash, &rs.TokenVersion,
+		&rs.ReplacedByHash, &revInt, &rs.UserAgent, &rs.ClientIP,
+		&rs.CreatedAt, &rs.ExpiresAt, &lastUsed,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	rs.Revoked = revInt != 0
+	if lastUsed.Valid {
+		t := lastUsed.Time
+		rs.LastUsedAt = &t
+	}
+	return rs, nil
+}
+
+// RotateRefreshSession atomically marks the old token as revoked/replaced and inserts the new token.
+// Returns ErrNotFound if the old token was already revoked/rotated concurrently (race-safe reuse detection!).
+func (s *Store) RotateRefreshSession(oldID, newHash string, next *RefreshSession) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	res, err := tx.Exec(
+		`UPDATE refresh_sessions SET revoked = 1, replaced_by_hash = ?, last_used_at = ?
+		 WHERE id = ? AND revoked = 0 AND replaced_by_hash = ''`,
+		newHash, now, oldID,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	_, err = tx.Exec(
+		`INSERT INTO refresh_sessions
+		 (id, user_id, family_id, token_hash, token_version, replaced_by_hash, revoked, user_agent, client_ip, created_at, expires_at, last_used_at)
+		 VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, ?)`,
+		next.ID, next.UserID, next.FamilyID, next.TokenHash, next.TokenVersion,
+		next.UserAgent, next.ClientIP, next.CreatedAt.UTC(), next.ExpiresAt.UTC(), now,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RevokeRefreshFamily(familyID string) error {
+	_, err := s.db.Exec(`UPDATE refresh_sessions SET revoked = 1 WHERE family_id = ?`, familyID)
+	return err
+}
+
+func (s *Store) RevokeAllUserRefreshSessions(userID string) error {
+	_, err := s.db.Exec(`UPDATE refresh_sessions SET revoked = 1 WHERE user_id = ?`, userID)
+	return err
+}
+
+func (s *Store) RevokeJTI(jti string, expiresAt time.Time) error {
+	if jti == "" {
+		return nil
+	}
+	_, _ = s.db.Exec(`DELETE FROM revoked_jtis WHERE expires_at < ?`, time.Now().UTC())
+	_, err := s.db.Exec(
+		`INSERT OR REPLACE INTO revoked_jtis (jti, expires_at) VALUES (?, ?)`,
+		jti, expiresAt.UTC(),
+	)
+	return err
+}
+
+func (s *Store) IsJTIRevoked(jti string) (bool, error) {
+	if jti == "" {
+		return false, nil
+	}
+	var exp time.Time
+	err := s.db.QueryRow(`SELECT expires_at FROM revoked_jtis WHERE jti = ?`, jti).Scan(&exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return time.Now().UTC().Before(exp), nil
+}
+
+func (s *Store) LoadActiveRevokedJTIs() (map[string]time.Time, error) {
+	now := time.Now().UTC()
+	_, _ = s.db.Exec(`DELETE FROM revoked_jtis WHERE expires_at < ?`, now)
+	rows, err := s.db.Query(`SELECT jti, expires_at FROM revoked_jtis WHERE expires_at >= ?`, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]time.Time)
+	for rows.Next() {
+		var jti string
+		var exp time.Time
+		if err := rows.Scan(&jti, &exp); err != nil {
+			return nil, err
+		}
+		out[jti] = exp
+	}
+	return out, rows.Err()
+}
+
 // ---- Clusters ----
 
 func (s *Store) CreateCluster(c *model.Cluster) error {

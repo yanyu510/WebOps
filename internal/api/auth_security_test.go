@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"webops/internal/crypto"
 )
 
@@ -263,5 +265,165 @@ func TestStrongPasswordSessionRevocationTicketsAnd2FA(t *testing.T) {
 	rr = doJSON(t, router, http.MethodGet, "/api/auth/me", disableResp.Token, nil)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"totpEnabled":false`) {
 		t.Fatalf("expected totpEnabled=false after disable: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, ck := range cookies {
+		if ck.Name == name {
+			return ck
+		}
+	}
+	return nil
+}
+
+func TestHttpOnlyCookieCSRFSingleLogoutAndRefreshReuseDetection(t *testing.T) {
+	srv, router := setupTestServer(t)
+
+	// Setup admin -> must emit HttpOnly SameSite=Strict access & refresh cookies
+	rr := doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
+		"username": "admin",
+		"password": "Str0ngPass!99",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
+	}
+	resCookies := rr.Result().Cookies()
+	accessCk := findCookie(resCookies, accessCookieName)
+	refreshCk1 := findCookie(resCookies, refreshCookieName)
+	if accessCk == nil || !accessCk.HttpOnly || accessCk.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict access cookie, got %+v", accessCk)
+	}
+	if refreshCk1 == nil || !refreshCk1.HttpOnly || refreshCk1.SameSite != http.SameSiteStrictMode || refreshCk1.Path != "/api/auth" {
+		t.Fatalf("expected HttpOnly SameSite=Strict Path=/api/auth refresh cookie, got %+v", refreshCk1)
+	}
+
+	// 1. Cookie-authenticated GET /api/auth/me succeeds without Authorization header
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(accessCk)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("cookie GET /api/auth/me failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 2. Cookie-authenticated mutating POST WITHOUT X-Requested-With must be blocked (403 CSRF)
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/ticket", strings.NewReader(`{"path":"/api/ws/monitor"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(accessCk)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection without X-Requested-With, got %d %s", w.Code, w.Body.String())
+	}
+
+	// With X-Requested-With: WebOps it succeeds
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/ticket", strings.NewReader(`{"path":"/api/ws/monitor"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(accessCk)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with X-Requested-With header, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. JWT signed with missing iss/aud must be rejected even with valid secret
+	badTok := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		UserID:       "fake",
+		Username:     "admin",
+		Role:         "admin",
+		TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+	})
+	badRaw, _ := badTok.SignedString(srv.cfg.JWTSecret)
+	if rr := doJSON(t, router, http.MethodGet, "/api/auth/me", badRaw, nil); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for JWT missing iss/aud/jti, got %d", rr.Code)
+	}
+
+	// 4. Refresh token rotation -> issues new accessCk2 & refreshCk2
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(refreshCk1)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("refresh rotation failed: %d %s", w.Code, w.Body.String())
+	}
+	rotCookies := w.Result().Cookies()
+	accessCk2 := findCookie(rotCookies, accessCookieName)
+	refreshCk2 := findCookie(rotCookies, refreshCookieName)
+	if accessCk2 == nil || refreshCk2 == nil || refreshCk2.Value == refreshCk1.Value {
+		t.Fatalf("expected rotated access and refresh cookies")
+	}
+
+	// 5. Replaying OLD refreshCk1 triggers Reuse Detection -> revokes entire family & bumps token_version!
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(refreshCk1)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on refresh token replay, got %d", w.Code)
+	}
+
+	// Even the newer refreshCk2 AND accessCk2 must now be revoked!
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(refreshCk2)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on refreshCk2 after family revocation, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(accessCk2)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on accessCk2 after token_version bump from refresh reuse, got %d", w.Code)
+	}
+
+	// 6. Fresh login -> single-device POST /api/auth/logout blacklists JTI & revokes refresh family
+	rr = doJSON(t, router, http.MethodPost, "/api/auth/login", "", map[string]any{
+		"username": "admin",
+		"password": "Str0ngPass!99",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("re-login failed: %d %s", rr.Code, rr.Body.String())
+	}
+	loginCks := rr.Result().Cookies()
+	accessCk3 := findCookie(loginCks, accessCookieName)
+	refreshCk3 := findCookie(loginCks, refreshCookieName)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(accessCk3)
+	req.AddCookie(refreshCk3)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("logout failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Reusing logged-out accessCk3 (JTI blacklisted) and refreshCk3 must both fail with 401
+	req = httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	req.AddCookie(accessCk3)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for JTI-revoked access cookie after logout, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+	req.Header.Set("X-Requested-With", "WebOps")
+	req.AddCookie(refreshCk3)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked refresh cookie after logout, got %d", w.Code)
 	}
 }

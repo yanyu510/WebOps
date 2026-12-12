@@ -1,17 +1,94 @@
 import { getLocale } from '../i18n';
 
-const TOKEN_KEY = 'webops_token';
-
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+// Clean up any legacy JWT previously stored in localStorage.
+// Sessions are now carried strictly in HttpOnly SameSite=Strict cookies so JS/XSS cannot read tokens.
+try {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('webops_token');
+  }
+} catch {
+  // ignore storage access errors
 }
 
-export function setToken(token: string | null) {
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
+let inFlightRefresh: Promise<boolean> | null = null;
+
+function isNoRefreshPath(url: string): boolean {
+  return (
+    url.startsWith('/api/auth/login') ||
+    url.startsWith('/api/auth/passkey/login') ||
+    url.startsWith('/api/auth/refresh') ||
+    url.startsWith('/api/auth/logout') ||
+    url.startsWith('/api/setup/')
+  );
+}
+
+/**
+ * Deduplicated silent refresh using the HttpOnly rotating refresh cookie (/api/auth/refresh).
+ * Concurrent 401 responses share a single in-flight refresh so token rotation never races.
+ */
+export async function refreshSession(): Promise<boolean> {
+  if (inFlightRefresh) {
+    return inFlightRefresh;
   }
+  inFlightRefresh = (async () => {
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Accept-Language': getLocale(),
+          'X-Requested-With': 'WebOps',
+        },
+      });
+      return res.ok;
+    } catch {
+      return false;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+  return inFlightRefresh;
+}
+
+/**
+ * Authenticated fetch wrapper using HttpOnly cookies + CSRF custom header + transparent 401 silent refresh.
+ */
+export async function fetchWithAuth(
+  url: string,
+  options: RequestInit = {},
+  extra: { redirectOnUnauthorized?: boolean } = {}
+): Promise<Response> {
+  const locale = getLocale();
+  const buildHeaders = () => {
+    const h = new Headers(options.headers || {});
+    h.set('Accept-Language', locale);
+    h.set('X-Requested-With', 'WebOps');
+    return h;
+  };
+
+  let res = await fetch(url, {
+    ...options,
+    credentials: 'same-origin',
+    headers: buildHeaders(),
+  });
+
+  if (res.status === 401 && !isNoRefreshPath(url)) {
+    const refreshed = await refreshSession();
+    if (refreshed) {
+      res = await fetch(url, {
+        ...options,
+        credentials: 'same-origin',
+        headers: buildHeaders(),
+      });
+    }
+  }
+
+  if (res.status === 401 && extra.redirectOnUnauthorized !== false && !isNoRefreshPath(url)) {
+    if (!window.location.pathname.startsWith('/login') && !window.location.pathname.startsWith('/setup')) {
+      window.location.href = '/login';
+    }
+  }
+  return res;
 }
 
 export async function requestOneTimeTicket(path: string): Promise<string> {
@@ -37,29 +114,18 @@ export async function buildDownloadUrl(path: string): Promise<string> {
 
 export async function apiRequest<T = any>(
   url: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  extra: { redirectOnUnauthorized?: boolean } = {}
 ): Promise<T> {
-  const token = getToken();
   const locale = getLocale();
   const headers = new Headers(options.headers || {});
-  headers.set('Accept-Language', locale);
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
+  const res = await fetchWithAuth(url, { ...options, headers }, extra);
 
   if (res.status === 401) {
-    setToken(null);
-    if (!window.location.pathname.startsWith('/login') && !window.location.pathname.startsWith('/setup')) {
-      window.location.href = '/login';
-    }
     throw new Error(locale === 'en' ? 'Session expired, please sign in again' : '登录已过期，请重新登录');
   }
 
@@ -102,13 +168,8 @@ export async function apiDownload(
   url: string,
   opts: { method?: 'GET' | 'POST'; body?: any; fallbackFilename?: string } = {}
 ): Promise<string> {
-  const token = getToken();
   const locale = getLocale();
   const headers = new Headers();
-  headers.set('Accept-Language', locale);
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
   const method = opts.method || 'GET';
   let body: BodyInit | undefined;
   if (opts.body !== undefined) {
@@ -116,13 +177,9 @@ export async function apiDownload(
     body = JSON.stringify(opts.body);
   }
 
-  const res = await fetch(url, { method, headers, body });
+  const res = await fetchWithAuth(url, { method, headers, body });
 
   if (res.status === 401) {
-    setToken(null);
-    if (!window.location.pathname.startsWith('/login') && !window.location.pathname.startsWith('/setup')) {
-      window.location.href = '/login';
-    }
     throw new Error(locale === 'en' ? 'Session expired, please sign in again' : '登录已过期，请重新登录');
   }
 
@@ -158,7 +215,8 @@ export async function apiDownload(
 }
 
 export const api = {
-  get: <T = any>(url: string) => apiRequest<T>(url, { method: 'GET' }),
+  get: <T = any>(url: string, extra?: { redirectOnUnauthorized?: boolean }) =>
+    apiRequest<T>(url, { method: 'GET' }, extra),
   post: <T = any>(url: string, body?: any) =>
     apiRequest<T>(url, {
       method: 'POST',

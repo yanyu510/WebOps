@@ -81,6 +81,7 @@ func main() {
 		if _, err := store.SetUserPasskeyOnly(u.ID, false); err != nil {
 			log.Fatalf("reset-mfa: failed to disable passkey-only mode for %q: %v", targetUser, err)
 		}
+		_ = store.RevokeAllUserRefreshSessions(u.ID)
 		log.Printf("2FA and Passkey-only login restriction have been disabled, and all active sessions revoked for user %q.", u.Username)
 		return
 	}

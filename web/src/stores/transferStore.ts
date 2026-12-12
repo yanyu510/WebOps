@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, buildWsUrl, getToken } from '../api/client';
+import { api, buildWsUrl, fetchWithAuth } from '../api/client';
 import type { TransferHostResult, TransferJob } from '../types';
 import { getFileRelativePath } from '../utils/fileUpload';
 
@@ -163,7 +163,6 @@ export const useTransferStore = create<TransferState>((set, get) => {
       set((s) => ({ jobs: upsertJob(s.jobs, serverJob) }));
 
       if (!stateRes.complete) {
-        const token = getToken();
         const startTs = performance.now();
         let newlySent = 0;
 
@@ -174,11 +173,10 @@ export const useTransferStore = create<TransferState>((set, get) => {
 
           // Handle zero-byte files cleanly with one empty chunk write.
           if (file.size === 0 && offset === 0) {
-            const res = await fetch(
+            const res = await fetchWithAuth(
               `/api/transfers/${jobId}/chunk?fileIndex=${fi}&offset=0`,
               {
                 method: 'PUT',
-                headers: token ? { Authorization: `Bearer ${token}` } : undefined,
                 body: new Uint8Array(0),
                 signal: abort.signal,
               }
@@ -205,12 +203,11 @@ export const useTransferStore = create<TransferState>((set, get) => {
 
             for (let attempt = 0; attempt < 3; attempt++) {
               try {
-                const res = await fetch(
+                const res = await fetchWithAuth(
                   `/api/transfers/${jobId}/chunk?fileIndex=${fi}&offset=${offset}`,
                   {
                     method: 'PUT',
                     headers: {
-                      ...(token ? { Authorization: `Bearer ${token}` } : {}),
                       'Content-Type': 'application/octet-stream',
                     },
                     body: slice,

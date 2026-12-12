@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
 	"webops/internal/ai"
@@ -96,6 +97,7 @@ type Server struct {
 	transferHub  *sshmgr.TransferHub
 	loginLimiter *loginRateLimiter
 	tokenVers    *tokenVersionCache
+	jtiRevoked   *jtiBlacklist
 	tickets      *oneTimeTicketStore
 	mfaState     *mfaStateStore
 	webauthn     *webauthnStateStore
@@ -109,6 +111,7 @@ func NewServer(
 	sshMgr *sshmgr.Manager,
 	mon *monitor.Scheduler,
 ) *Server {
+	initialRevoked, _ := store.LoadActiveRevokedJTIs()
 	s := &Server{
 		cfg:          cfg,
 		store:        store,
@@ -122,6 +125,7 @@ func NewServer(
 		transferHub:  sshmgr.NewTransferHub(),
 		loginLimiter: newLoginRateLimiter(5*time.Minute, 10),
 		tokenVers:    newTokenVersionCache(5 * time.Second),
+		jtiRevoked:   newJTIBlacklist(initialRevoked),
 		tickets:      newOneTimeTicketStore(30 * time.Second),
 		mfaState:     newMFAStateStore(),
 		webauthn:     newWebAuthnStateStore(),
@@ -191,6 +195,8 @@ func (s *Server) Router() *gin.Engine {
 		api.POST("/setup/init", s.handleSetupInit)
 		api.POST("/auth/login", s.handleLogin)
 		api.POST("/auth/login/2fa", s.handleLogin2FA)
+		api.POST("/auth/refresh", s.handleRefreshSession)
+		api.POST("/auth/logout", s.handleLogout)
 		api.POST("/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
 		api.POST("/auth/passkey/login/finish", s.handlePasskeyLoginFinish)
 
@@ -456,12 +462,13 @@ func (s *Server) corsMiddleware() gin.HandlerFunc {
 		origin := strings.TrimSpace(c.GetHeader("Origin"))
 		if origin != "" && s.isAllowedOrigin(c.Request) {
 			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Access-Control-Allow-Credentials", "true")
 			c.Header("Vary", "Origin")
 		} else if s.cfg.DevMode {
 			c.Header("Access-Control-Allow-Origin", "*")
 		}
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language")
+		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language, X-Requested-With")
 		c.Header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
@@ -512,6 +519,14 @@ func requireRole(allowed ...string) gin.HandlerFunc {
 	}
 }
 
+const (
+	accessCookieName  = "webops_access"
+	refreshCookieName = "webops_refresh"
+	jwtIssuer         = "webops"
+	jwtAudience       = "webops-api"
+	maxBearerTokenLen = 4096
+)
+
 type authClaims struct {
 	UserID       string `json:"uid"`
 	Username     string `json:"username"`
@@ -520,27 +535,152 @@ type authClaims struct {
 	jwt.RegisteredClaims
 }
 
-func (s *Server) signToken(u *model.User) (string, error) {
-	ttl := s.cfg.JWTTTL
-	if ttl <= 0 {
-		ttl = 12 * time.Hour
+func (s *Server) accessTokenTTL() time.Duration {
+	if s.cfg != nil && s.cfg.JWTTTL > 0 {
+		return s.cfg.JWTTTL
 	}
+	return 15 * time.Minute
+}
+
+func (s *Server) refreshTokenTTL() time.Duration {
+	if s.cfg != nil && s.cfg.RefreshTTL > 0 {
+		return s.cfg.RefreshTTL
+	}
+	return 7 * 24 * time.Hour
+}
+
+func (s *Server) isSecureCookie(c *gin.Context) bool {
+	if s.cfg != nil && s.cfg.TLSEnabled {
+		return true
+	}
+	if c.Request.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
+func (s *Server) setSessionCookies(c *gin.Context, accessToken, refreshToken string) {
+	secure := s.isSecureCookie(c)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessCookieName,
+		Value:    accessToken,
+		Path:     "/",
+		MaxAge:   int(s.accessTokenTTL().Seconds()),
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+	if refreshToken != "" {
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     refreshCookieName,
+			Value:    refreshToken,
+			Path:     "/api/auth",
+			MaxAge:   int(s.refreshTokenTTL().Seconds()),
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: http.SameSiteStrictMode,
+		})
+	}
+}
+
+func (s *Server) clearSessionCookies(c *gin.Context) {
+	secure := s.isSecureCookie(c)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     refreshCookieName,
+		Value:    "",
+		Path:     "/api/auth",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func (s *Server) verifyCookieCSRF(c *gin.Context) bool {
+	switch c.Request.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	// Require custom header that cross-site HTML forms cannot attach without CORS preflight
+	if strings.TrimSpace(c.GetHeader("X-Requested-With")) == "" {
+		return false
+	}
+	// If Origin is present, it must match allowed same-origin/configured origins
+	if origin := strings.TrimSpace(c.GetHeader("Origin")); origin != "" {
+		if !s.isAllowedOrigin(c.Request) {
+			return false
+		}
+	} else if ref := strings.TrimSpace(c.GetHeader("Referer")); ref != "" {
+		if u, err := url.Parse(ref); err != nil || !strings.EqualFold(u.Host, c.Request.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) signToken(u *model.User) (string, error) {
+	ttl := s.accessTokenTTL()
 	ver := u.TokenVersion
 	if ver < 1 {
 		ver = 1
 	}
+	now := time.Now().UTC()
 	claims := authClaims{
 		UserID:       u.ID,
 		Username:     u.Username,
 		Role:         u.Role,
 		TokenVersion: ver,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ID:        uuid.NewString(),
+			Issuer:    jwtIssuer,
+			Audience:  jwt.ClaimStrings{jwtAudience},
+			Subject:   u.ID,
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			NotBefore: jwt.NewNumericDate(now),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString(s.cfg.JWTSecret)
+}
+
+func (s *Server) parseAndValidateAccessToken(rawToken string) (*authClaims, int, bool) {
+	if rawToken == "" || len(rawToken) > maxBearerTokenLen {
+		return nil, 0, false
+	}
+	claims := &authClaims{}
+	tok, err := jwt.ParseWithClaims(
+		rawToken,
+		claims,
+		func(token *jwt.Token) (any, error) {
+			return s.cfg.JWTSecret, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuer(jwtIssuer),
+		jwt.WithAudience(jwtAudience),
+		jwt.WithLeeway(15*time.Second),
+	)
+	if err != nil || !tok.Valid || claims.ID == "" || claims.UserID == "" {
+		return nil, 0, false
+	}
+	if s.jtiRevoked != nil && s.jtiRevoked.IsRevoked(claims.ID) {
+		return nil, 0, false
+	}
+	curVer, err := s.currentTokenVersion(claims.UserID)
+	if err != nil || claims.TokenVersion != curVer {
+		return nil, 0, false
+	}
+	return claims, curVer, true
 }
 
 func (s *Server) currentTokenVersion(userID string) (int, error) {
@@ -562,28 +702,28 @@ func (s *Server) currentTokenVersion(userID string) (int, error) {
 func (s *Server) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		rawToken := ""
+		viaCookie := false
+
+		// 1. Authorization: Bearer <jwt> (API / CLI callers)
 		authHeader := c.GetHeader("Authorization")
 		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 			rawToken = strings.TrimSpace(authHeader[7:])
 		}
+		// 2. HttpOnly SameSite=Strict Access Cookie (Browser UI)
+		if rawToken == "" {
+			if cookie, err := c.Cookie(accessCookieName); err == nil && strings.TrimSpace(cookie) != "" {
+				rawToken = strings.TrimSpace(cookie)
+				viaCookie = true
+			}
+		}
 
-		// Primary path: Authorization: Bearer <jwt>
 		if rawToken != "" {
-			claims := &authClaims{}
-			tok, err := jwt.ParseWithClaims(
-				rawToken,
-				claims,
-				func(token *jwt.Token) (any, error) {
-					return s.cfg.JWTSecret, nil
-				},
-				jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-			)
-			if err != nil || !tok.Valid {
-				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
+			if viaCookie && !s.verifyCookieCSRF(c) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": tr(c, "auth.csrf_blocked")})
 				return
 			}
-			curVer, err := s.currentTokenVersion(claims.UserID)
-			if err != nil || claims.TokenVersion != curVer {
+			claims, curVer, ok := s.parseAndValidateAccessToken(rawToken)
+			if !ok {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_token")})
 				return
 			}
@@ -592,11 +732,15 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 			c.Set("username", claims.Username)
 			c.Set("role", claims.Role)
 			c.Set("tokenVersion", curVer)
+			c.Set("jti", claims.ID)
+			if claims.ExpiresAt != nil {
+				c.Set("tokenExp", claims.ExpiresAt.Time)
+			}
 			c.Next()
 			return
 		}
 
-		// Secondary path: short-lived single-use ?ticket= strictly for WS and GET download endpoints
+		// 3. Short-lived single-use ?ticket= strictly for WS and GET download endpoints
 		if ticket := strings.TrimSpace(c.Query("ticket")); ticket != "" && c.Request.Method == http.MethodGet && isTicketEligiblePath(c.Request.URL.Path) {
 			entry, ok := s.tickets.Consume(ticket, c.Request.URL.Path)
 			if !ok {

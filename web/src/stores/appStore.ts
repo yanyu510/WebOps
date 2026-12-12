@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, getToken, setToken } from '../api/client';
+import { api } from '../api/client';
 import type { Cluster, Host, OverviewPayload, Playbook, SSHKey, User } from '../types';
 
 export interface TerminalPaneConfig {
@@ -74,11 +74,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return;
       }
       set({ initialized: true });
-      if (!getToken()) {
-        set({ user: null, loadingAuth: false });
-        return;
-      }
-      const user = await api.get<User>('/api/auth/me');
+      const user = await api.get<User>('/api/auth/me', { redirectOnUnauthorized: false });
       set({ user, loadingAuth: false });
       await get().refreshInventory();
     } catch {
@@ -86,14 +82,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setAuth: (token, user) => {
-    setToken(token);
+  setAuth: (_token, user) => {
     set({ initialized: true, user, loadingAuth: false });
     void get().refreshInventory();
   },
 
   logout: () => {
-    setToken(null);
+    void api.post('/api/auth/logout').catch(() => {
+      // ignore network error during logout
+    });
     set({ user: null, clusters: [], hosts: [], sshKeys: [], overview: null, terminalPanes: [], terminalLayout: '1x1' });
   },
 

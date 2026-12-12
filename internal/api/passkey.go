@@ -232,6 +232,7 @@ func (s *Server) handleUpdatePasskeyPolicy(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.store.RevokeAllUserRefreshSessions(uid)
 	if s.tokenVers != nil {
 		s.tokenVers.Set(uid, newVer)
 	}
@@ -240,7 +241,7 @@ func (s *Server) handleUpdatePasskeyPolicy(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	freshToken, err := s.signToken(u)
+	freshToken, err := s.issueSessionPair(c, u)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -427,7 +428,7 @@ func (s *Server) handlePasskeyLoginFinish(c *gin.Context) {
 	_ = s.store.UpdatePasskeyUsage(pk.ID, verified.SignCount, verified.BackupState, time.Now().UTC())
 	s.resetAuthLimit(clientIP, user.Username)
 
-	token, err := s.signToken(user)
+	token, err := s.issueSessionPair(c, user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

@@ -23,7 +23,8 @@ type Config struct {
 	WebAuthnRPID     string
 	MasterKey        []byte
 	JWTSecret        []byte
-	JWTTTL           time.Duration
+	JWTTTL           time.Duration // Access token TTL (default 15m)
+	RefreshTTL       time.Duration // Refresh session TTL (default 7d)
 	MonitorInterval  time.Duration
 	MetricRetention  time.Duration
 	UploadStagingDir string
@@ -91,10 +92,19 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		}
 	}
 
-	jwtTTL := 12 * time.Hour
-	if rawHours := strings.TrimSpace(os.Getenv("WEBOPS_JWT_TTL_HOURS")); rawHours != "" {
-		if h, err := strconv.Atoi(rawHours); err == nil && h >= 1 && h <= 168 {
-			jwtTTL = time.Duration(h) * time.Hour
+	// Short-lived Access Token TTL (default 15m; configurable via WEBOPS_ACCESS_TTL_MIN, 5..120m)
+	jwtTTL := 15 * time.Minute
+	if rawMin := strings.TrimSpace(os.Getenv("WEBOPS_ACCESS_TTL_MIN")); rawMin != "" {
+		if m, err := strconv.Atoi(rawMin); err == nil && m >= 5 && m <= 120 {
+			jwtTTL = time.Duration(m) * time.Minute
+		}
+	}
+
+	// Rotating HttpOnly Refresh Token TTL (default 7d; configurable via WEBOPS_REFRESH_TTL_DAYS, 1..30d)
+	refreshTTL := 7 * 24 * time.Hour
+	if rawDays := strings.TrimSpace(os.Getenv("WEBOPS_REFRESH_TTL_DAYS")); rawDays != "" {
+		if d, err := strconv.Atoi(rawDays); err == nil && d >= 1 && d <= 30 {
+			refreshTTL = time.Duration(d) * 24 * time.Hour
 		}
 	}
 
@@ -111,6 +121,7 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		MasterKey:        masterKey,
 		JWTSecret:        jwtSecret,
 		JWTTTL:           jwtTTL,
+		RefreshTTL:       refreshTTL,
 		MonitorInterval:  10 * time.Second,
 		MetricRetention:  24 * time.Hour,
 		UploadStagingDir: stagingDir,

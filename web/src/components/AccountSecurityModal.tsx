@@ -965,13 +965,16 @@ export const AccountSecurityModal: React.FC<Props> = ({ open, onClose }) => {
                 </div>
                 <ul className="space-y-1.5 text-[12.5px] text-[var(--text-muted)]">
                   <li>
-                    • {L('令牌默认有效期 12 小时（可通过 WEBOPS_JWT_TTL_HOURS 调整）', 'Default JWT lifetime is 12 hours (configurable via WEBOPS_JWT_TTL_HOURS)')}
+                    • {L('短效 Access JWT（默认 15 分钟）+ 7 天轮换 Refresh Token，均以 HttpOnly + SameSite=Strict Cookie 承载，前端 JS 与 XSS 无法读取令牌', 'Short-lived Access JWT (15m default) + 7-day rotating Refresh Token stored strictly in HttpOnly SameSite=Strict cookies (unreadable by JS/XSS)')}
                   </li>
                   <li>
-                    • {L('WebSocket 终端/监控流与文件下载均使用 30 秒一次性单次消费票据，主令牌不进入 URL', 'WebSockets and native downloads use 30s single-use tickets instead of putting JWTs in URLs')}
+                    • {L('Refresh Token 具备盗用重放检测：一旦检测到旧刷新令牌被重复使用，立即吊销整条会话链并递增 token_version', 'Automatic Refresh Token reuse detection: replaying any rotated token immediately revokes the entire session family and bumps token_version')}
                   </li>
                   <li>
-                    • {L('支持服务端版本号即时吊销：修改密码、开关 2FA 或点击下方按钮会立即让所有旧令牌失效', 'Server-side token versioning revokes all older tokens immediately on password change, 2FA toggle, or global sign-out')}
+                    • {L('普通退出登录即在服务端拉黑当前 Access JTI 并吊销刷新链；WebSocket 与下载仅使用 30 秒一次性票据', 'Single-device logout immediately blacklists the Access JTI and revokes the refresh family; WebSockets and downloads use 30s single-use tickets')}
+                  </li>
+                  <li>
+                    • {L('修改密码、开关 2FA、切换仅 Passkey 或点击下方「全部下线」会立即吊销所有设备会话', 'Password changes, 2FA/Passkey-only toggles, or Revoke All immediately terminate sessions across every device')}
                   </li>
                 </ul>
               </div>
