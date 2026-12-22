@@ -151,13 +151,15 @@ func (s *Server) buildMWConnection(req mwConnRequest, existing *model.Middleware
 		conn.LastError = existing.LastError
 		conn.CreatedAt = existing.CreatedAt
 
-		// Prevent credential exfiltration: never reuse stored encrypted secrets when target endpoint changed
+		// Prevent credential exfiltration: never reuse stored encrypted secrets when target endpoint or CLI args changed
+		existingOpts := middleware.ParseConnOptions(existing.OptionsJSON)
 		endpointChanged := existing.Engine != conn.Engine ||
 			existing.ExecMode != conn.ExecMode ||
 			existing.HostID != conn.HostID ||
 			existing.ContainerName != conn.ContainerName ||
 			existing.TargetHost != conn.TargetHost ||
-			existing.TargetPort != conn.TargetPort
+			existing.TargetPort != conn.TargetPort ||
+			strings.TrimSpace(existingOpts.CLIArgs) != strings.TrimSpace(opts.CLIArgs)
 
 		if endpointChanged {
 			if existing.PasswordEnc != "" && req.Password == "" && !req.ClearPassword {

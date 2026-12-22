@@ -825,9 +825,9 @@ func formatSQLLiteral(engine string, val any, colType string) string {
 				}
 			}
 		}
-		return QuoteSQLString(v)
+		return QuoteSQLStringForEngine(engine, v)
 	default:
-		return QuoteSQLString(fmt.Sprint(v))
+		return QuoteSQLStringForEngine(engine, fmt.Sprint(v))
 	}
 }
 
@@ -1395,7 +1395,7 @@ func (m *Manager) ImportSQLData(ctx context.Context, conn *model.MiddlewareConne
 				if cIdx >= len(row) || row[cIdx] == nil {
 					sb.WriteString("NULL")
 				} else {
-					sb.WriteString(QuoteSQLString(fmt.Sprint(row[cIdx])))
+					sb.WriteString(QuoteSQLStringForEngine(conn.Engine, fmt.Sprint(row[cIdx])))
 				}
 			}
 			sb.WriteByte(')')

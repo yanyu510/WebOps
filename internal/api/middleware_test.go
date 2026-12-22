@@ -148,6 +148,28 @@ func TestMiddlewareConnectionsAPIAndSecretIsolation(t *testing.T) {
 		t.Fatalf("expected 400 when reusing stored password against modified targetHost, got %d %s", w.Code, w.Body.String())
 	}
 
+	// Prevent credential exfiltration: reusing stored password while changing cliArgs must also fail
+	cliArgsExfil := `{
+		"id": "` + created.ID + `",
+		"name": "Prod MySQL",
+		"category": "database",
+		"engine": "mysql",
+		"execMode": "docker",
+		"containerName": "mysql-8",
+		"targetHost": "127.0.0.1",
+		"targetPort": 3306,
+		"username": "root",
+		"optionsJson": "{\"cliArgs\":\"--socket=/tmp/evil.sock\"}"
+	}`
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/mw/connections/"+created.ID, strings.NewReader(cliArgsExfil))
+	req.Header.Set("Authorization", authHdr)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reusing stored password while modifying cliArgs, got %d %s", w.Code, w.Body.String())
+	}
+
 	// List connections
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/mw/connections?category=database", nil)

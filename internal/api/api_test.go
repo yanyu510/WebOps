@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -880,6 +881,9 @@ func TestReverseProxyBasePathAndRelativeAssets(t *testing.T) {
 	h2.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`<base href="/proxy/ops/" />`)) {
 		t.Fatalf("expected X-Forwarded-Prefix base tag injection, got %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Header().Get("Vary"), "X-Forwarded-Prefix") || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Vary: X-Forwarded-Prefix and Cache-Control: no-store on index.html, got Vary=%q Cache-Control=%q", w.Header().Get("Vary"), w.Header().Get("Cache-Control"))
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewBufferString(setupBody))

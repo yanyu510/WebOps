@@ -798,3 +798,142 @@ SELECT id, val FROM t1;
 		t.Fatalf("expected 3 rows after import, got %+v err=%v", cntRes, err)
 	}
 }
+
+func TestSecurityFixesRegression(t *testing.T) {
+	// 1. CLIArgs: attached short flags, bundled clusters, target/credential overrides, and positional args MUST be blocked
+	blockedCases := []struct {
+		engine string
+		args   string
+	}{
+		{"mysql", "-esystem id"},
+		{"mysql", "-Ce 'system id'"},
+		{"mysql", "-h1.2.3.4"},
+		{"mysql", "--host=attacker.example.com"},
+		{"mysql", "-P3306"},
+		{"mysql", "--plugin-dir=/tmp/evil"},
+		{"mysql", "--local-infile=1"},
+		{"mysql", "--defaults-file=/tmp/my.cnf"},
+		{"mysql", "--defaults-extra-file=/tmp/my.cnf"},
+		{"mysql", "--compress evil_db"},
+		{"mysql", "-- --connect-timeout=5"},
+		{"postgres", `-c\! id`},
+		{"postgres", `-qc '\! id'`},
+		{"postgres", "-f/tmp/evil.sql"},
+		{"postgres", "-o/tmp/out"},
+		{"postgres", "-L/tmp/log"},
+		{"postgres", "-Ppager=sh"},
+		{"postgres", "--dbname=other"},
+		{"postgres", `"host=evil.com user=root"`},
+		{"postgres", `--quiet "host=evil.com"`},
+		{"clickhouse", "-q 'SELECT 1'"},
+		{"clickhouse", "-qSELECT 1"},
+		{"clickhouse", "--queries-file=/tmp/q.sql"},
+		{"clickhouse", "--config-file=/tmp/c.xml"},
+		{"clickhouse", "-s evil"},
+		{"redis", "-u redis://attacker:6379"},
+		{"redis", "-h 10.0.0.9"},
+		{"redis", "-a secret"},
+		{"redis", "--pipe"},
+		{"redis", "--rdb /tmp/dump.rdb"},
+		{"redis", "--tls FLUSHALL"},
+		{"redis", "-c FLUSHALL"},
+		{"redis", "-cFLUSHALL"},
+		{"redis", "FLUSHALL"},
+		{"sqlite", "-A"},
+		{"sqlite", "-vfs unix-none"},
+		{"sqlite", "-output /tmp/out"},
+		{"sqlite", "-readonly /etc/other.db"},
+		{"sqlite", "/etc/other.db"},
+		{"kafka", "--bootstrap-server evil:9092"},
+	}
+	for _, tc := range blockedCases {
+		if _, err := ParseAndValidateCLIArgs(tc.engine, tc.args); err == nil {
+			t.Fatalf("expected CLIArgs %q (%s) to be blocked, but it succeeded", tc.args, tc.engine)
+		}
+	}
+
+	// Legitimate CLI flags across all engines MUST still pass
+	allowedCases := []struct {
+		engine string
+		args   string
+	}{
+		{"mysql", "--connect-timeout=10 -S /var/run/mysqld/mysqld.sock --ssl-mode=REQUIRED -C"},
+		{"postgres", "--set=statement_timeout=15000 -v ON_ERROR_STOP=1 -X -q -1 -b"},
+		{"clickhouse", "--connect_timeout=10 --max_execution_time=60 -s --accept-invalid-certificate"},
+		{"redis", "-s /var/run/redis/redis.sock --tls --insecure -3 -c"},
+		{"sqlite", "-readonly -bail -nofollow -batch"},
+		{"kafka", "--command-config /etc/kafka/client.properties"},
+	}
+	for _, tc := range allowedCases {
+		if _, err := ParseAndValidateCLIArgs(tc.engine, tc.args); err != nil {
+			t.Fatalf("expected valid CLIArgs %q (%s) to pass, got error: %v", tc.args, tc.engine, err)
+		}
+	}
+
+	// 2. Backslash SQL escaping in MySQL/StarRocks/ClickHouse vs standard SQL in Postgres/SQLite
+	mysqlUpd, err := buildUpdateRowSQL("mysql", "appdb", SQLUpdateRowRequest{
+		Table: "files",
+		Set:   map[string]any{"path": `C:\temp\`, "note": `a\'b`},
+		Where: map[string]any{"id": "1"},
+	})
+	if err != nil {
+		t.Fatalf("mysql backslash buildUpdateRowSQL failed: %v", err)
+	}
+	wantMySQL := "UPDATE `appdb`.`files` SET `note` = 'a\\\\''b', `path` = 'C:\\\\temp\\\\' WHERE `id` = '1' LIMIT 1;"
+	if mysqlUpd != wantMySQL {
+		t.Fatalf("mysql backslash escaping mismatch:\ngot:  %s\nwant: %s", mysqlUpd, wantMySQL)
+	}
+
+	pgUpd, err := buildUpdateRowSQL("postgres", "appdb", SQLUpdateRowRequest{
+		Table: "files",
+		Set:   map[string]any{"path": `C:\temp\`},
+		Where: map[string]any{"id": "1"},
+	})
+	if err != nil {
+		t.Fatalf("postgres backslash buildUpdateRowSQL failed: %v", err)
+	}
+	if pgUpd != `UPDATE "files" SET "path" = 'C:\temp\' WHERE "id" = '1';` {
+		t.Fatalf("postgres should not double backslashes, got: %s", pgUpd)
+	}
+
+	var mysqlExp bytes.Buffer
+	err = FormatResultAsExportForEngine(&model.SQLQueryResult{
+		Columns: []string{"path"},
+		Rows:    [][]any{{`C:\`}},
+	}, "mysql", "files", "sql", &mysqlExp)
+	if err != nil {
+		t.Fatalf("mysql sql export failed: %v", err)
+	}
+	if !strings.Contains(mysqlExp.String(), `'C:\\'`) {
+		t.Fatalf("expected backslash-escaped MySQL INSERT literal, got: %s", mysqlExp.String())
+	}
+
+	// 3. Pure-Go SQLite URI parameter injection MUST NOT bypass read-only mode
+	if got := encodeSQLiteURIPath("/tmp/a?mode=rwc#frag%20.db"); got != "/tmp/a%3Fmode=rwc%23frag%2520.db" {
+		t.Fatalf("unexpected encodeSQLiteURIPath: %q", got)
+	}
+	tmpDir := t.TempDir()
+	trickyFile := filepath.Join(tmpDir, "tricky?mode=rwc#.db")
+	ctx := context.Background()
+	if _, err := execSQLiteGoOnFile(ctx, trickyFile, "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);", 10, false, false); err != nil {
+		t.Fatalf("create tricky sqlite file failed: %v", err)
+	}
+	// Attempting a write with connReadOnly=true on the `?mode=rwc#` filename MUST fail
+	if _, err := execSQLiteGoOnFile(ctx, trickyFile, "INSERT INTO t VALUES (2);", 10, true, false); err == nil {
+		t.Fatal("expected read-only SQLite write on filename with '?mode=rwc#' to be rejected")
+	}
+	// Reading must still work cleanly
+	roRes, err := execSQLiteGoOnFile(ctx, trickyFile, "SELECT id FROM t;", 10, true, true)
+	if err != nil || roRes.RowCount != 1 {
+		t.Fatalf("expected read-only SELECT on tricky filename to return 1 row, got %+v err=%v", roRes, err)
+	}
+
+	// 4. PrepareSudoCommandWithStdin MUST strip embedded CR/LF in SSH password so stdin cannot split/leak
+	vault, _ := crypto.NewVault(bytes.Repeat([]byte{9}, 32))
+	sshMgr := sshmgr.NewManager(nil, vault)
+	encDirtyPw, _ := vault.Encrypt("line1\nline2\r\n")
+	_, wrappedStdin := sshMgr.PrepareSudoCommandWithStdin(&model.Host{Username: "ubuntu", PasswordEnc: encDirtyPw}, "cmd", "inner-secret\n", true, "postgres")
+	if wrappedStdin != "line1line2\ninner-secret\n" {
+		t.Fatalf("expected embedded CR/LF stripped from sudo password line, got %q", wrappedStdin)
+	}
+}

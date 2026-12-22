@@ -312,6 +312,12 @@ func matchKeywordAt(s string, idx int, kw string) bool {
 	return true
 }
 
+// encodeSQLiteURIPath percent-encodes characters with special meaning in SQLite file: URIs
+// so database file paths cannot inject or override query parameters such as mode=ro.
+func encodeSQLiteURIPath(p string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(p)
+}
+
 func execSQLiteGoOnFile(ctx context.Context, filePath string, sqlText string, maxRows int, connReadOnly bool, queryReadOnly bool) (*model.SQLQueryResult, error) {
 	start := time.Now()
 	fileExists := false
@@ -338,7 +344,7 @@ func execSQLiteGoOnFile(ctx context.Context, filePath string, sqlText string, ma
 		if openRO {
 			params += "&_pragma=query_only(ON)&mode=ro"
 		}
-		dsn = fmt.Sprintf("file:%s?%s", filePath, params)
+		dsn = fmt.Sprintf("file:%s?%s", encodeSQLiteURIPath(filePath), params)
 	}
 
 	db, err := sql.Open("sqlite", dsn)
@@ -540,7 +546,7 @@ printf '__META__ %%s %%s %%s %%s\n' "$sz" "$wal" "$h" "$__db"
 	// 3. Execute SQL locally using built-in modernc.org/sqlite
 	if (connReadOnly || queryReadOnly) && hasWAL {
 		// Replay WAL into isolated temp copy first so query_only reads see latest WAL transactions
-		if replayDB, rerr := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", localDB)); rerr == nil {
+		if replayDB, rerr := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", encodeSQLiteURIPath(localDB))); rerr == nil {
 			_, _ = replayDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 			_ = replayDB.Close()
 		}
@@ -612,6 +618,7 @@ fi
 	}
 
 	pushScript := fmt.Sprintf(`set -e
+umask 077
 __db=%s
 __dir=$(dirname "$__db")
 __tmp="${__dir}/.webops-sqlite.$$.tmp"
@@ -619,7 +626,10 @@ trap 'rm -f "$__tmp"' EXIT INT TERM
 cat > "$__tmp"
 %s
 if [ -f "$__db" ]; then
-  chmod --reference="$__db" "$__tmp" 2>/dev/null || true
+  chmod --reference="$__db" "$__tmp" 2>/dev/null || {
+    __m=$(stat -c '%%a' "$__db" 2>/dev/null || stat -f '%%Lp' "$__db" 2>/dev/null || true)
+    if [ -n "$__m" ]; then chmod "$__m" "$__tmp" 2>/dev/null || true; fi
+  }
 fi
 mv -f "$__tmp" "$__db"
 rm -f "${__db}-wal" "${__db}-shm"

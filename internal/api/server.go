@@ -559,7 +559,8 @@ func (s *Server) Router() *gin.Engine {
 					inject := []byte(`<head>` + "\n    " + `<base href="` + esc + `/" />` + "\n    " + `<meta name="webops-base-path" content="` + esc + `" />`)
 					indexBytes = bytes.Replace(indexBytes, []byte("<head>"), inject, 1)
 				}
-				c.Header("Cache-Control", "no-cache")
+				c.Writer.Header().Add("Vary", "X-Forwarded-Prefix")
+				c.Header("Cache-Control", "no-store")
 				c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
 			})
 		}

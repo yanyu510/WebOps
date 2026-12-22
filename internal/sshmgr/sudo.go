@@ -30,7 +30,7 @@ func (m *Manager) prepareSudoCommand(host *model.Host, command string, useSudo b
 	var pw string
 	if host.PasswordEnc != "" {
 		if dec, err := m.vault.Decrypt(host.PasswordEnc); err == nil {
-			pw = strings.TrimRight(dec, "\r\n")
+			pw = strings.ReplaceAll(strings.ReplaceAll(dec, "\r", ""), "\n", "")
 		}
 	}
 
@@ -97,7 +97,7 @@ func (m *Manager) PrepareSudoCommandWithStdin(host *model.Host, command string, 
 	var pw string
 	if host != nil && host.PasswordEnc != "" && sshUser != "root" {
 		if dec, err := m.vault.Decrypt(host.PasswordEnc); err == nil {
-			pw = strings.TrimRight(dec, "\r\n")
+			pw = strings.ReplaceAll(strings.ReplaceAll(dec, "\r", ""), "\n", "")
 		}
 	}
 

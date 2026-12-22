@@ -71,12 +71,16 @@ function isStrictNumericString(s: string): boolean {
   return /^-?\d+(?:\.\d+)?$/.test(s);
 }
 
-function formatSQLInsertLiteral(val: unknown): string {
+function formatSQLInsertLiteral(engine: string, val: unknown): string {
   if (val === null || val === undefined) return 'NULL';
   if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
   if (typeof val === 'number' && Number.isFinite(val)) return String(val);
   const s = typeof val === 'object' ? JSON.stringify(val) : String(val);
   if (isStrictNumericString(s)) return s;
+  const eng = (engine || '').toLowerCase().trim();
+  if (eng === 'mysql' || eng === 'starrocks' || eng === 'clickhouse') {
+    return `'${s.replace(/\0/g, '').replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
+  }
   return `'${s.replace(/'/g, "''")}'`;
 }
 
@@ -92,7 +96,7 @@ export function buildSQLInsertContent(
   for (const row of rows) {
     const vals: string[] = [];
     for (let i = 0; i < columns.length; i++) {
-      vals.push(formatSQLInsertLiteral(i < row.length ? row[i] : null));
+      vals.push(formatSQLInsertLiteral(engine, i < row.length ? row[i] : null));
     }
     lines.push(`INSERT INTO ${tbl} (${colList}) VALUES (${vals.join(', ')});`);
   }

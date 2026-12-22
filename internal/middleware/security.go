@@ -230,9 +230,24 @@ func QuotePGIdent(ident string) string {
 	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
 }
 
-// QuoteSQLString quotes a single-quoted SQL string literal.
+// QuoteSQLString quotes a single-quoted SQL string literal (standard SQL: PostgreSQL / SQLite).
 func QuoteSQLString(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// QuoteSQLStringForEngine quotes a single-quoted SQL string literal using dialect-appropriate escaping.
+// MySQL, StarRocks, and ClickHouse treat backslashes as escape characters by default, so '\' must be
+// doubled before escaping single quotes (preventing a trailing '\' from escaping the closing quote).
+func QuoteSQLStringForEngine(engine, s string) string {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "mysql", "starrocks", "clickhouse":
+		s = strings.ReplaceAll(s, "\x00", "")
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `'`, `''`)
+		return "'" + s + "'"
+	default:
+		return QuoteSQLString(s)
+	}
 }
 
 // StripLeadingSQLComments removes leading whitespace, -- line comments, # comments, and /* ... */ block comments.

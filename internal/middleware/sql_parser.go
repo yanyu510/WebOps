@@ -377,10 +377,10 @@ func FormatResultAsExportForEngine(res *model.SQLQueryResult, engine string, tab
 						if isStrictNumeric(valStr) {
 							buf.WriteString(valStr)
 						} else {
-							buf.WriteString(QuoteSQLString(valStr))
+							buf.WriteString(QuoteSQLStringForEngine(engine, valStr))
 						}
 					} else {
-						buf.WriteString(QuoteSQLString(valStr))
+						buf.WriteString(QuoteSQLStringForEngine(engine, valStr))
 					}
 				}
 			}

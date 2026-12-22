@@ -30,28 +30,134 @@ type MWCLIOptionsResult struct {
 	Warning  string        `json:"warning,omitempty"`
 }
 
-// blockedCLIFlags prevents shell/command-execution or arbitrary local file write escapes through custom CLI args.
+// blockedCLIFlags prevents shell/command-execution, arbitrary local file access,
+// or target/credential overrides through custom CLI args.
 var blockedCLIFlags = map[string]bool{
-	"--pager":          true,
-	"--tee":            true,
-	"--init-command":   true,
-	"--execute":        true,
-	"--exec":           true,
-	"-e":               true,
-	"-c":               true,
-	"--command":        true,
-	"-f":               true,
-	"--file":           true,
-	"-o":               true,
-	"--output":         true,
-	"-init":            true,
-	"--init":           true,
-	"-cmd":             true,
-	"--cmd":            true,
-	"--load-extension": true,
-	"--eval":           true,
-	"--evalsha":        true,
-	"--ldb":            true,
+	// Command / shell / file execution & output redirection
+	"--pager":                true,
+	"--tee":                  true,
+	"--init-command":         true,
+	"--execute":              true,
+	"--exec":                 true,
+	"--command":              true,
+	"--file":                 true,
+	"--output":               true,
+	"--log-file":             true,
+	"-init":                  true,
+	"--init":                 true,
+	"-cmd":                   true,
+	"--cmd":                  true,
+	"-output":                true,
+	"-vfs":                   true,
+	"--vfs":                  true,
+	"-deserialize":           true,
+	"--deserialize":          true,
+	"-unsafe-testing":        true,
+	"--unsafe-testing":       true,
+	"-append":                true,
+	"--append":               true,
+	"-zip":                   true,
+	"--zip":                  true,
+	"-a":                     true,
+	"--load-extension":       true,
+	"--plugin-dir":           true,
+	"--local-infile":         true,
+	"--enable-local-infile":  true,
+	"--query":                true,
+	"--queries-file":         true,
+	"--eval":                 true,
+	"--evalsha":              true,
+	"--ldb":                  true,
+	"--pipe":                 true,
+	"--rdb":                  true,
+	"--functions-rdb":        true,
+	"--slave":                true,
+	"--replica":              true,
+	"--stat":                 true,
+	"--bigkeys":              true,
+	"--memkeys":              true,
+	"--hotkeys":              true,
+	"--scan":                 true,
+	"--cluster":              true,
+	"--latency":              true,
+	"--latency-history":      true,
+	"--latency-dist":         true,
+	"--intrinsic-latency":    true,
+	"--lru-test":             true,
+	// Target endpoint, credential & config-file overrides (prevents stored secret exfiltration)
+	"--host":                  true,
+	"--port":                  true,
+	"--user":                  true,
+	"--username":              true,
+	"--password":              true,
+	"--pass":                  true,
+	"--askpass":               true,
+	"--uri":                   true,
+	"--dbname":                true,
+	"--database":              true,
+	"--service":               true,
+	"--defaults-file":         true,
+	"--defaults-extra-file":   true,
+	"--defaults-group-suffix": true,
+	"--login-path":            true,
+	"--config-file":           true,
+	"--config":                true,
+	"--bootstrap-server":      true,
+	"--zookeeper":             true,
+}
+
+// knownBoolCLIFlags lists common boolean (no-value) CLI flags so positional tokens
+// appended right after them (e.g. `--compress evil` or `--tls FLUSHALL`) are rejected.
+var knownBoolCLIFlags = map[string]bool{
+	"--compress":                   true,
+	"-C":                           true,
+	"--skip-ssl":                   true,
+	"--ssl":                        true,
+	"--binary-as-hex":              true,
+	"--no-auto-rehash":             true,
+	"--no-defaults":                true,
+	"--verbose":                    true,
+	"--force":                      true,
+	"--skip-column-names":          true,
+	"--single-transaction":         true,
+	"-1":                           true,
+	"--echo-errors":                true,
+	"-b":                           true,
+	"--no-psqlrc":                  true,
+	"-X":                           true,
+	"--quiet":                      true,
+	"-q":                           true,
+	"--secure":                     true,
+	"--accept-invalid-certificate": true,
+	"--tls":                        true,
+	"--insecure":                   true,
+	"--no-auth-warning":            true,
+	"--raw":                        true,
+	"--no-raw":                     true,
+	"--quoted-input":               true,
+	"-3":                           true,
+	"-c":                           true,
+	"-readonly":                    true,
+	"-bail":                        true,
+	"-nofollow":                    true,
+	"-batch":                       true,
+	"-header":                      true,
+	"-noheader":                    true,
+	"-echo":                        true,
+}
+
+// redisValueCLIFlags restricts which redis-cli flags may consume a separate following value token,
+// preventing stray positional tokens from being executed as arbitrary Redis commands (e.g. FLUSHALL).
+var redisValueCLIFlags = map[string]bool{
+	"-s":                 true,
+	"-n":                 true,
+	"--cacert":           true,
+	"--cacertdir":        true,
+	"--cert":             true,
+	"--key":              true,
+	"--sni":              true,
+	"--tls-ciphers":      true,
+	"--tls-ciphersuites": true,
 }
 
 // skipHelpFlags omits informational/help flags that make no sense in a persistent connection config.
@@ -136,24 +242,90 @@ func ParseCLIArgs(raw string) ([]string, error) {
 }
 
 func isFlagBlocked(engine, tok string) (string, bool) {
-	low := strings.ToLower(strings.TrimSpace(tok))
-	flagPart := low
-	if eq := strings.IndexByte(low, '='); eq >= 0 {
-		flagPart = low[:eq]
-	}
-	// Allow -c (cluster) for redis-cli and -f is still blocked
-	if engine == "redis" && flagPart == "-c" {
+	trimmed := strings.TrimSpace(tok)
+	if trimmed == "" {
 		return "", false
 	}
-	// Allow -e? No, keep -e blocked everywhere.
-	// Block psql --pset=pager=... or -P pager=...
+	if trimmed == "-" || trimmed == "--" {
+		return trimmed, true
+	}
+	low := strings.ToLower(trimmed)
+	rawFlag := trimmed
+	flagPart := low
+	if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+		rawFlag = trimmed[:eq]
+		flagPart = low[:eq]
+	}
+
+	// Block psql pager overrides (--pset=pager=... or any pager= inside token)
 	if engine == "postgres" && (strings.HasPrefix(low, "--pset=pager") || strings.Contains(low, "pager=")) {
 		return flagPart, true
 	}
+
+	// Blocked long flags and exact single-dash flags (RCE, file access, target/credential overrides)
 	if blockedCLIFlags[flagPart] {
 		return flagPart, true
 	}
+
+	// Single-dash flags (`-x`, attached `-xVALUE`, or bundled `-xy`)
+	if strings.HasPrefix(rawFlag, "-") && !strings.HasPrefix(rawFlag, "--") {
+		if engine == "sqlite" {
+			// sqlite3 uses single-dash word flags (e.g. -readonly, -bail); dangerous ones are in blockedCLIFlags above
+			return "", false
+		}
+		// For POSIX getopt CLIs (mysql, psql, clickhouse-client, redis-cli, kafka-*.sh),
+		// reject attached short-flag values and bundled clusters (e.g. -esystem, -c\!id, -Ce, -Ppager=sh, -h1.2.3.4).
+		if len(rawFlag) > 2 {
+			return rawFlag, true
+		}
+		if len(rawFlag) == 2 {
+			switch rawFlag[1] {
+			case 'e', 'f', 'o', 'h', 'p', 'u', 'U', 'a', 'd', 'D', 'L':
+				return rawFlag, true
+			case 'c':
+				// Allow exact `-c` (cluster mode) for redis-cli only
+				if engine == "redis" && trimmed == "-c" {
+					return "", false
+				}
+				return rawFlag, true
+			case 'P':
+				// MySQL/StarRocks `-P` overrides port; psql `-P` is --pset (checked for pager below)
+				if engine != "postgres" {
+					return rawFlag, true
+				}
+			case 'q':
+				// ClickHouse `-q` is --query; psql `-q` is --quiet
+				if engine == "clickhouse" {
+					return rawFlag, true
+				}
+			case 'W':
+				if engine == "postgres" {
+					return rawFlag, true
+				}
+			case 'x', 'X', 'r', 'i':
+				if engine == "redis" {
+					return rawFlag, true
+				}
+			}
+		}
+	}
 	return "", false
+}
+
+func flagTakesSeparateValue(engine, tok string) bool {
+	if strings.Contains(tok, "=") {
+		return false
+	}
+	if engine == "redis" {
+		return redisValueCLIFlags[tok] || redisValueCLIFlags[strings.ToLower(tok)]
+	}
+	if engine == "clickhouse" && tok == "-s" {
+		return false
+	}
+	if knownBoolCLIFlags[tok] || knownBoolCLIFlags[strings.ToLower(tok)] {
+		return false
+	}
+	return true
 }
 
 // ParseAndValidateCLIArgs tokenizes and validates custom CLI arguments for a given middleware engine.
@@ -167,19 +339,34 @@ func ParseAndValidateCLIArgs(engine, raw string) ([]string, error) {
 		return nil, err
 	}
 	eng := strings.ToLower(strings.TrimSpace(engine))
-	for i, tok := range tokens {
+	prevFlag := ""
+	prevCanTakeValue := false
+
+	for _, tok := range tokens {
 		if strings.ContainsAny(tok, "\r\n\x00") {
 			return nil, fmt.Errorf("invalid control character in CLI argument %q", tok)
 		}
-		if flag, blocked := isFlagBlocked(eng, tok); blocked {
-			return nil, fmt.Errorf("CLI flag %q is blocked for security reasons", flag)
+		if strings.HasPrefix(tok, "-") {
+			if flag, blocked := isFlagBlocked(eng, tok); blocked {
+				return nil, fmt.Errorf("CLI flag %q is blocked for security reasons", flag)
+			}
+			prevFlag = tok
+			prevCanTakeValue = flagTakesSeparateValue(eng, tok)
+			continue
 		}
-		// Block `-P pager=...` (two-token form) for psql
-		if eng == "postgres" && (tok == "-P" || tok == "--pset") && i+1 < len(tokens) {
-			if strings.HasPrefix(strings.ToLower(tokens[i+1]), "pager") {
-				return nil, fmt.Errorf("CLI flag %q with pager is blocked for security reasons", tok)
+
+		// Non-flag token: only permitted immediately after a preceding flag that accepts a separate value
+		if !prevCanTakeValue {
+			return nil, fmt.Errorf("positional CLI argument %q is not allowed", tok)
+		}
+		// Block `-P pager=...` / `--pset pager=...` (two-token form) for psql
+		if eng == "postgres" && (prevFlag == "-P" || strings.EqualFold(prevFlag, "--pset")) {
+			if strings.Contains(strings.ToLower(tok), "pager") {
+				return nil, fmt.Errorf("CLI flag %q with pager is blocked for security reasons", prevFlag)
 			}
 		}
+		prevFlag = ""
+		prevCanTakeValue = false
 	}
 	return tokens, nil
 }
