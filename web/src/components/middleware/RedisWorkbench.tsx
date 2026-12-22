@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  Check,
   Clock,
   Download,
   KeyRound,
   Loader2,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -18,6 +20,7 @@ import {
 import { api, apiDownload } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { confirmDialog, toast } from '../../stores/feedbackStore';
+import { exportRowsToCSV } from '../../utils/resultExport';
 import type {
   MiddlewareConnection,
   RedisInfoSummary,
@@ -66,6 +69,16 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   const [newVal, setNewVal] = useState('');
   const [newScore, setNewScore] = useState('0');
   const [savingAction, setSavingAction] = useState<string>('');
+  const [editingRow, setEditingRow] = useState<{
+    type: 'hash' | 'list' | 'set' | 'zset';
+    rowKey: string;
+    index?: number;
+    oldField?: string;
+    oldValue?: string;
+    field: string;
+    value: string;
+    score: string;
+  } | null>(null);
   const [deletingKeys, setDeletingKeys] = useState(false);
   const [exportingJSON, setExportingJSON] = useState(false);
   const [importingJSON, setImportingJSON] = useState(false);
@@ -79,8 +92,9 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   const [nkValue, setNkValue] = useState('');
   const [nkTTL, setNkTTL] = useState('');
 
-  // Command Console
+  // Command Console (multi-line scratchpad with Run All + Run Selected)
   const [cmdInput, setCmdInput] = useState('');
+  const [selectedCmdText, setSelectedCmdText] = useState('');
   const [cmdLogs, setCmdLogs] = useState<{ cmd: string; output: string; error?: boolean; ms: number }[]>([]);
   const [runningCmd, setRunningCmd] = useState(false);
 
@@ -112,6 +126,7 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   const loadKeyDetail = useCallback(
     async (key: string) => {
       setSelectedKey(key);
+      setEditingRow(null);
       setLoadingKey(true);
       try {
         const res = await api.get<RedisKeyDetail>(
@@ -175,10 +190,86 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
         await loadKeyDetail(payload.key);
       }
       void scanKeys(true);
+      return true;
     } catch (err: any) {
       toast.error(err.message);
+      return false;
     } finally {
       setSavingAction('');
+    }
+  };
+
+  const commitInlineRedisEdit = async () => {
+    if (!editingRow || !keyDetail) return;
+    if (editingRow.type === 'hash') {
+      if (!editingRow.field.trim()) {
+        toast.warning(L('Field 不能为空', 'Field cannot be empty'));
+        return;
+      }
+      const ok = await mutateKey(
+        {
+          key: keyDetail.key,
+          type: 'hash',
+          action: 'update',
+          oldField: editingRow.oldField,
+          field: editingRow.field,
+          value: editingRow.value,
+        },
+        L('Hash 字段已更新', 'Hash field updated'),
+        `edit:${editingRow.rowKey}`
+      );
+      if (ok) setEditingRow(null);
+      return;
+    }
+    if (editingRow.type === 'list') {
+      const ok = await mutateKey(
+        {
+          key: keyDetail.key,
+          type: 'list',
+          action: 'update',
+          index: editingRow.index ?? 0,
+          value: editingRow.value,
+        },
+        L('List 元素已更新', 'List item updated'),
+        `edit:${editingRow.rowKey}`
+      );
+      if (ok) setEditingRow(null);
+      return;
+    }
+    if (editingRow.type === 'set') {
+      const ok = await mutateKey(
+        {
+          key: keyDetail.key,
+          type: 'set',
+          action: 'update',
+          oldValue: editingRow.oldValue,
+          value: editingRow.value,
+        },
+        L('Set 成员已更新', 'Set member updated'),
+        `edit:${editingRow.rowKey}`
+      );
+      if (ok) setEditingRow(null);
+      return;
+    }
+    if (editingRow.type === 'zset') {
+      const scoreNum = Number(editingRow.score);
+      if (Number.isNaN(scoreNum)) {
+        toast.warning(L('Score 必须为有效数字', 'Score must be a valid number'));
+        return;
+      }
+      const ok = await mutateKey(
+        {
+          key: keyDetail.key,
+          type: 'zset',
+          action: 'update',
+          oldValue: editingRow.oldValue,
+          value: editingRow.value,
+          score: scoreNum,
+        },
+        L('ZSet 成员已更新', 'ZSet member updated'),
+        `edit:${editingRow.rowKey}`
+      );
+      if (ok) setEditingRow(null);
     }
   };
 
@@ -232,34 +323,88 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   };
 
   const handleRunCommand = async (cmdOverride?: string, confirmDangerous = false) => {
-    const line = (cmdOverride ?? cmdInput).trim();
-    if (!line) return;
+    const raw = (cmdOverride ?? cmdInput).trim();
+    if (!raw) {
+      toast.warning(L('请输入或选中要执行的 Redis 命令', 'Enter or select a Redis command to run'));
+      return;
+    }
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#') && !l.startsWith('//'));
+    if (lines.length === 0) return;
+
     setRunningCmd(true);
     try {
-      const res = await api.post<{ output: string; durationMs: number }>(`/api/mw/redis/${conn.id}/command`, {
-        db: dbIdx,
-        command: line,
-        confirmDangerous,
-      });
-      setCmdLogs((prev) => [{ cmd: line, output: res.output || '(nil)', ms: res.durationMs }, ...prev.slice(0, 49)]);
-      if (!cmdOverride) setCmdInput('');
-    } catch (err: any) {
-      if (err.status === 428 && err.data?.confirmError) {
-        const ok = await confirmDialog({
-          title: L('高危 Redis 操作确认', 'Confirm Dangerous Redis Action'),
-          message: `${err.message}`,
-          confirmText: L('确认执行', 'Execute'),
-          danger: true,
-        });
-        if (ok) {
-          await handleRunCommand(line, true);
+      for (const line of lines) {
+        try {
+          const res = await api.post<{ output: string; durationMs: number }>(`/api/mw/redis/${conn.id}/command`, {
+            db: dbIdx,
+            command: line,
+            confirmDangerous,
+          });
+          setCmdLogs((prev) => [{ cmd: line, output: res.output || '(nil)', ms: res.durationMs }, ...prev.slice(0, 49)]);
+        } catch (err: any) {
+          if (err.status === 428 && err.data?.confirmError) {
+            const ok = await confirmDialog({
+              title: L('高危 Redis 操作确认', 'Confirm Dangerous Redis Action'),
+              message: `${err.message}`,
+              confirmText: L('确认执行', 'Execute'),
+              danger: true,
+            });
+            if (ok) {
+              const res2 = await api.post<{ output: string; durationMs: number }>(`/api/mw/redis/${conn.id}/command`, {
+                db: dbIdx,
+                command: line,
+                confirmDangerous: true,
+              });
+              setCmdLogs((prev) => [{ cmd: line, output: res2.output || '(nil)', ms: res2.durationMs }, ...prev.slice(0, 49)]);
+            }
+            continue;
+          }
+          setCmdLogs((prev) => [{ cmd: line, output: err.message, error: true, ms: 0 }, ...prev.slice(0, 49)]);
         }
-        return;
       }
-      setCmdLogs((prev) => [{ cmd: line, output: err.message, error: true, ms: 0 }, ...prev.slice(0, 49)]);
     } finally {
       setRunningCmd(false);
     }
+  };
+
+  const handleExportKeysCSV = () => {
+    if (keys.length === 0) {
+      toast.warning(L('当前没有可导出的键列表', 'No scanned keys to export'));
+      return;
+    }
+    const rows = keys.map((k) => [k.key, k.type, k.ttl]);
+    const fname = exportRowsToCSV(['key', 'type', 'ttl'], rows, `${conn.name}_db${dbIdx}_keys`);
+    toast.success(L(`已导出 CSV：${fname}`, `Exported CSV: ${fname}`));
+  };
+
+  const handleExportCurrentKeyCSV = () => {
+    if (!keyDetail) return;
+    let cols: string[] = [];
+    let rows: unknown[][] = [];
+    if (keyDetail.type === 'string') {
+      cols = ['key', 'type', 'ttl', 'value'];
+      rows = [[keyDetail.key, 'string', keyDetail.ttl, keyDetail.value ?? '']];
+    } else if (keyDetail.type === 'hash') {
+      cols = ['field', 'value'];
+      rows = ((keyDetail.value as { field: string; value: string }[]) || []).map((r) => [r.field, r.value]);
+    } else if (keyDetail.type === 'list' || keyDetail.type === 'set') {
+      cols = ['index', 'value'];
+      rows = ((keyDetail.value as string[]) || []).map((v, i) => [i, v]);
+    } else if (keyDetail.type === 'zset') {
+      cols = ['score', 'member'];
+      rows = ((keyDetail.value as { member: string; score: number }[]) || []).map((r) => [r.score, r.member]);
+    } else if (keyDetail.type === 'stream') {
+      cols = ['id', 'fields'];
+      rows = ((keyDetail.value as { id: string; fields: Record<string, string> }[]) || []).map((r) => [
+        r.id,
+        JSON.stringify(r.fields || {}),
+      ]);
+    }
+    const fname = exportRowsToCSV(cols, rows, `${conn.name}_${keyDetail.key}`);
+    toast.success(L(`已导出 CSV：${fname}`, `Exported CSV: ${fname}`));
   };
 
   const handleExportJSON = async () => {
@@ -336,6 +481,15 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
               ))}
             </select>
           </div>
+
+          <button
+            onClick={handleExportKeysCSV}
+            disabled={keys.length === 0}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            {L('导出 CSV', 'Export CSV')}
+          </button>
 
           <button
             onClick={handleExportJSON}
@@ -542,6 +696,14 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                         </button>
                       )}
                     </div>
+                    <button
+                      onClick={handleExportCurrentKeyCSV}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                      title={L('导出当前键值内容为 CSV', 'Export current key data as CSV')}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {L('导出 CSV', 'CSV')}
+                    </button>
                     {!readOnly && (
                       <button
                         onClick={() => void handleDeleteKeys([keyDetail.key])}
@@ -629,33 +791,151 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                       </div>
                     )}
                     <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
+                      {!readOnly && (
+                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                          <span>{L('双击表格单元格或点击编辑按钮可直接修改字段与值', 'Double-click any cell or click Edit to modify field/value inline')}</span>
+                        </div>
+                      )}
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[var(--bg-table-head)] text-[var(--text-muted)]">
                           <tr>
-                            <th className="px-3 py-2">Field</th>
+                            <th className="w-56 px-3 py-2">Field</th>
                             <th className="px-3 py-2">Value</th>
-                            {!readOnly && <th className="w-16 px-3 py-2" />}
+                            {!readOnly && <th className="w-24 px-3 py-2 text-right">{L('操作', 'Actions')}</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-                          {((keyDetail.value as { field: string; value: string }[]) || []).map((row) => (
-                            <tr key={row.field}>
-                              <td className="px-3 py-1.5 font-medium text-[var(--text-primary)]">{row.field}</td>
-                              <td className="break-all px-3 py-1.5 text-[var(--text-secondary)]">{row.value}</td>
-                              {!readOnly && (
-                                <td className="px-3 py-1.5 text-right">
-                                  <button
-                                    onClick={() =>
-                                      void mutateKey({ key: keyDetail.key, type: 'hash', action: 'remove', field: row.field })
-                                    }
-                                    className="text-rose-400 hover:underline"
-                                  >
-                                    {L('删', 'Del')}
-                                  </button>
+                          {((keyDetail.value as { field: string; value: string }[]) || []).map((row) => {
+                            const rowKey = `hash:${row.field}`;
+                            const isEditing = editingRow?.type === 'hash' && editingRow.rowKey === rowKey;
+                            const isSaving = savingAction === `edit:${rowKey}`;
+                            return (
+                              <tr key={row.field} className={isEditing ? 'bg-sky-500/5' : 'hover:bg-[var(--bg-surface-hover)]'}>
+                                <td
+                                  onDoubleClick={() => {
+                                    if (readOnly) return;
+                                    setEditingRow({
+                                      type: 'hash',
+                                      rowKey,
+                                      oldField: row.field,
+                                      field: row.field,
+                                      value: row.value,
+                                      score: '0',
+                                    });
+                                  }}
+                                  className="px-3 py-1.5 font-medium text-[var(--text-primary)]"
+                                >
+                                  {isEditing ? (
+                                    <input
+                                      disabled={isSaving}
+                                      value={editingRow.field}
+                                      onChange={(e) =>
+                                        setEditingRow((prev) => (prev ? { ...prev, field: e.target.value } : prev))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void commitInlineRedisEdit();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingRow(null);
+                                        }
+                                      }}
+                                      className="ops-input w-full rounded px-2 py-0.5 font-mono text-xs"
+                                    />
+                                  ) : (
+                                    row.field
+                                  )}
                                 </td>
-                              )}
-                            </tr>
-                          ))}
+                                <td
+                                  onDoubleClick={() => {
+                                    if (readOnly) return;
+                                    setEditingRow({
+                                      type: 'hash',
+                                      rowKey,
+                                      oldField: row.field,
+                                      field: row.field,
+                                      value: row.value,
+                                      score: '0',
+                                    });
+                                  }}
+                                  className="break-all px-3 py-1.5 text-[var(--text-secondary)]"
+                                >
+                                  {isEditing ? (
+                                    <input
+                                      autoFocus
+                                      disabled={isSaving}
+                                      value={editingRow.value}
+                                      onChange={(e) =>
+                                        setEditingRow((prev) => (prev ? { ...prev, value: e.target.value } : prev))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void commitInlineRedisEdit();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingRow(null);
+                                        }
+                                      }}
+                                      className="ops-input w-full rounded px-2 py-0.5 font-mono text-xs"
+                                    />
+                                  ) : (
+                                    row.value
+                                  )}
+                                </td>
+                                {!readOnly && (
+                                  <td className="px-3 py-1.5 text-right">
+                                    {isEditing ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          onClick={() => void commitInlineRedisEdit()}
+                                          disabled={isSaving}
+                                          className="rounded bg-emerald-600 p-1 text-white hover:bg-emerald-500 disabled:opacity-50"
+                                          title={L('保存 (Enter)', 'Save (Enter)')}
+                                        >
+                                          {isSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                                        </button>
+                                        <button
+                                          onClick={() => setEditingRow(null)}
+                                          disabled={isSaving}
+                                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                                          title={L('取消 (Esc)', 'Cancel (Esc)')}
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-2">
+                                        <button
+                                          onClick={() =>
+                                            setEditingRow({
+                                              type: 'hash',
+                                              rowKey,
+                                              oldField: row.field,
+                                              field: row.field,
+                                              value: row.value,
+                                              score: '0',
+                                            })
+                                          }
+                                          className="text-sky-400 hover:underline"
+                                          title={L('行内编辑', 'Edit inline')}
+                                        >
+                                          <Pencil className="inline h-3 w-3" />
+                                        </button>
+                                        <button
+                                          onClick={() =>
+                                            void mutateKey({ key: keyDetail.key, type: 'hash', action: 'remove', field: row.field })
+                                          }
+                                          className="text-rose-400 hover:underline"
+                                        >
+                                          {L('删', 'Del')}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -686,33 +966,120 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                       </div>
                     )}
                     <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
+                      {!readOnly && (
+                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                          <span>{L('双击表格单元格或点击编辑按钮可直接更新元素值', 'Double-click any item or click Edit to update inline')}</span>
+                        </div>
+                      )}
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[var(--bg-table-head)] text-[var(--text-muted)]">
                           <tr>
                             <th className="w-14 px-3 py-2">#</th>
                             <th className="px-3 py-2">{L('元素值', 'Member / Item')}</th>
-                            {!readOnly && <th className="w-16 px-3 py-2" />}
+                            {!readOnly && <th className="w-24 px-3 py-2 text-right">{L('操作', 'Actions')}</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-                          {((keyDetail.value as string[]) || []).map((val, idx) => (
-                            <tr key={`${idx}-${val}`}>
-                              <td className="px-3 py-1.5 text-[var(--text-faint)]">{idx}</td>
-                              <td className="break-all px-3 py-1.5 text-[var(--text-primary)]">{val}</td>
-                              {!readOnly && (
-                                <td className="px-3 py-1.5 text-right">
-                                  <button
-                                    onClick={() =>
-                                      void mutateKey({ key: keyDetail.key, type: keyDetail.type, action: 'remove', value: val })
-                                    }
-                                    className="text-rose-400 hover:underline"
-                                  >
-                                    {L('删', 'Del')}
-                                  </button>
+                          {((keyDetail.value as string[]) || []).map((val, idx) => {
+                            const kType = keyDetail.type as 'list' | 'set';
+                            const rowKey = `${kType}:${idx}`;
+                            const isEditing = editingRow?.type === kType && editingRow.rowKey === rowKey;
+                            const isSaving = savingAction === `edit:${rowKey}`;
+                            return (
+                              <tr key={`${idx}-${val}`} className={isEditing ? 'bg-sky-500/5' : 'hover:bg-[var(--bg-surface-hover)]'}>
+                                <td className="px-3 py-1.5 text-[var(--text-faint)]">{idx}</td>
+                                <td
+                                  onDoubleClick={() => {
+                                    if (readOnly) return;
+                                    setEditingRow({
+                                      type: kType,
+                                      rowKey,
+                                      index: idx,
+                                      oldValue: val,
+                                      field: '',
+                                      value: val,
+                                      score: '0',
+                                    });
+                                  }}
+                                  className="break-all px-3 py-1.5 text-[var(--text-primary)]"
+                                >
+                                  {isEditing ? (
+                                    <input
+                                      autoFocus
+                                      disabled={isSaving}
+                                      value={editingRow.value}
+                                      onChange={(e) =>
+                                        setEditingRow((prev) => (prev ? { ...prev, value: e.target.value } : prev))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void commitInlineRedisEdit();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingRow(null);
+                                        }
+                                      }}
+                                      className="ops-input w-full rounded px-2 py-0.5 font-mono text-xs"
+                                    />
+                                  ) : (
+                                    val
+                                  )}
                                 </td>
-                              )}
-                            </tr>
-                          ))}
+                                {!readOnly && (
+                                  <td className="px-3 py-1.5 text-right">
+                                    {isEditing ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          onClick={() => void commitInlineRedisEdit()}
+                                          disabled={isSaving}
+                                          className="rounded bg-emerald-600 p-1 text-white hover:bg-emerald-500 disabled:opacity-50"
+                                          title={L('保存 (Enter)', 'Save (Enter)')}
+                                        >
+                                          {isSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                                        </button>
+                                        <button
+                                          onClick={() => setEditingRow(null)}
+                                          disabled={isSaving}
+                                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                                          title={L('取消 (Esc)', 'Cancel (Esc)')}
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-2">
+                                        <button
+                                          onClick={() =>
+                                            setEditingRow({
+                                              type: kType,
+                                              rowKey,
+                                              index: idx,
+                                              oldValue: val,
+                                              field: '',
+                                              value: val,
+                                              score: '0',
+                                            })
+                                          }
+                                          className="text-sky-400 hover:underline"
+                                          title={L('行内编辑', 'Edit inline')}
+                                        >
+                                          <Pencil className="inline h-3 w-3" />
+                                        </button>
+                                        <button
+                                          onClick={() =>
+                                            void mutateKey({ key: keyDetail.key, type: keyDetail.type, action: 'remove', value: val })
+                                          }
+                                          className="text-rose-400 hover:underline"
+                                        >
+                                          {L('删', 'Del')}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -757,33 +1124,153 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                       </div>
                     )}
                     <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
+                      {!readOnly && (
+                        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-1 text-[11px] text-[var(--text-muted)]">
+                          <span>{L('双击表格单元格或点击编辑按钮可直接修改 Score 或 Member', 'Double-click any cell or click Edit to modify Score or Member inline')}</span>
+                        </div>
+                      )}
                       <table className="w-full text-left text-xs">
                         <thead className="bg-[var(--bg-table-head)] text-[var(--text-muted)]">
                           <tr>
-                            <th className="w-28 px-3 py-2">Score</th>
+                            <th className="w-32 px-3 py-2">Score</th>
                             <th className="px-3 py-2">Member</th>
-                            {!readOnly && <th className="w-16 px-3 py-2" />}
+                            {!readOnly && <th className="w-24 px-3 py-2 text-right">{L('操作', 'Actions')}</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[var(--border-subtle)] font-mono">
-                          {((keyDetail.value as { member: string; score: number }[]) || []).map((row) => (
-                            <tr key={row.member}>
-                              <td className="px-3 py-1.5 text-sky-400">{row.score}</td>
-                              <td className="break-all px-3 py-1.5 text-[var(--text-primary)]">{row.member}</td>
-                              {!readOnly && (
-                                <td className="px-3 py-1.5 text-right">
-                                  <button
-                                    onClick={() =>
-                                      void mutateKey({ key: keyDetail.key, type: 'zset', action: 'remove', value: row.member })
-                                    }
-                                    className="text-rose-400 hover:underline"
-                                  >
-                                    {L('删', 'Del')}
-                                  </button>
+                          {((keyDetail.value as { member: string; score: number }[]) || []).map((row) => {
+                            const rowKey = `zset:${row.member}`;
+                            const isEditing = editingRow?.type === 'zset' && editingRow.rowKey === rowKey;
+                            const isSaving = savingAction === `edit:${rowKey}`;
+                            return (
+                              <tr key={row.member} className={isEditing ? 'bg-sky-500/5' : 'hover:bg-[var(--bg-surface-hover)]'}>
+                                <td
+                                  onDoubleClick={() => {
+                                    if (readOnly) return;
+                                    setEditingRow({
+                                      type: 'zset',
+                                      rowKey,
+                                      oldValue: row.member,
+                                      field: '',
+                                      value: row.member,
+                                      score: String(row.score),
+                                    });
+                                  }}
+                                  className="px-3 py-1.5 text-sky-400"
+                                >
+                                  {isEditing ? (
+                                    <input
+                                      autoFocus
+                                      type="number"
+                                      step="any"
+                                      disabled={isSaving}
+                                      value={editingRow.score}
+                                      onChange={(e) =>
+                                        setEditingRow((prev) => (prev ? { ...prev, score: e.target.value } : prev))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void commitInlineRedisEdit();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingRow(null);
+                                        }
+                                      }}
+                                      className="ops-input w-24 rounded px-2 py-0.5 font-mono text-xs"
+                                    />
+                                  ) : (
+                                    row.score
+                                  )}
                                 </td>
-                              )}
-                            </tr>
-                          ))}
+                                <td
+                                  onDoubleClick={() => {
+                                    if (readOnly) return;
+                                    setEditingRow({
+                                      type: 'zset',
+                                      rowKey,
+                                      oldValue: row.member,
+                                      field: '',
+                                      value: row.member,
+                                      score: String(row.score),
+                                    });
+                                  }}
+                                  className="break-all px-3 py-1.5 text-[var(--text-primary)]"
+                                >
+                                  {isEditing ? (
+                                    <input
+                                      disabled={isSaving}
+                                      value={editingRow.value}
+                                      onChange={(e) =>
+                                        setEditingRow((prev) => (prev ? { ...prev, value: e.target.value } : prev))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void commitInlineRedisEdit();
+                                        } else if (e.key === 'Escape') {
+                                          setEditingRow(null);
+                                        }
+                                      }}
+                                      className="ops-input w-full rounded px-2 py-0.5 font-mono text-xs"
+                                    />
+                                  ) : (
+                                    row.member
+                                  )}
+                                </td>
+                                {!readOnly && (
+                                  <td className="px-3 py-1.5 text-right">
+                                    {isEditing ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          onClick={() => void commitInlineRedisEdit()}
+                                          disabled={isSaving}
+                                          className="rounded bg-emerald-600 p-1 text-white hover:bg-emerald-500 disabled:opacity-50"
+                                          title={L('保存 (Enter)', 'Save (Enter)')}
+                                        >
+                                          {isSaving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                                        </button>
+                                        <button
+                                          onClick={() => setEditingRow(null)}
+                                          disabled={isSaving}
+                                          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                                          title={L('取消 (Esc)', 'Cancel (Esc)')}
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-2">
+                                        <button
+                                          onClick={() =>
+                                            setEditingRow({
+                                              type: 'zset',
+                                              rowKey,
+                                              oldValue: row.member,
+                                              field: '',
+                                              value: row.member,
+                                              score: String(row.score),
+                                            })
+                                          }
+                                          className="text-sky-400 hover:underline"
+                                          title={L('行内编辑', 'Edit inline')}
+                                        >
+                                          <Pencil className="inline h-3 w-3" />
+                                        </button>
+                                        <button
+                                          onClick={() =>
+                                            void mutateKey({ key: keyDetail.key, type: 'zset', action: 'remove', value: row.member })
+                                          }
+                                          className="text-rose-400 hover:underline"
+                                        >
+                                          {L('删', 'Del')}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -861,22 +1348,92 @@ export const RedisWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
       {/* Tab 2: Quick Console */}
       {subTab === 'console' && (
         <div className="flex min-h-0 flex-1 flex-col p-4">
-          <div className="mb-3 flex gap-2">
-            <input
+          <div className="mb-3 space-y-2">
+            <textarea
+              rows={3}
               value={cmdInput}
-              onChange={(e) => setCmdInput(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && void handleRunCommand()}
-              placeholder={L('输入 Redis 指令，如 GET mykey / DBSIZE / INFO memory ...', 'Enter Redis command, e.g. GET mykey / DBSIZE / INFO memory ...')}
-              className="ops-input flex-1 rounded-lg px-3 py-2 font-mono text-xs"
+              onChange={(e) => {
+                setCmdInput(e.target.value);
+                const el = e.currentTarget;
+                setSelectedCmdText(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+              }}
+              onSelect={(e) => {
+                const el = e.currentTarget;
+                setSelectedCmdText(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+              }}
+              onMouseUp={(e) => {
+                const el = e.currentTarget;
+                setSelectedCmdText(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+              }}
+              onKeyUp={(e) => {
+                const el = e.currentTarget;
+                setSelectedCmdText(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  const sel = el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd).trim() : '';
+                  if (e.shiftKey && sel) {
+                    void handleRunCommand(sel);
+                  } else {
+                    void handleRunCommand();
+                  }
+                }
+              }}
+              placeholder={L(
+                '输入一条或多条 Redis 指令（每行一条，支持拖选部分指令点击「选择执行」；⌘/Ctrl+Enter 执行全部，⌘/Ctrl+Shift+Enter 执行选中）\n例如：\nDBSIZE\nINFO memory',
+                'Enter one or more Redis commands (one per line; highlight lines and click "Run Selected"; ⌘/Ctrl+Enter runs all, ⌘/Ctrl+Shift+Enter runs selected)...'
+              )}
+              className="ops-input w-full resize-y rounded-lg bg-[var(--bg-code)] px-3 py-2 font-mono text-xs leading-relaxed"
             />
-            <button
-              onClick={() => void handleRunCommand()}
-              disabled={runningCmd}
-              className="keep-white inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              {runningCmd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-              {L('执行', 'Run')}
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRunCommand()}
+                  disabled={runningCmd || !cmdInput.trim()}
+                  className="keep-white inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  {runningCmd ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  {L('执行', 'Run')}
+                </button>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (!selectedCmdText.trim()) {
+                      toast.warning(L('请先在上方输入框拖选需要执行的命令', 'Select command text in the editor first'));
+                      return;
+                    }
+                    void handleRunCommand(selectedCmdText);
+                  }}
+                  disabled={runningCmd || !selectedCmdText.trim()}
+                  title={
+                    selectedCmdText.trim()
+                      ? L('仅执行当前选中的 Redis 命令 (⌘/Ctrl+Shift+Enter)', 'Run only the selected Redis command(s) (⌘/Ctrl+Shift+Enter)')
+                      : L('请先在编辑区选中需要执行的命令文本', 'Highlight command text to enable Run Selected')
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    selectedCmdText.trim()
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {L('选择执行', 'Run Selected')}
+                </button>
+              </div>
+              {cmdLogs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCmdLogs([])}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  {L('清空输出', 'Clear Output')}
+                </button>
+              )}
+            </div>
           </div>
           <div className="flex-1 space-y-2 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 font-mono text-xs">
             {cmdLogs.length === 0 ? (

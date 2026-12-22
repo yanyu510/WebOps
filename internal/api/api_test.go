@@ -192,7 +192,23 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 		t.Fatalf("expected 0 tasks after clear, got %d", len(remaining))
 	}
 
-	// 9. Verify terminal history add, keyword filter, and AI chat (builtin CPU ops engine)
+	// 9. Verify terminal history add, bare-Enter rejection, duplicate skip, keyword filter, and AI chat
+	rr = doJSON(t, router, http.MethodPost, "/api/terminal/history", initResp.Token, map[string]any{
+		"hostId":   "h1",
+		"hostName": "node-1",
+		"command":  "\r\n",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("bare CR/LF terminal history expected 400, got %d: %s", rr.Code, rr.Body.String())
+	}
+	rr = doJSON(t, router, http.MethodPost, "/api/terminal/history", initResp.Token, map[string]any{
+		"hostId":   "h1",
+		"hostName": "node-1",
+		"command":  "   \r  ",
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("whitespace-only terminal history expected 400, got %d: %s", rr.Code, rr.Body.String())
+	}
 	rr = doJSON(t, router, http.MethodPost, "/api/terminal/history", initResp.Token, map[string]any{
 		"hostId":   "h1",
 		"hostName": "node-1",
@@ -201,9 +217,36 @@ func TestSetupAuthAndInventoryFlow(t *testing.T) {
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("add terminal history expected 201, got %d: %s", rr.Code, rr.Body.String())
 	}
+	var firstHist struct {
+		ID      int64  `json:"id"`
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &firstHist); err != nil || firstHist.ID == 0 {
+		t.Fatalf("decode first terminal history failed: %v body=%s", err, rr.Body.String())
+	}
+	// Duplicate command must NOT be recorded again
+	rr = doJSON(t, router, http.MethodPost, "/api/terminal/history", initResp.Token, map[string]any{
+		"hostId":   "h2",
+		"hostName": "node-2",
+		"command":  "docker ps -a\r\n",
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("duplicate terminal history expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var dupHist struct {
+		ID        int64 `json:"id"`
+		Duplicate bool  `json:"duplicate"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &dupHist); err != nil || !dupHist.Duplicate || dupHist.ID != firstHist.ID {
+		t.Fatalf("expected duplicate=true with original id %d, got: %s", firstHist.ID, rr.Body.String())
+	}
 	rr = doJSON(t, router, http.MethodGet, "/api/terminal/history?q=docker", initResp.Token, nil)
 	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte("docker ps -a")) {
 		t.Fatalf("filter terminal history failed: %s", rr.Body.String())
+	}
+	var histList []map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &histList); err != nil || len(histList) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated history item, got %d: %s", len(histList), rr.Body.String())
 	}
 
 	// Verify AI config update (OpenAI-compatible & Ollama)
@@ -736,5 +779,126 @@ func TestFirewallVersioningAndRBAC(t *testing.T) {
 	rr = doJSON(t, router, http.MethodDelete, "/api/network/"+host.ID+"/firewall/versions/snap-v1", adminInit.Token, nil)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("admin delete snapshot expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestReverseProxyBasePathAndRelativeAssets(t *testing.T) {
+	// 1. SanitizeBasePath validation
+	if got := SanitizeBasePath("/webops/"); got != "/webops" {
+		t.Fatalf("expected /webops, got %q", got)
+	}
+	if got := SanitizeBasePath("/ops/webops/"); got != "/ops/webops" {
+		t.Fatalf("expected /ops/webops, got %q", got)
+	}
+	if got := SanitizeBasePath("/"); got != "" {
+		t.Fatalf("expected empty for root, got %q", got)
+	}
+	for _, bad := range []string{"/a/../b", "//evil", "/a;b", "/a\nb", "/a?x=1"} {
+		if got := SanitizeBasePath(bad); got != "" {
+			t.Fatalf("expected %q rejected as empty, got %q", bad, got)
+		}
+	}
+
+	// 2. Server with explicit BasePath="/webops" and embedded SPA enabled (DevMode=false)
+	srv, _ := setupTestServer(t)
+	srv.cfg.DevMode = false
+	srv.cfg.BasePath = "/webops"
+	h := srv.Handler()
+
+	// Bare /webops redirects to /webops/ so relative ./assets resolve inside the prefix
+	req := httptest.NewRequest(http.MethodGet, "/webops", nil)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusPermanentRedirect || w.Header().Get("Location") != "/webops/" {
+		t.Fatalf("expected 308 -> /webops/, got %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	// Prefixed API request (Nginx proxy_pass without trailing slash)
+	req = httptest.NewRequest(http.MethodGet, "/webops/api/health", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"status":"ok"`)) {
+		t.Fatalf("prefixed /webops/api/health failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Proxy-stripped API request (Nginx `location /webops/ { proxy_pass http://upstream/; }`)
+	req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("stripped /api/health failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Embedded index.html uses relative ./assets/ and injects <base href="/webops/" />
+	req = httptest.NewRequest(http.MethodGet, "/webops/", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK ||
+		!bytes.Contains(w.Body.Bytes(), []byte(`<base href="/webops/" />`)) ||
+		!bytes.Contains(w.Body.Bytes(), []byte(`src="./theme-init.js"`)) ||
+		!bytes.Contains(w.Body.Bytes(), []byte(`src="./assets/`)) {
+		t.Fatalf("unexpected index.html under /webops/: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Relative asset fallback when a nested SPA route is opened with a trailing slash (/hosts/theme-init.js)
+	req = httptest.NewRequest(http.MethodGet, "/webops/hosts/theme-init.js", nil)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("webops_theme")) {
+		t.Fatalf("expected nested relative theme-init.js to serve JS, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Cookies issued on setup/login must be scoped to /webops/ and /webops/api/auth
+	setupBody := `{"username":"admin","password":"Str0ngPass!99","generateDefaultKey":false}`
+	req = httptest.NewRequest(http.MethodPost, "/webops/api/setup/init", bytes.NewBufferString(setupBody))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("prefixed setup init failed: %d %s", w.Code, w.Body.String())
+	}
+	var gotAccessPath, gotRefreshPath string
+	for _, ck := range w.Result().Cookies() {
+		if ck.Name == accessCookieName {
+			gotAccessPath = ck.Path
+		} else if ck.Name == refreshCookieName {
+			gotRefreshPath = ck.Path
+		}
+	}
+	if gotAccessPath != "/webops/" || gotRefreshPath != "/webops/api/auth" {
+		t.Fatalf("unexpected cookie paths under BasePath=/webops: access=%q refresh=%q", gotAccessPath, gotRefreshPath)
+	}
+
+	// 3. Zero-config proxy mode (BasePath="" on server, prefix conveyed by X-Forwarded-Prefix or X-WebOps-Base-Path)
+	srv2, _ := setupTestServer(t)
+	srv2.cfg.DevMode = false
+	h2 := srv2.Handler()
+
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Forwarded-Prefix", "/proxy/ops/")
+	w = httptest.NewRecorder()
+	h2.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`<base href="/proxy/ops/" />`)) {
+		t.Fatalf("expected X-Forwarded-Prefix base tag injection, got %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewBufferString(setupBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-WebOps-Base-Path", "/nginx-sub")
+	w = httptest.NewRecorder()
+	h2.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("setup init with X-WebOps-Base-Path failed: %d %s", w.Code, w.Body.String())
+	}
+	gotAccessPath, gotRefreshPath = "", ""
+	for _, ck := range w.Result().Cookies() {
+		if ck.Name == accessCookieName {
+			gotAccessPath = ck.Path
+		} else if ck.Name == refreshCookieName {
+			gotRefreshPath = ck.Path
+		}
+	}
+	if gotAccessPath != "/nginx-sub/" || gotRefreshPath != "/nginx-sub/api/auth" {
+		t.Fatalf("unexpected cookie paths with X-WebOps-Base-Path: access=%q refresh=%q", gotAccessPath, gotRefreshPath)
 	}
 }

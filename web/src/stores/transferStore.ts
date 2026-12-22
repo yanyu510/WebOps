@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { api, buildWsUrl, fetchWithAuth } from '../api/client';
 import type { TransferHostResult, TransferJob } from '../types';
-import { getFileRelativePath } from '../utils/fileUpload';
+import { filterReadableFiles, getFileRelativePath } from '../utils/fileUpload';
+import { toast } from './feedbackStore';
 
 export interface StartResumableUploadParams {
   hostIds: string[];
@@ -182,7 +183,7 @@ export const useTransferStore = create<TransferState>((set, get) => {
               }
             );
             if (!res.ok) {
-              throw new Error(`Chunk upload failed (${res.status})`);
+              throw new Error(`Chunk upload failed for ${getFileRelativePath(file)} (${res.status})`);
             }
             continue;
           }
@@ -236,7 +237,8 @@ export const useTransferStore = create<TransferState>((set, get) => {
                 if (err?.name === 'AbortError' || abort.signal.aborted) {
                   return;
                 }
-                lastErr = err;
+                const fileLabel = getFileRelativePath(file);
+                lastErr = new Error(`${fileLabel}: ${err?.message || 'Chunk upload failed'}`);
                 await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
               }
             }
@@ -349,6 +351,15 @@ export const useTransferStore = create<TransferState>((set, get) => {
     subscribeJobWS,
 
     startResumableUpload: async (params) => {
+      const { readable, skipped } = await filterReadableFiles(params.files);
+      if (skipped.length > 0) {
+        const preview = skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ` … (+${skipped.length - 3})` : '');
+        toast.warning(`已自动跳过 ${skipped.length} 个不可读/失效软链文件：${preview}`, 7000);
+      }
+      if (readable.length === 0) {
+        throw new Error('没有可上传的有效文件 / No readable files to upload');
+      }
+
       const initRes = await api.post<{ job: TransferJob; chunkSize: number }>('/api/transfers/init', {
         hostIds: params.hostIds,
         targetDir: params.targetDir,
@@ -359,13 +370,13 @@ export const useTransferStore = create<TransferState>((set, get) => {
         concurrency: params.concurrency || 8,
         relayMode: params.relayMode || (params.hostIds.length > 1 ? 'relay' : 'direct'),
         relayHostId: params.relayHostId || '',
-        files: params.files.map((f) => ({ name: getFileRelativePath(f), size: f.size })),
+        files: readable.map((f) => ({ name: getFileRelativePath(f), size: f.size })),
       });
 
       const job = initRes.job;
       const chunkSize = initRes.chunkSize || 4 * 1024 * 1024;
       runtimes.set(job.id, {
-        files: [...params.files],
+        files: [...readable],
         chunkSize,
         uploading: false,
       });

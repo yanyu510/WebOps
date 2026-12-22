@@ -49,6 +49,27 @@ import { formatBytes, formatTime } from '../utils/format';
 type MainTab = 'overview' | 'rules' | 'docker' | 'versions' | 'diagnostics';
 type RulesSubTab = 'firewalld' | 'nftables' | 'iptables' | 'raw';
 
+const NETWORK_SUDO_STORAGE_KEY = 'webops_network_use_sudo_by_host';
+
+function loadSudoPrefMap(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(NETWORK_SUDO_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSudoPrefMap(next: Record<string, boolean>) {
+  try {
+    localStorage.setItem(NETWORK_SUDO_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const TableFilterInput: React.FC<{
   value: string;
   onChange: (v: string) => void;
@@ -92,6 +113,9 @@ export const NetworkPage: React.FC = () => {
   // Commit-Confirm safety mode (Dead Man's Switch)
   const [safeConfirmMode, setSafeConfirmMode] = useState(true);
   const [countdown, setCountdown] = useState<number>(0);
+
+  // Per-host sudo execution toggle (persisted in localStorage)
+  const [sudoPrefMap, setSudoPrefMap] = useState<Record<string, boolean>>(() => loadSudoPrefMap());
 
   // Firewalld editor state
   const [selectedZone, setSelectedZone] = useState('');
@@ -199,13 +223,41 @@ export const NetworkPage: React.FC = () => {
     }
   }, [hosts, selectedHostId]);
 
-  const loadAll = useCallback(async (hostId: string) => {
+  const selectedHost = useMemo(
+    () => hosts.find((h) => h.id === selectedHostId) || null,
+    [hosts, selectedHostId]
+  );
+
+  // Per-host sudo preference: respects user override; defaults ON only for non-root hosts with a saved SSH password
+  // so non-root key-auth hosts without NOPASSWD sudo won't fail with "sudo: a password is required".
+  const useSudo = useMemo(() => {
+    if (!selectedHostId) return false;
+    if (Object.prototype.hasOwnProperty.call(sudoPrefMap, selectedHostId)) {
+      return !!sudoPrefMap[selectedHostId];
+    }
+    if (!selectedHost) return false;
+    return selectedHost.username !== 'root' && !!selectedHost.hasPassword;
+  }, [selectedHostId, selectedHost, sudoPrefMap]);
+
+  const setUseSudoForSelectedHost = useCallback(
+    (nextVal: boolean) => {
+      if (!selectedHostId) return;
+      setSudoPrefMap((prev) => {
+        const next = { ...prev, [selectedHostId]: nextVal };
+        saveSudoPrefMap(next);
+        return next;
+      });
+    },
+    [selectedHostId]
+  );
+
+  const loadAll = useCallback(async (hostId: string, sudoFlag: boolean) => {
     if (!hostId) return;
     setLoading(true);
     setErrMsg('');
     try {
       const [ov, vers] = await Promise.all([
-        api.get<NetworkOverview>(`/api/network/${hostId}/overview`),
+        api.get<NetworkOverview>(`/api/network/${hostId}/overview?useSudo=${sudoFlag ? 'true' : 'false'}`),
         api.get<FirewallSnapshot[]>(`/api/network/${hostId}/firewall/versions`),
       ]);
       setOverview(ov);
@@ -258,9 +310,14 @@ export const NetworkPage: React.FC = () => {
     if (selectedHostId) {
       setDiffResult(null);
       setSimResult(null);
-      void loadAll(selectedHostId);
     }
-  }, [selectedHostId, loadAll]);
+  }, [selectedHostId]);
+
+  useEffect(() => {
+    if (selectedHostId) {
+      void loadAll(selectedHostId, useSudo);
+    }
+  }, [selectedHostId, useSudo, loadAll]);
 
   // Live countdown ticker for Commit-Confirm Dead Man's Switch
   const pendingConfirm = overview?.firewall?.pendingConfirm;
@@ -273,20 +330,15 @@ export const NetworkPage: React.FC = () => {
       const rem = Math.max(0, Math.ceil((new Date(pendingConfirm.expiresAt).getTime() - Date.now()) / 1000));
       setCountdown(rem);
       if (rem === 0 && selectedHostId) {
-        void loadAll(selectedHostId);
+        void loadAll(selectedHostId, useSudo);
       }
     };
     update();
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
-  }, [pendingConfirm, selectedHostId, loadAll]);
+  }, [pendingConfirm, selectedHostId, useSudo, loadAll]);
 
   const fw: FirewallState | null = overview?.firewall || null;
-
-  const selectedHost = useMemo(
-    () => hosts.find((h) => h.id === selectedHostId) || null,
-    [hosts, selectedHostId]
-  );
 
   const clusterIPsText = useMemo(() => {
     const sameCluster = selectedHost?.clusterId
@@ -494,12 +546,13 @@ export const NetworkPage: React.FC = () => {
         {
           ...payload,
           confirmTimeoutSec: useSafeMode ? 60 : 0,
+          useSudo,
         }
       );
       if (res.state) {
         setOverview((prev) => (prev ? { ...prev, firewall: res.state } : prev));
       }
-      await loadAll(selectedHostId);
+      await loadAll(selectedHostId, useSudo);
       notify(
         res.pendingConfirm
           ? L('规则已应用！请在 60 秒内点击上方「确认保留」，超时将自动回滚。', 'Applied! Click "Confirm Keep" within 60s or it will auto-rollback.')
@@ -517,8 +570,8 @@ export const NetworkPage: React.FC = () => {
     setBusy(true);
     setErrMsg('');
     try {
-      await api.post(`/api/network/${selectedHostId}/firewall/confirm`, { token: pendingConfirm.token });
-      await loadAll(selectedHostId);
+      await api.post(`/api/network/${selectedHostId}/firewall/confirm`, { token: pendingConfirm.token, useSudo });
+      await loadAll(selectedHostId, useSudo);
       notify(L('变更已确认并锁定为当前活跃版本', 'Changes confirmed and saved as active version'));
     } catch (err: any) {
       setErrMsg(err.message);
@@ -532,8 +585,8 @@ export const NetworkPage: React.FC = () => {
     setBusy(true);
     setErrMsg('');
     try {
-      await api.post(`/api/network/${selectedHostId}/firewall/rollback`, { token: pendingConfirm.token });
-      await loadAll(selectedHostId);
+      await api.post(`/api/network/${selectedHostId}/firewall/rollback`, { token: pendingConfirm.token, useSudo });
+      await loadAll(selectedHostId, useSudo);
       notify(L('已立即回滚到变更前的安全状态', 'Rolled back immediately to previous safe state'));
     } catch (err: any) {
       setErrMsg(err.message);
@@ -550,10 +603,11 @@ export const NetworkPage: React.FC = () => {
       await api.post(`/api/network/${selectedHostId}/firewall/versions`, {
         label: snapLabel.trim() || L('手动快照', 'Manual Snapshot'),
         note: snapNote.trim(),
+        useSudo,
       });
       setSnapLabel('');
       setSnapNote('');
-      await loadAll(selectedHostId);
+      await loadAll(selectedHostId, useSudo);
       notify(L('已保存当前防火墙规则快照', 'Saved firewall snapshot'));
     } catch (err: any) {
       setErrMsg(err.message);
@@ -579,8 +633,9 @@ export const NetworkPage: React.FC = () => {
     try {
       const res = await api.post<any>(`/api/network/${selectedHostId}/firewall/versions/${snap.id}/switch`, {
         confirmTimeoutSec: safeConfirmMode ? 60 : 0,
+        useSudo,
       });
-      await loadAll(selectedHostId);
+      await loadAll(selectedHostId, useSudo);
       notify(
         res.pendingConfirm
           ? L(`已切换至 v${snap.version}，请在 60 秒内确认保留！`, `Switched to v${snap.version}, confirm within 60s!`)
@@ -604,7 +659,7 @@ export const NetworkPage: React.FC = () => {
     if (!ok) return;
     try {
       await api.del(`/api/network/${selectedHostId}/firewall/versions/${snap.id}`);
-      await loadAll(selectedHostId);
+      await loadAll(selectedHostId, useSudo);
       notify(L('快照已删除', 'Snapshot deleted'));
     } catch (err: any) {
       setErrMsg(err.message);
@@ -617,7 +672,7 @@ export const NetworkPage: React.FC = () => {
     setErrMsg('');
     try {
       const res = await api.get<FirewallDiffResult>(
-        `/api/network/${selectedHostId}/firewall/diff?from=${encodeURIComponent(fromId)}&to=${encodeURIComponent(toId)}`
+        `/api/network/${selectedHostId}/firewall/diff?from=${encodeURIComponent(fromId)}&to=${encodeURIComponent(toId)}&useSudo=${useSudo ? 'true' : 'false'}`
       );
       setDiffResult(res);
     } catch (err: any) {
@@ -638,6 +693,7 @@ export const NetworkPage: React.FC = () => {
         destPort: parseInt(simForm.destPort, 10) || 22,
         protocol: simForm.protocol,
         inIface: simForm.inIface.trim(),
+        useSudo,
       });
       setSimResult(res);
     } catch (err: any) {
@@ -725,6 +781,37 @@ export const NetworkPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setUseSudoForSelectedHost(!useSudo)}
+            disabled={!selectedHostId || loading || busy}
+            title={
+              selectedHost?.username === 'root'
+                ? L('当前主机以 root 登录，默认直接以 root 权限执行（无需 sudo）', 'Connected as root; commands already run with root privileges')
+                : L(
+                    '开启后通过 sudo 提权采集和修改防火墙规则（已保存 SSH 密码将自动安全填充；无密码且未配置 NOPASSWD 时请保持关闭，防止报 sudo: a password is required）',
+                    'When ON, probe & manage firewall rules via sudo (saved SSH passwords are injected securely; keep OFF for key-only hosts without NOPASSWD sudo)'
+                  )
+            }
+            style={
+              useSudo
+                ? undefined
+                : {
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-secondary)',
+                  }
+            }
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-50 ${
+              useSudo
+                ? 'border-amber-500/45 bg-amber-500/12 text-amber-400'
+                : 'hover:opacity-90'
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            sudo: {useSudo ? L('开启', 'ON') : L('关闭', 'OFF')}
+          </button>
+
           {canEdit && (
             <button
               onClick={() => setSafeConfirmMode((v) => !v)}
@@ -746,7 +833,7 @@ export const NetworkPage: React.FC = () => {
           )}
 
           <button
-            onClick={() => selectedHostId && void loadAll(selectedHostId)}
+            onClick={() => selectedHostId && void loadAll(selectedHostId, useSudo)}
             disabled={loading || !selectedHostId}
             style={{
               backgroundColor: 'var(--bg-surface)',
@@ -954,11 +1041,22 @@ export const NetworkPage: React.FC = () => {
             </div>
           )}
           {errMsg && (
-            <div className="flex items-center justify-between rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-[13px] text-rose-400">
-              <span>{errMsg}</span>
-              <button onClick={() => setErrMsg('')} className="hover:opacity-80">
-                ✕
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-[13px] text-rose-400">
+              <span className="min-w-0 flex-1 break-all">{errMsg}</span>
+              <div className="flex shrink-0 items-center gap-2">
+                {useSudo && /sudo/i.test(errMsg) && (
+                  <button
+                    type="button"
+                    onClick={() => setUseSudoForSelectedHost(false)}
+                    className="rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-0.5 text-[12px] font-medium text-rose-200 hover:bg-rose-500/30"
+                  >
+                    {L('关闭 sudo 重试', 'Retry without sudo')}
+                  </button>
+                )}
+                <button onClick={() => setErrMsg('')} className="hover:opacity-80">
+                  ✕
+                </button>
+              </div>
             </div>
           )}
         </div>

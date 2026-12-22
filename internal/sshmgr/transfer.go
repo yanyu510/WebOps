@@ -3,7 +3,9 @@ package sshmgr
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +27,16 @@ func transferPartPath(remotePath, hostID string) string {
 	if len(tag) > 8 {
 		tag = tag[:8]
 	}
-	return fmt.Sprintf("%s.webops.%s.part", remotePath, tag)
+	dir := path.Dir(remotePath)
+	base := path.Base(remotePath)
+	suffix := fmt.Sprintf(".webops.%s.part", tag)
+	// Guard against exceeding Linux/POSIX 255-byte NAME_MAX on long cache filenames (e.g. .mypy_cache)
+	if len(base)+len(suffix) > 240 {
+		sum := sha256.Sum256([]byte(base))
+		partBase := fmt.Sprintf(".wop_%s%s", hex.EncodeToString(sum[:8]), suffix)
+		return path.Join(dir, partBase)
+	}
+	return fmt.Sprintf("%s%s", remotePath, suffix)
 }
 
 type transferControl struct {
@@ -511,7 +522,14 @@ func (m *Manager) uploadJobToHostResumable(
 		totalSent += startOffset
 		hr.SentBytes = totalSent
 
-		if startOffset < fItem.Size {
+		if fItem.Size == 0 {
+			// Ensure an empty .webops.part file exists before atomic rename (e.g. empty Python __init__.py).
+			dst, err := sc.OpenFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+			if err != nil {
+				return fmt.Errorf("create empty remote part %s: %w", partPath, err)
+			}
+			_ = dst.Close()
+		} else if startOffset < fItem.Size {
 			src, err := os.Open(fItem.StagedPath)
 			if err != nil {
 				return fmt.Errorf("open staged file %s: %w", fItem.Name, err)
@@ -718,7 +736,14 @@ func (m *Manager) pushJobFromRelayToTarget(
 
 		hr.SentBytes = completedPrefixBytes + startOffset
 
-		if startOffset < fItem.Size {
+		if fItem.Size == 0 {
+			// Ensure an empty .webops.part file exists on target before rename (e.g. empty Python __init__.py).
+			dst, err := targetSC.OpenFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+			if err != nil {
+				return fmt.Errorf("create empty remote part %s: %w", partPath, err)
+			}
+			_ = dst.Close()
+		} else if startOffset < fItem.Size {
 			// Poll target .webops.part size in background for smooth real-time progress bar.
 			pollCtx, stopPoll := context.WithCancel(ctx)
 			pollDone := make(chan struct{})

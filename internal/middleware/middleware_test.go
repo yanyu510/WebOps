@@ -11,6 +11,7 @@ import (
 	"webops/internal/crypto"
 	"webops/internal/db"
 	"webops/internal/model"
+	"webops/internal/sshmgr"
 )
 
 func TestSecurityValidatorsAndClassifiers(t *testing.T) {
@@ -232,7 +233,7 @@ func TestSQLParsersAndExport(t *testing.T) {
 	if err := FormatResultAsExport(res, "users", "csv", &csvBuf); err != nil || !strings.Contains(csvBuf.String(), "Alice") {
 		t.Fatalf("CSV export failed: %v", err)
 	}
-	if err := FormatResultAsExport(res, "users", "sql", &sqlBuf); err != nil || !strings.Contains(sqlBuf.String(), "INSERT INTO users") {
+	if err := FormatResultAsExport(res, "users", "sql", &sqlBuf); err != nil || !strings.Contains(sqlBuf.String(), "INSERT INTO `users`") {
 		t.Fatalf("SQL export failed: %v %s", err, sqlBuf.String())
 	}
 }
@@ -332,6 +333,21 @@ func TestLocalSQLiteEndToEnd(t *testing.T) {
 		t.Fatalf("expected dangerous confirm error, got %v", err)
 	}
 
+	// Verify ListSQLDatabases returns the full SQLite path (never stripped to basename)
+	// and that even if a caller passes basename/"main", queries still target conn.DatabaseName.
+	dbs, err := mgr.ListSQLDatabases(ctx, conn)
+	if err != nil || len(dbs) != 1 || dbs[0] != sqliteFile {
+		t.Fatalf("expected ListSQLDatabases to return full sqlite path %q, got %v err=%v", sqliteFile, dbs, err)
+	}
+	tablesFromLabel, err := mgr.ListSQLTables(ctx, conn, "demo.db")
+	if err != nil || len(tablesFromLabel) != 1 || tablesFromLabel[0].Name != "items" {
+		t.Fatalf("ListSQLTables with basename label must still target conn.DatabaseName, got %+v err=%v", tablesFromLabel, err)
+	}
+	qFromLabel, err := mgr.ExecuteSQL(ctx, conn, "main", "SELECT id, name FROM items ORDER BY id;", 1, 50, true, false, "viewer")
+	if err != nil || qFromLabel.RowCount != 2 {
+		t.Fatalf("ExecuteSQL with 'main' label must still target conn.DatabaseName, got %+v err=%v", qFromLabel, err)
+	}
+
 	// List tables & detail
 	tables, err := mgr.ListSQLTables(ctx, conn, sqliteFile)
 	if err != nil || len(tables) != 1 || tables[0].Name != "items" {
@@ -373,5 +389,412 @@ func TestLocalSQLiteEndToEnd(t *testing.T) {
 	qRes2, err := mgr.ExecuteSQL(ctx, conn, sqliteFile, "SELECT COUNT(*) AS cnt FROM items;", 1, 10, true, false, "viewer")
 	if err != nil || cellToString(qRes2.Rows[0][0]) != "3" {
 		t.Fatalf("expected 3 rows after import, got %+v err=%v", qRes2, err)
+	}
+}
+
+func TestSudoAndRunAsUserSupport(t *testing.T) {
+	// 1. ValidateRunAsUser
+	for _, good := range []string{"", "postgres", "www-data", "mysql_1", "1000"} {
+		if err := ValidateRunAsUser("host", good); err != nil {
+			t.Fatalf("expected valid OS user %q, got %v", good, err)
+		}
+	}
+	if err := ValidateRunAsUser("docker", "postgres:postgres"); err != nil {
+		t.Fatalf("expected valid docker user:group, got %v", err)
+	}
+	for _, bad := range []string{"-root", "postgres;id", "pg user", "a'b", "root\nid", "postgres:postgres"} {
+		if err := ValidateRunAsUser("host", bad); err == nil {
+			t.Fatalf("expected invalid OS user %q to be rejected", bad)
+		}
+	}
+
+	// 2. Docker exec -u wrapping + host escalation split
+	dockerConn := &model.MiddlewareConnection{
+		Engine:        "postgres",
+		ExecMode:      "docker",
+		ContainerName: "pg-main",
+		OptionsJSON:   `{"useSudo":true,"runAsUser":"postgres"}`,
+	}
+	opts := ParseConnOptions(dockerConn.OptionsJSON)
+	wrapped, err := wrapForExecMode(dockerConn, opts, "psql -c 'SELECT 1'")
+	if err != nil {
+		t.Fatalf("wrapForExecMode docker failed: %v", err)
+	}
+	if !strings.Contains(wrapped, "docker exec -i -u 'postgres' 'pg-main' sh -c") {
+		t.Fatalf("unexpected docker wrap: %s", wrapped)
+	}
+	hSudo, hUser := resolveHostEscalation(dockerConn, opts)
+	if !hSudo || hUser != "" {
+		t.Fatalf("expected docker host escalation (true, ''), got (%v, %q)", hSudo, hUser)
+	}
+
+	// 3. Host mode escalation
+	hostConn := &model.MiddlewareConnection{
+		Engine:      "postgres",
+		ExecMode:    "host",
+		OptionsJSON: `{"runAsUser":"postgres"}`,
+	}
+	hOpts := ParseConnOptions(hostConn.OptionsJSON)
+	hSudo, hUser = resolveHostEscalation(hostConn, hOpts)
+	if !hSudo || hUser != "postgres" {
+		t.Fatalf("expected host escalation (true, 'postgres'), got (%v, %q)", hSudo, hUser)
+	}
+
+	// 4. PostgreSQL empty TargetHost omits -h for local Unix socket peer auth (`sudo -u postgres psql`)
+	vault, err := crypto.NewVault(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	mgr := NewManager(nil, vault, nil)
+	pgLocalConn := &model.MiddlewareConnection{
+		Engine:       "postgres",
+		ExecMode:     "host",
+		TargetHost:   "",
+		TargetPort:   5432,
+		Username:     "postgres",
+		DatabaseName: "postgres",
+		OptionsJSON:  `{"useSudo":true,"runAsUser":"postgres"}`,
+	}
+	script, _, err := mgr.buildSQLRunner(pgLocalConn, "postgres", "SELECT 1;", "")
+	if err != nil {
+		t.Fatalf("buildSQLRunner pg local socket failed: %v", err)
+	}
+	if strings.Contains(script, " -h ") {
+		t.Fatalf("expected psql without -h for local Unix socket peer auth, got:\n%s", script)
+	}
+	if !strings.Contains(script, "-p 5432 -U 'postgres'") {
+		t.Fatalf("expected -p 5432 -U 'postgres' in psql script, got:\n%s", script)
+	}
+
+	// 5. SSH PrepareSudoCommandWithStdin preserves inner stdin payload after SUDO_ASKPASS line 1
+	sshMgr := sshmgr.NewManager(nil, vault)
+	encPw, err := vault.Encrypt("ssh-secret-pw")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	nonRootPwHost := &model.Host{Username: "ubuntu", PasswordEnc: encPw}
+	wCmd, wStdin := sshMgr.PrepareSudoCommandWithStdin(nonRootPwHost, "inner-cmd", "db-pw\nSELECT 1;\n", true, "postgres")
+	if !strings.Contains(wCmd, "SUDO_ASKPASS") || !strings.Contains(wCmd, "command sudo -A -H -u 'postgres' sh -c") {
+		t.Fatalf("unexpected sudo -A -H -u wrapper:\n%s", wCmd)
+	}
+	if wStdin != "ssh-secret-pw\ndb-pw\nSELECT 1;\n" {
+		t.Fatalf("unexpected wrapped stdin: %q", wStdin)
+	}
+
+	// Key-only non-root host uses sudo -n -H -u without modifying stdin
+	keyHost := &model.Host{Username: "ubuntu"}
+	wCmd2, wStdin2 := sshMgr.PrepareSudoCommandWithStdin(keyHost, "inner-cmd", "db-pw\nSELECT 1;\n", true, "postgres")
+	if !strings.Contains(wCmd2, "sudo -n -H -u 'postgres' sh -c") || wStdin2 != "db-pw\nSELECT 1;\n" {
+		t.Fatalf("unexpected key-only sudo wrapper: cmd=%s stdin=%q", wCmd2, wStdin2)
+	}
+
+	// Verify POSIX sh line-1 read preserves remaining pipe stdin for child commands
+	pipeCmd := exec.Command("sh", "-c", "IFS= read -r __p; sh -c 'IFS= read -r __d; cat' ")
+	pipeCmd.Stdin = strings.NewReader("ssh-secret\ndb-secret\nSELECT 42;\n")
+	out, err := pipeCmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "SELECT 42;" {
+		t.Fatalf("expected POSIX sh read + child stdin preservation to output 'SELECT 42;', got %q err=%v", string(out), err)
+	}
+}
+
+func TestInlineSQLRowUpdate(t *testing.T) {
+	// 1. Validate SQL generation across engines
+	mysqlSQL, err := buildUpdateRowSQL("mysql", "appdb", SQLUpdateRowRequest{
+		Table: "users",
+		Set:   map[string]any{"name": "O'Brien", "bio": nil},
+		Where: map[string]any{"id": "42", "deleted_at": nil},
+	})
+	if err != nil {
+		t.Fatalf("mysql buildUpdateRowSQL failed: %v", err)
+	}
+	if mysqlSQL != "UPDATE `appdb`.`users` SET `bio` = NULL, `name` = 'O''Brien' WHERE `deleted_at` IS NULL AND `id` = '42' LIMIT 1;" {
+		t.Fatalf("unexpected mysql update SQL: %s", mysqlSQL)
+	}
+
+	pgSQL, err := buildUpdateRowSQL("postgres", "appdb", SQLUpdateRowRequest{
+		Table: "public.users",
+		Set:   map[string]any{"email": "a@b.com"},
+		Where: map[string]any{"id": "7"},
+	})
+	if err != nil {
+		t.Fatalf("postgres buildUpdateRowSQL failed: %v", err)
+	}
+	if pgSQL != `UPDATE "public"."users" SET "email" = 'a@b.com' WHERE "id" = '7';` {
+		t.Fatalf("unexpected postgres update SQL: %s", pgSQL)
+	}
+
+	chSQL, err := buildUpdateRowSQL("clickhouse", "analytics", SQLUpdateRowRequest{
+		Table:       "events",
+		Set:         map[string]any{"score": "99.5", "tag": "vip"},
+		Where:       map[string]any{"id": float64(10)},
+		ColumnTypes: map[string]string{"score": "Float64", "id": "UInt64"},
+	})
+	if err != nil {
+		t.Fatalf("clickhouse buildUpdateRowSQL failed: %v", err)
+	}
+	if chSQL != "ALTER TABLE `analytics`.`events` UPDATE `score` = 99.5, `tag` = 'vip' WHERE `id` = 10 SETTINGS mutations_sync = 1;" {
+		t.Fatalf("unexpected clickhouse update SQL: %s", chSQL)
+	}
+
+	// Reject empty WHERE or malicious identifiers
+	if _, err := buildUpdateRowSQL("mysql", "appdb", SQLUpdateRowRequest{
+		Table: "users",
+		Set:   map[string]any{"name": "x"},
+		Where: map[string]any{},
+	}); err == nil {
+		t.Fatal("expected empty WHERE to be rejected")
+	}
+	if _, err := buildUpdateRowSQL("mysql", "appdb", SQLUpdateRowRequest{
+		Table: "users; DROP TABLE users",
+		Set:   map[string]any{"name": "x"},
+		Where: map[string]any{"id": "1"},
+	}); err == nil {
+		t.Fatal("expected SQL injection table name to be rejected")
+	}
+
+	// 2. End-to-end SQLite inline update
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 CLI not available")
+	}
+	tmpDir := t.TempDir()
+	store, err := db.Open(tmpDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+	vault, err := crypto.NewVault(bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	mgr := NewManager(store, vault, nil)
+	sqliteFile := filepath.Join(tmpDir, "inline.db")
+	conn := &model.MiddlewareConnection{
+		ID:           "c-inline",
+		Name:         "Inline SQLite",
+		Category:     "database",
+		Engine:       "sqlite",
+		ExecMode:     "local",
+		DatabaseName: sqliteFile,
+	}
+	if err := store.CreateMiddlewareConnection(conn); err != nil {
+		t.Fatalf("save conn: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := mgr.ExecuteSQL(ctx, conn, sqliteFile, "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, body TEXT); INSERT INTO notes VALUES (1, 'hello', 'world');", 1, 10, false, false, "admin"); err != nil {
+		t.Fatalf("seed sqlite: %v", err)
+	}
+	// Viewer must be rejected
+	if _, err := mgr.UpdateSQLRow(ctx, conn, SQLUpdateRowRequest{
+		Database: sqliteFile,
+		Table:    "notes",
+		Set:      map[string]any{"title": "hacked"},
+		Where:    map[string]any{"id": float64(1)},
+	}, true, "viewer"); err == nil {
+		t.Fatal("expected viewer inline update to be blocked")
+	}
+	// Admin updates title and sets body = NULL
+	uRes, err := mgr.UpdateSQLRow(ctx, conn, SQLUpdateRowRequest{
+		Database: sqliteFile,
+		Table:    "notes",
+		Set:      map[string]any{"title": "updated 'quoted'", "body": nil},
+		Where:    map[string]any{"id": float64(1)},
+	}, false, "admin")
+	if err != nil || !uRes.Success {
+		t.Fatalf("UpdateSQLRow failed: %+v err=%v", uRes, err)
+	}
+	qRes, err := mgr.ExecuteSQL(ctx, conn, sqliteFile, "SELECT title, body FROM notes WHERE id = 1;", 1, 10, true, false, "admin")
+	if err != nil || qRes.RowCount != 1 || qRes.Rows[0][0] != "updated 'quoted'" || qRes.Rows[0][1] != nil {
+		t.Fatalf("unexpected row after inline update: %+v err=%v", qRes, err)
+	}
+
+	// Verify dialect-aware SQL INSERT export (PostgreSQL uses double quotes, MySQL uses backticks) & CSV BOM
+	var pgBuf, csvBuf bytes.Buffer
+	if err := FormatResultAsExportForEngine(qRes, "postgres", "public.notes", "sql", &pgBuf); err != nil {
+		t.Fatalf("postgres sql export failed: %v", err)
+	}
+	if !strings.Contains(pgBuf.String(), `INSERT INTO "public"."notes" ("title", "body") VALUES ('updated ''quoted''', NULL);`) {
+		t.Fatalf("unexpected postgres sql export: %s", pgBuf.String())
+	}
+	if err := FormatResultAsExportForEngine(qRes, "postgres", "public.notes", "csv", &csvBuf); err != nil {
+		t.Fatalf("csv export failed: %v", err)
+	}
+	if !strings.HasPrefix(csvBuf.String(), "\ufefftitle,body\n") {
+		t.Fatalf("expected UTF-8 BOM CSV header, got: %q", csvBuf.String())
+	}
+}
+
+func TestCLIArgsValidationAndHelpProbe(t *testing.T) {
+	// 1. Tokenizing & validation (quotes, multiline, normal flags)
+	toks, err := ParseAndValidateCLIArgs("mysql", "--connect-timeout=10\n--socket \"/var/run/mysqld/my sock.sock\" --compress")
+	if err != nil {
+		t.Fatalf("valid mysql args rejected: %v", err)
+	}
+	if len(toks) != 4 || toks[0] != "--connect-timeout=10" || toks[1] != "--socket" || toks[2] != "/var/run/mysqld/my sock.sock" || toks[3] != "--compress" {
+		t.Fatalf("unexpected parsed tokens: %#v", toks)
+	}
+
+	// 2. Dangerous RCE / file-write flags MUST be blocked
+	for _, bad := range []string{"--pager=sh", "--tee=/tmp/x", "-cmd '.shell id'", "-init /tmp/x", "-e 'SELECT 1'", "--pset=pager=sh", "-P pager=sh"} {
+		eng := "mysql"
+		if strings.Contains(bad, "cmd") || strings.Contains(bad, "init") {
+			eng = "sqlite"
+		} else if strings.Contains(bad, "pager") && !strings.HasPrefix(bad, "--pager") {
+			eng = "postgres"
+		}
+		if _, err := ParseAndValidateCLIArgs(eng, bad); err == nil {
+			t.Fatalf("expected dangerous flag %q (%s) to be blocked", bad, eng)
+		}
+	}
+
+	// 3. Help output parser across MySQL / Redis / SQLite styles
+	sampleHelp := `
+  -S, --socket=name       The socket file to use for connection.
+  --connect-timeout=#     Number of seconds before connection timeout.
+  --pager[=name]          Pager to use to display results.
+  -C, --compress          Use compression in server/client protocol.
+  -s <socket>             Server socket (overrides hostname and port).
+  -readonly               open the database read-only
+`
+	opts := ParseCLIHelpOptions("mysql", sampleHelp)
+	found := map[string]MWCLIOption{}
+	for _, o := range opts {
+		found[o.Flag] = o
+	}
+	if _, ok := found["--socket"]; !ok || !found["--socket"].TakesValue || found["--socket"].ShortFlag != "-S" {
+		t.Fatalf("expected --socket with short -S, got %+v", found["--socket"])
+	}
+	if _, ok := found["--connect-timeout"]; !ok || !found["--connect-timeout"].TakesValue {
+		t.Fatalf("expected --connect-timeout taking value, got %+v", found["--connect-timeout"])
+	}
+	if _, ok := found["--compress"]; !ok || found["--compress"].TakesValue {
+		t.Fatalf("expected boolean --compress, got %+v", found["--compress"])
+	}
+	if _, blockedStillPresent := found["--pager"]; blockedStillPresent {
+		t.Fatal("blocked flag --pager MUST NOT appear in detected options")
+	}
+
+	// 4. End-to-end local sqlite3 --help probe
+	if _, err := exec.LookPath("sqlite3"); err == nil {
+		vault, _ := crypto.NewVault(bytes.Repeat([]byte{3}, 32))
+		mgr := NewManager(nil, vault, nil)
+		res, err := mgr.ProbeCLIOptions(context.Background(), &model.MiddlewareConnection{
+			Engine:   "sqlite",
+			ExecMode: "local",
+		})
+		if err != nil {
+			t.Fatalf("ProbeCLIOptions sqlite failed: %v", err)
+		}
+		if !res.Detected || len(res.Options) < 3 {
+			t.Fatalf("expected detected sqlite3 options, got %+v", res)
+		}
+	}
+}
+
+func TestPureGoSQLiteWithoutCLI(t *testing.T) {
+	// 1. Statement splitter handles quotes, comments, and triggers
+	stmts := splitSQLiteStatements(`
+-- leading comment
+CREATE TABLE t1 (id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO t1 VALUES (1, 'a;b''c'); /* block ; comment */
+CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN UPDATE t1 SET val = 'ok' WHERE id = NEW.id; END;
+SELECT id, val FROM t1;
+`)
+	if len(stmts) != 4 {
+		t.Fatalf("expected 4 statements, got %d: %#v", len(stmts), stmts)
+	}
+
+	// 2. Full end-to-end CRUD / metadata / inline update / export / import using built-in Go driver ONLY
+	// Even with a nonexistent sqlite3 CLI path, everything must succeed via modernc.org/sqlite.
+	tmpDir := t.TempDir()
+	store, err := db.Open(tmpDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+	vault, _ := crypto.NewVault(bytes.Repeat([]byte{4}, 32))
+	mgr := NewManager(store, vault, nil)
+
+	dbFile := filepath.Join(tmpDir, "purego.db")
+	conn := &model.MiddlewareConnection{
+		ID:           "c-go-sqlite",
+		Name:         "Pure-Go SQLite",
+		Category:     "database",
+		Engine:       "sqlite",
+		ExecMode:     "local",
+		CLIPath:      "/nonexistent/sqlite3",
+		DatabaseName: dbFile,
+		OptionsJSON:  `{"sqliteDriver":"go"}`,
+	}
+	if err := store.CreateMiddlewareConnection(conn); err != nil {
+		t.Fatalf("save conn: %v", err)
+	}
+
+	ctx := context.Background()
+	// Read-only connection on non-existent file must report file not found (never silently create empty DB)
+	roConn := *conn
+	roConn.ReadOnly = true
+	missingTest := mgr.TestSQLConnection(ctx, &roConn)
+	if missingTest.Success {
+		t.Fatalf("expected missing SQLite file to fail read-only connection probe")
+	}
+
+	// Multi-statement create + insert
+	if _, err := mgr.ExecuteSQL(ctx, conn, dbFile, "CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL, note TEXT); INSERT INTO products VALUES (1, 'GPU-A', 99.5, 'in stock'), (2, 'GPU-B', 199.0, NULL);", 1, 50, false, false, "admin"); err != nil {
+		t.Fatalf("create/insert pure-go sqlite failed: %v", err)
+	}
+
+	// TestSQLConnection reports (Go) version
+	testRes := mgr.TestSQLConnection(ctx, conn)
+	if !testRes.Success || !strings.Contains(testRes.Version, "(Go)") {
+		t.Fatalf("expected Go SQLite version, got %+v", testRes)
+	}
+
+	// Tables & table detail (PK detection + DDL)
+	tables, err := mgr.ListSQLTables(ctx, conn, dbFile)
+	if err != nil || len(tables) != 1 || tables[0].Name != "products" {
+		t.Fatalf("ListSQLTables failed: %+v err=%v", tables, err)
+	}
+	detail, err := mgr.GetSQLTableDetail(ctx, conn, dbFile, "products")
+	if err != nil || len(detail.Columns) != 4 || detail.Columns[0].Key != "PRI" || !strings.Contains(detail.DDL, "CREATE TABLE products") {
+		t.Fatalf("GetSQLTableDetail failed: %+v err=%v", detail, err)
+	}
+
+	// Inline update via UpdateSQLRow
+	if _, err := mgr.UpdateSQLRow(ctx, conn, SQLUpdateRowRequest{
+		Database: dbFile,
+		Table:    "products",
+		Set:      map[string]any{"name": "GPU-A-Pro", "note": nil},
+		Where:    map[string]any{"id": "1"},
+	}, false, "admin"); err != nil {
+		t.Fatalf("UpdateSQLRow pure-go failed: %v", err)
+	}
+	qRes, err := mgr.ExecuteSQL(ctx, conn, dbFile, "SELECT id, name, note FROM products ORDER BY id;", 1, 50, true, false, "viewer")
+	if err != nil || qRes.RowCount != 2 || qRes.Rows[0][1] != "GPU-A-Pro" || qRes.Rows[0][2] != nil {
+		t.Fatalf("unexpected query result: %+v err=%v", qRes, err)
+	}
+
+	// Export SQL & CSV via Go driver
+	var sqlOut, csvOut bytes.Buffer
+	if err := mgr.StreamExportSQL(ctx, conn, dbFile, "products", "", "", "sql", &sqlOut); err != nil {
+		t.Fatalf("StreamExportSQL sql failed: %v", err)
+	}
+	if !strings.Contains(sqlOut.String(), `INSERT INTO "products"`) || !strings.Contains(sqlOut.String(), `'GPU-A-Pro'`) {
+		t.Fatalf("unexpected sql export: %s", sqlOut.String())
+	}
+	if err := mgr.StreamExportSQL(ctx, conn, dbFile, "products", "", "", "csv", &csvOut); err != nil {
+		t.Fatalf("StreamExportSQL csv failed: %v", err)
+	}
+	if !strings.Contains(csvOut.String(), "GPU-A-Pro") {
+		t.Fatalf("unexpected csv export: %s", csvOut.String())
+	}
+
+	// Import CSV
+	impRes, err := mgr.ImportSQLData(ctx, conn, dbFile, "products", "csv", "ignore", strings.NewReader("id,name,price,note\n3,GPU-C,299.5,new\n"))
+	if err != nil || !impRes.Success {
+		t.Fatalf("ImportSQLData failed: %+v err=%v", impRes, err)
+	}
+	cntRes, err := mgr.ExecuteSQL(ctx, conn, dbFile, "SELECT COUNT(*) FROM products;", 1, 10, true, false, "viewer")
+	if err != nil || cellToString(cntRes.Rows[0][0]) != "3" {
+		t.Fatalf("expected 3 rows after import, got %+v err=%v", cntRes, err)
 	}
 }

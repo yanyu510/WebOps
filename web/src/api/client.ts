@@ -1,4 +1,5 @@
 import { getLocale } from '../i18n';
+import { getBasePath, stripBasePath, withBasePath } from '../utils/basePath';
 
 // Clean up any legacy JWT previously stored in localStorage.
 // Sessions are now carried strictly in HttpOnly SameSite=Strict cookies so JS/XSS cannot read tokens.
@@ -13,12 +14,13 @@ try {
 let inFlightRefresh: Promise<boolean> | null = null;
 
 function isNoRefreshPath(url: string): boolean {
+  const appPath = stripBasePath(url);
   return (
-    url.startsWith('/api/auth/login') ||
-    url.startsWith('/api/auth/passkey/login') ||
-    url.startsWith('/api/auth/refresh') ||
-    url.startsWith('/api/auth/logout') ||
-    url.startsWith('/api/setup/')
+    appPath.startsWith('/api/auth/login') ||
+    appPath.startsWith('/api/auth/passkey/login') ||
+    appPath.startsWith('/api/auth/refresh') ||
+    appPath.startsWith('/api/auth/logout') ||
+    appPath.startsWith('/api/setup/')
   );
 }
 
@@ -32,13 +34,16 @@ export async function refreshSession(): Promise<boolean> {
   }
   inFlightRefresh = (async () => {
     try {
-      const res = await fetch('/api/auth/refresh', {
+      const headers: Record<string, string> = {
+        'Accept-Language': getLocale(),
+        'X-Requested-With': 'WebOps',
+      };
+      const bp = getBasePath();
+      if (bp) headers['X-WebOps-Base-Path'] = bp;
+      const res = await fetch(withBasePath('/api/auth/refresh'), {
         method: 'POST',
         credentials: 'same-origin',
-        headers: {
-          'Accept-Language': getLocale(),
-          'X-Requested-With': 'WebOps',
-        },
+        headers,
       });
       return res.ok;
     } catch {
@@ -59,14 +64,17 @@ export async function fetchWithAuth(
   extra: { redirectOnUnauthorized?: boolean } = {}
 ): Promise<Response> {
   const locale = getLocale();
+  const targetUrl = withBasePath(url);
+  const bp = getBasePath();
   const buildHeaders = () => {
     const h = new Headers(options.headers || {});
     h.set('Accept-Language', locale);
     h.set('X-Requested-With', 'WebOps');
+    if (bp) h.set('X-WebOps-Base-Path', bp);
     return h;
   };
 
-  let res = await fetch(url, {
+  let res = await fetch(targetUrl, {
     ...options,
     credentials: 'same-origin',
     headers: buildHeaders(),
@@ -75,7 +83,7 @@ export async function fetchWithAuth(
   if (res.status === 401 && !isNoRefreshPath(url)) {
     const refreshed = await refreshSession();
     if (refreshed) {
-      res = await fetch(url, {
+      res = await fetch(targetUrl, {
         ...options,
         credentials: 'same-origin',
         headers: buildHeaders(),
@@ -84,17 +92,20 @@ export async function fetchWithAuth(
   }
 
   if (res.status === 401 && extra.redirectOnUnauthorized !== false && !isNoRefreshPath(url)) {
-    if (!window.location.pathname.startsWith('/login') && !window.location.pathname.startsWith('/setup')) {
-      window.location.href = '/login';
+    const curAppPath = stripBasePath(window.location.pathname);
+    if (!curAppPath.startsWith('/login') && !curAppPath.startsWith('/setup')) {
+      window.location.href = withBasePath('/login');
     }
   }
   return res;
 }
 
 export async function requestOneTimeTicket(path: string): Promise<string> {
+  // Always send the app-relative path (e.g. /api/ws/...) so backend ticket verification matches after proxy prefix strip
+  const appPath = stripBasePath(path);
   const res = await apiRequest<{ ticket: string; expiresIn: number }>('/api/auth/ticket', {
     method: 'POST',
-    body: JSON.stringify({ path }),
+    body: JSON.stringify({ path: appPath }),
   });
   return res.ticket;
 }
@@ -102,14 +113,16 @@ export async function requestOneTimeTicket(path: string): Promise<string> {
 export async function buildWsUrl(path: string): Promise<string> {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ticket = await requestOneTimeTicket(path);
-  const sep = path.includes('?') ? '&' : '?';
-  return `${proto}//${window.location.host}${path}${sep}ticket=${encodeURIComponent(ticket)}`;
+  const fullPath = withBasePath(path);
+  const sep = fullPath.includes('?') ? '&' : '?';
+  return `${proto}//${window.location.host}${fullPath}${sep}ticket=${encodeURIComponent(ticket)}`;
 }
 
 export async function buildDownloadUrl(path: string): Promise<string> {
   const ticket = await requestOneTimeTicket(path);
-  const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}ticket=${encodeURIComponent(ticket)}`;
+  const fullPath = withBasePath(path);
+  const sep = fullPath.includes('?') ? '&' : '?';
+  return `${fullPath}${sep}ticket=${encodeURIComponent(ticket)}`;
 }
 
 export async function apiRequest<T = any>(
@@ -125,16 +138,29 @@ export async function apiRequest<T = any>(
 
   const res = await fetchWithAuth(url, { ...options, headers }, extra);
 
-  if (res.status === 401) {
-    throw new Error(locale === 'en' ? 'Session expired, please sign in again' : '登录已过期，请重新登录');
-  }
-
   const text = await res.text();
   let data: any = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     data = text;
+  }
+
+  if (res.status === 401) {
+    const serverMsg =
+      data && typeof data === 'object' && typeof data.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : '';
+    // For login / 2FA / Passkey endpoints, always surface the real server error (e.g. wrong password)
+    // instead of misleadingly showing "Session expired".
+    const msg =
+      (isNoRefreshPath(url) && serverMsg) ||
+      serverMsg ||
+      (locale === 'en' ? 'Session expired, please sign in again' : '登录已过期，请重新登录');
+    const err = new Error(msg) as Error & { status?: number; data?: any };
+    err.status = 401;
+    err.data = data;
+    throw err;
   }
 
   if (!res.ok) {

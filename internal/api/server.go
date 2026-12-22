@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"html"
 	"io/fs"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +141,69 @@ func NewServer(
 	return s
 }
 
+var safeBasePathRe = regexp.MustCompile(`^/[a-zA-Z0-9._/-]{1,128}$`)
+
+// SanitizeBasePath validates and normalizes a reverse-proxy URL prefix (e.g. "/webops/" -> "/webops").
+// Rejects empty/root, path traversal (".."), double slashes, query/fragment, quotes, or control chars.
+func SanitizeBasePath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return ""
+	}
+	// If proxy sends comma-separated forwarded prefixes, use the first hop
+	if idx := strings.IndexByte(p, ','); idx >= 0 {
+		p = strings.TrimSpace(p[:idx])
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" || p == "/" || strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return ""
+	}
+	if !safeBasePathRe.MatchString(p) {
+		return ""
+	}
+	return p
+}
+
+func (s *Server) effectiveHTMLBasePath(c *gin.Context) string {
+	if s.cfg != nil {
+		if bp := SanitizeBasePath(s.cfg.BasePath); bp != "" {
+			return bp
+		}
+	}
+	if xfp := SanitizeBasePath(c.GetHeader("X-Forwarded-Prefix")); xfp != "" {
+		return xfp
+	}
+	return ""
+}
+
+func (s *Server) effectiveBasePath(c *gin.Context) string {
+	if bp := s.effectiveHTMLBasePath(c); bp != "" {
+		return bp
+	}
+	if wbp := SanitizeBasePath(c.GetHeader("X-WebOps-Base-Path")); wbp != "" {
+		return wbp
+	}
+	return ""
+}
+
+func (s *Server) matchesRequestHost(r *http.Request, candidateHost string) bool {
+	if strings.EqualFold(candidateHost, r.Host) {
+		return true
+	}
+	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+			if first != "" && strings.EqualFold(candidateHost, first) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	if s.cfg.DevMode {
 		return true
@@ -156,7 +222,47 @@ func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	return s.matchesRequestHost(r, u.Host)
+}
+
+// Handler returns the root http.Handler wrapping Router() with optional `--base-path` prefix support.
+// When BasePath is configured (e.g. "/webops"), BOTH prefixed (`/webops/...`) and proxy-stripped (`/...`)
+// requests are handled cleanly, and bare `/webops` redirects to `/webops/` so relative assets resolve properly.
+func (s *Server) Handler() http.Handler {
+	engine := s.Router()
+	bp := ""
+	if s.cfg != nil {
+		bp = SanitizeBasePath(s.cfg.BasePath)
+	}
+	if bp == "" {
+		return engine
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == bp {
+			target := bp + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusPermanentRedirect)
+			return
+		}
+		if strings.HasPrefix(p, bp+"/") {
+			r2 := r.Clone(r.Context())
+			u2 := *r.URL
+			u2.Path = strings.TrimPrefix(p, bp)
+			if u2.Path == "" {
+				u2.Path = "/"
+			}
+			if u2.RawPath != "" && strings.HasPrefix(u2.RawPath, bp+"/") {
+				u2.RawPath = strings.TrimPrefix(u2.RawPath, bp)
+			}
+			r2.URL = &u2
+			engine.ServeHTTP(w, r2)
+			return
+		}
+		engine.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) StartBackgroundAI() {
@@ -336,6 +442,7 @@ func (s *Server) Router() *gin.Engine {
 
 			// Middleware & Database Studio (SSH-CLI Orchestration)
 			authed.GET("/mw/discover", s.handleMWDiscover)
+			op.POST("/mw/cli-options", s.handleMWProbeCLIOptions)
 			authed.GET("/mw/discovery-config", s.handleMWGetDiscoveryConfig)
 			op.PUT("/mw/discovery-config", s.handleMWUpdateDiscoveryConfig)
 			op.POST("/mw/discovery-config/reset", s.handleMWResetDiscoveryConfig)
@@ -358,6 +465,7 @@ func (s *Server) Router() *gin.Engine {
 			authed.GET("/mw/sql/:id/tables", s.handleSQLTables)
 			authed.GET("/mw/sql/:id/table-detail", s.handleSQLTableDetail)
 			authed.POST("/mw/sql/:id/query", s.handleSQLQuery)
+			op.POST("/mw/sql/:id/update-row", s.handleSQLUpdateRow)
 			authed.POST("/mw/sql/:id/export", s.handleSQLExport)
 			op.POST("/mw/sql/:id/import", s.handleSQLImport)
 
@@ -388,11 +496,35 @@ func (s *Server) Router() *gin.Engine {
 		}
 	}
 
-	// Serve embedded frontend SPA for non-API routes
+	// Serve embedded frontend SPA for non-API routes (reverse-proxy & relative-path friendly)
 	if !s.cfg.DevMode {
 		distFS, err := embed.DistFS()
 		if err == nil {
 			fileServer := http.FileServer(http.FS(distFS))
+			serveStatic := func(c *gin.Context, relPath string) bool {
+				if relPath == "" {
+					return false
+				}
+				f, err := distFS.Open(relPath)
+				if err != nil {
+					return false
+				}
+				info, statErr := f.Stat()
+				_ = f.Close()
+				if statErr != nil || info.IsDir() {
+					return false
+				}
+				if strings.HasPrefix(relPath, "assets/") {
+					c.Header("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				reqCopy := c.Request.Clone(c.Request.Context())
+				uCopy := *c.Request.URL
+				uCopy.Path = "/" + relPath
+				uCopy.RawPath = ""
+				reqCopy.URL = &uCopy
+				fileServer.ServeHTTP(c.Writer, reqCopy)
+				return true
+			}
 			r.NoRoute(func(c *gin.Context) {
 				reqPath := c.Request.URL.Path
 				if strings.HasPrefix(reqPath, "/api/") {
@@ -400,18 +532,34 @@ func (s *Server) Router() *gin.Engine {
 					return
 				}
 				clean := strings.TrimPrefix(reqPath, "/")
-				if clean != "" {
-					if f, err := distFS.Open(clean); err == nil {
-						_ = f.Close()
-						fileServer.ServeHTTP(c.Writer, c.Request)
+				if serveStatic(c, clean) {
+					return
+				}
+				// Relative-path resilience: if a user opens a nested route with a trailing slash (e.g. /webops/hosts/)
+				// without X-Forwarded-Prefix, relative ./assets/*, ./theme-init.js, or ./favicon.svg still resolve cleanly.
+				if idx := strings.Index(clean, "assets/"); idx > 0 {
+					if serveStatic(c, clean[idx:]) {
 						return
 					}
 				}
+				if strings.HasSuffix(clean, "/theme-init.js") && serveStatic(c, "theme-init.js") {
+					return
+				}
+				if strings.HasSuffix(clean, "/favicon.svg") && serveStatic(c, "favicon.svg") {
+					return
+				}
+
 				indexBytes, err := fs.ReadFile(distFS, "index.html")
 				if err != nil {
 					c.String(http.StatusOK, "WebOps backend running. Build frontend with `make build` to enable embedded Web UI.")
 					return
 				}
+				if bp := s.effectiveHTMLBasePath(c); bp != "" {
+					esc := html.EscapeString(bp)
+					inject := []byte(`<head>` + "\n    " + `<base href="` + esc + `/" />` + "\n    " + `<meta name="webops-base-path" content="` + esc + `" />`)
+					indexBytes = bytes.Replace(indexBytes, []byte("<head>"), inject, 1)
+				}
+				c.Header("Cache-Control", "no-cache")
 				c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
 			})
 		}
@@ -468,7 +616,7 @@ func (s *Server) corsMiddleware() gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Origin", "*")
 		}
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language, X-Requested-With")
+		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept-Language, X-Requested-With, X-WebOps-Base-Path")
 		c.Header("Access-Control-Expose-Headers", "Content-Disposition, Content-Length")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
@@ -559,12 +707,21 @@ func (s *Server) isSecureCookie(c *gin.Context) bool {
 	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 }
 
+func (s *Server) cookiePaths(c *gin.Context) (accessPath, refreshPath string) {
+	bp := s.effectiveBasePath(c)
+	if bp == "" {
+		return "/", "/api/auth"
+	}
+	return bp + "/", bp + "/api/auth"
+}
+
 func (s *Server) setSessionCookies(c *gin.Context, accessToken, refreshToken string) {
 	secure := s.isSecureCookie(c)
+	accessPath, refreshPath := s.cookiePaths(c)
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     accessCookieName,
 		Value:    accessToken,
-		Path:     "/",
+		Path:     accessPath,
 		MaxAge:   int(s.accessTokenTTL().Seconds()),
 		HttpOnly: true,
 		Secure:   secure,
@@ -574,7 +731,7 @@ func (s *Server) setSessionCookies(c *gin.Context, accessToken, refreshToken str
 		http.SetCookie(c.Writer, &http.Cookie{
 			Name:     refreshCookieName,
 			Value:    refreshToken,
-			Path:     "/api/auth",
+			Path:     refreshPath,
 			MaxAge:   int(s.refreshTokenTTL().Seconds()),
 			HttpOnly: true,
 			Secure:   secure,
@@ -585,10 +742,11 @@ func (s *Server) setSessionCookies(c *gin.Context, accessToken, refreshToken str
 
 func (s *Server) clearSessionCookies(c *gin.Context) {
 	secure := s.isSecureCookie(c)
+	accessPath, refreshPath := s.cookiePaths(c)
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     accessCookieName,
 		Value:    "",
-		Path:     "/",
+		Path:     accessPath,
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   secure,
@@ -597,7 +755,7 @@ func (s *Server) clearSessionCookies(c *gin.Context) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     refreshCookieName,
 		Value:    "",
-		Path:     "/api/auth",
+		Path:     refreshPath,
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   secure,
@@ -620,7 +778,7 @@ func (s *Server) verifyCookieCSRF(c *gin.Context) bool {
 			return false
 		}
 	} else if ref := strings.TrimSpace(c.GetHeader("Referer")); ref != "" {
-		if u, err := url.Parse(ref); err != nil || !strings.EqualFold(u.Host, c.Request.Host) {
+		if u, err := url.Parse(ref); err != nil || !s.matchesRequestHost(c.Request, u.Host) {
 			return false
 		}
 	}

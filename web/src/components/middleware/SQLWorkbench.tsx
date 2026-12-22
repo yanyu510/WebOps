@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -13,9 +14,11 @@ import {
   GripVertical,
   Loader2,
   PanelRight,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
+  Save,
   Search,
   Table2,
   Trash2,
@@ -36,6 +39,7 @@ import type {
   SQLTableInfo,
 } from '../../types';
 import { SQLEditor } from './SQLEditor';
+import { exportRowsToCSV, exportRowsToSQL } from '../../utils/resultExport';
 
 interface Props {
   conn: MiddlewareConnection;
@@ -46,6 +50,8 @@ interface QueryTab {
   id: string;
   title: string;
   sql: string;
+  lastExecutedSql?: string;
+  sourceTable?: string;
   result: SQLQueryResult | null;
   error: string | null;
   page: number;
@@ -53,6 +59,43 @@ interface QueryTab {
 }
 
 const EDITOR_HEIGHT_KEY = 'webops_sql_editor_height';
+
+function stripIdentQuotes(s: string): string {
+  return s
+    .split('.')
+    .map((p) => p.trim().replace(/^[`"\[]|[`"\]]$/g, ''))
+    .filter(Boolean)
+    .join('.');
+}
+
+function detectSingleSourceTable(sql: string, knownTables: SQLTableInfo[], currentDB: string): string {
+  // Strip SQL comments before simple single-table SELECT detection
+  const cleaned = sql
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .trim();
+  if (!/^select\b/i.test(cleaned)) return '';
+  if (/\b(join|union|intersect|except|group\s+by|having|distinct)\b/i.test(cleaned)) return '';
+  const m = cleaned.match(/\bfrom\s+((?:[`"\[]?[a-zA-Z0-9_$-]+[`"\]]?\.)?[`"\[]?[a-zA-Z0-9_$-]+[`"\]]?)(?:\s+(?:as\s+)?[a-zA-Z_][a-zA-Z0-9_$]*)?(?:\s*(?:where|order\s+by|limit|offset|;|$))/i);
+  if (!m) return '';
+  let raw = stripIdentQuotes(m[1]);
+  if (!raw) return '';
+  // Strip database prefix when matching MySQL/ClickHouse `db.table`
+  if (currentDB && raw.toLowerCase().startsWith(currentDB.toLowerCase() + '.')) {
+    const withoutDB = raw.slice(currentDB.length + 1);
+    if (knownTables.some((t) => t.name.toLowerCase() === withoutDB.toLowerCase())) {
+      raw = withoutDB;
+    }
+  }
+  const exact = knownTables.find((t) => t.name === raw);
+  if (exact) return exact.name;
+  const ci = knownTables.find((t) => t.name.toLowerCase() === raw.toLowerCase());
+  if (ci) return ci.name;
+  // PostgreSQL `public.<table>` match when query writes unqualified `<table>`
+  const pgMatch = knownTables.find((t) => t.name.toLowerCase() === `public.${raw.toLowerCase()}`);
+  if (pgMatch) return pgMatch.name;
+  return raw;
+}
 
 export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   const { L } = useI18n();
@@ -77,15 +120,26 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     { id: 'tab-1', title: 'Query 1', sql: '', result: null, error: null, page: 1, pageSize: 200 },
   ]);
   const [activeTabId, setActiveTabId] = useState('tab-1');
+  const [selectedSql, setSelectedSql] = useState('');
   const [running, setRunning] = useState(false);
   const [bottomTab, setBottomTab] = useState<'results' | 'structure' | 'history'>('results');
   const [resultFilter, setResultFilter] = useState('');
 
-  // Single-row vertical column inspector ("按字列显示")
+  // Single-row vertical column inspector ("按字列显示") & inline cell editing
   const [selectedRowIdx, setSelectedRowIdx] = useState<number | null>(null);
   const [rowViewOpen, setRowViewOpen] = useState(false);
   const [rowFieldFilter, setRowFieldFilter] = useState('');
   const [cellPreview, setCellPreview] = useState<{ col: string; value: string } | null>(null);
+  const [editingCell, setEditingCell] = useState<{
+    origIdx: number;
+    colIdx: number;
+    col: string;
+    value: string;
+    isNull: boolean;
+  } | null>(null);
+  const [savingCell, setSavingCell] = useState(false);
+  const [rowEditDrafts, setRowEditDrafts] = useState<Record<string, { value: string; isNull: boolean }> | null>(null);
+  const [savingRowEdit, setSavingRowEdit] = useState(false);
 
   // Resizable editor/results split
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -224,6 +278,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     setSelectedDB(conn.databaseName || '');
     setTabs([{ id: 'tab-1', title: 'Query 1', sql: '', result: null, error: null, page: 1, pageSize: 200 }]);
     setActiveTabId('tab-1');
+    setSelectedSql('');
     void loadDatabases();
     void loadHistoryAndSaved();
   }, [conn.id, conn.databaseName, loadDatabases, loadHistoryAndSaved]);
@@ -297,17 +352,31 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     [conn.engine]
   );
 
-  const runQuery = async (sqlOverride?: string, pageOverride?: number, confirmDangerous = false) => {
+  const runQuery = async (
+    sqlOverride?: string,
+    pageOverride?: number,
+    confirmDangerous = false,
+    sourceTableOverride?: string
+  ) => {
     const sqlText = (sqlOverride ?? activeTab.sql).trim();
     if (!sqlText) {
       toast.warning(L('请输入 SQL 查询语句', 'Please enter a SQL query'));
       return;
     }
     const page = pageOverride ?? 1;
+    const detectedTable =
+      sourceTableOverride !== undefined
+        ? sourceTableOverride
+        : detectSingleSourceTable(sqlText, tables, selectedDB);
+    if (detectedTable) {
+      prefetchTableColumns([detectedTable]);
+    }
     setRunning(true);
     setBottomTab('results');
     setSelectedRowIdx(null);
-    updateActiveTab({ error: null, page });
+    setEditingCell(null);
+    setRowEditDrafts(null);
+    updateActiveTab({ error: null, page, lastExecutedSql: sqlText, sourceTable: detectedTable });
     try {
       const res = await api.post<SQLQueryResult>(`/api/mw/sql/${conn.id}/query`, {
         database: selectedDB,
@@ -316,7 +385,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
         pageSize: activeTab.pageSize,
         confirmDangerous,
       });
-      updateActiveTab({ result: res, error: null, page });
+      updateActiveTab({ result: res, error: null, page, sourceTable: detectedTable });
       void loadHistoryAndSaved();
     } catch (err: any) {
       if (err.status === 428 && err.data?.confirmError) {
@@ -330,7 +399,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
           danger: true,
         });
         if (ok) {
-          await runQuery(sqlText, page, true);
+          await runQuery(sqlText, page, true, detectedTable);
         }
         return;
       }
@@ -346,8 +415,8 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     setBrowsingTable(tbl);
     prefetchTableColumns([tbl]);
     const q = `SELECT * FROM ${quoteTableRef(tbl)} LIMIT 100;`;
-    updateActiveTab({ sql: q });
-    void runQuery(q, 1);
+    updateActiveTab({ sql: q, sourceTable: tbl });
+    void runQuery(q, 1, false, tbl);
   };
 
   const handleAddTab = () => {
@@ -355,6 +424,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     const id = `tab-${Date.now()}`;
     setTabs((prev) => [...prev, { id, title: `Query ${nextIdx}`, sql: '', result: null, error: null, page: 1, pageSize: 200 }]);
     setActiveTabId(id);
+    setSelectedSql('');
     setSelectedRowIdx(null);
   };
 
@@ -364,6 +434,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     setTabs(next);
     if (activeTabId === id) {
       setActiveTabId(next[0].id);
+      setSelectedSql('');
       setSelectedRowIdx(null);
     }
   };
@@ -386,6 +457,27 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     } finally {
       setSavingFavorite(false);
     }
+  };
+
+  const handleExportCurrentResult = (fmt: 'csv' | 'sql') => {
+    const res = activeTab.result;
+    if (!res || res.columns.length === 0) {
+      toast.warning(L('当前没有可导出的查询结果', 'No query result to export'));
+      return;
+    }
+    const rows = filteredRows.map((entry) => entry.row);
+    const tbl = activeTab.sourceTable || selectedTable || 'exported_table';
+    const base = activeTab.sourceTable || selectedTable || `${conn.name}_result`;
+    const fname =
+      fmt === 'csv'
+        ? exportRowsToCSV(res.columns, rows, base)
+        : exportRowsToSQL(res.columns, rows, conn.engine, tbl, base);
+    toast.success(
+      L(
+        `已导出 ${rows.length} 行 (${fmt.toUpperCase()})：${fname}`,
+        `Exported ${rows.length} row(s) as ${fmt.toUpperCase()}: ${fname}`
+      )
+    );
   };
 
   const handleExport = async () => {
@@ -448,19 +540,192 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   }, [tables, tableSearch]);
 
   const filteredRows = useMemo(() => {
-    if (!activeTab.result) return [];
+    if (!activeTab.result) return [] as { row: any[]; origIdx: number }[];
+    const all = activeTab.result.rows.map((row, origIdx) => ({ row, origIdx }));
     const q = resultFilter.trim().toLowerCase();
-    if (!q) return activeTab.result.rows;
-    return activeTab.result.rows.filter((row) =>
+    if (!q) return all;
+    return all.filter(({ row }) =>
       row.some((cell) => cell !== null && cell !== undefined && String(cell).toLowerCase().includes(q))
     );
   }, [activeTab.result, resultFilter]);
 
-  const selectedRowData = useMemo(() => {
+  const selectedRowEntry = useMemo(() => {
     if (selectedRowIdx === null || !activeTab.result) return null;
     if (selectedRowIdx < 0 || selectedRowIdx >= filteredRows.length) return null;
     return filteredRows[selectedRowIdx];
   }, [selectedRowIdx, activeTab.result, filteredRows]);
+
+  const selectedRowData = selectedRowEntry?.row ?? null;
+
+  const editableTable = useMemo(() => {
+    if (isViewer || conn.readOnly || !activeTab.result || activeTab.result.columns.length === 0) return '';
+    return activeTab.sourceTable || '';
+  }, [isViewer, conn.readOnly, activeTab.result, activeTab.sourceTable]);
+
+  const editableTableCols = useMemo(
+    () => (editableTable ? tableColumns[editableTable] || [] : []),
+    [editableTable, tableColumns]
+  );
+
+  const editablePKCols = useMemo(() => {
+    if (!editableTable || !activeTab.result) return [] as string[];
+    const resultCols = new Set(activeTab.result.columns);
+    return editableTableCols
+      .filter((c) => c.key?.toUpperCase() === 'PRI' && resultCols.has(c.name))
+      .map((c) => c.name);
+  }, [editableTable, activeTab.result, editableTableCols]);
+
+  const buildRowWherePayload = useCallback(
+    (row: any[]) => {
+      const cols = activeTab.result?.columns || [];
+      const where: Record<string, any> = {};
+      if (editablePKCols.length > 0) {
+        for (const pk of editablePKCols) {
+          const idx = cols.indexOf(pk);
+          if (idx >= 0) {
+            where[pk] = row[idx] === undefined ? null : row[idx];
+          }
+        }
+        return where;
+      }
+      // No primary key detected: match on original column values of the row
+      cols.forEach((col, idx) => {
+        const val = row[idx];
+        where[col] = val === undefined ? null : val;
+      });
+      return where;
+    },
+    [activeTab.result, editablePKCols]
+  );
+
+  const buildColTypesMap = useCallback(() => {
+    const m: Record<string, string> = {};
+    for (const c of editableTableCols) {
+      if (c.type) m[c.name] = c.type;
+    }
+    return m;
+  }, [editableTableCols]);
+
+  const applyLocalRowPatch = useCallback(
+    (origIdx: number, patch: Record<string, any>) => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId || !tab.result) return tab;
+          const cols = tab.result.columns;
+          const nextRows = tab.result.rows.map((r, i) => {
+            if (i !== origIdx) return r;
+            const copy = [...r];
+            for (const [colName, nextVal] of Object.entries(patch)) {
+              const ci = cols.indexOf(colName);
+              if (ci >= 0) copy[ci] = nextVal;
+            }
+            return copy;
+          });
+          return { ...tab, result: { ...tab.result, rows: nextRows } };
+        })
+      );
+    },
+    [activeTabId]
+  );
+
+  const startInlineCellEdit = (origIdx: number, colIdx: number, col: string, rawVal: any) => {
+    if (!editableTable) return;
+    const isNull = rawVal === null || rawVal === undefined;
+    setEditingCell({
+      origIdx,
+      colIdx,
+      col,
+      value: isNull ? '' : String(rawVal),
+      isNull,
+    });
+  };
+
+  const commitInlineCellEdit = async () => {
+    if (!editingCell || !editableTable || !activeTab.result) return;
+    const origRow = activeTab.result.rows[editingCell.origIdx];
+    if (!origRow) {
+      setEditingCell(null);
+      return;
+    }
+    const origVal = origRow[editingCell.colIdx];
+    const origIsNull = origVal === null || origVal === undefined;
+    const nextVal = editingCell.isNull ? null : editingCell.value;
+    if ((origIsNull && editingCell.isNull) || (!origIsNull && !editingCell.isNull && String(origVal) === editingCell.value)) {
+      setEditingCell(null);
+      return;
+    }
+
+    setSavingCell(true);
+    try {
+      const res = await api.post<{ success: boolean; sql: string; durationMs: number }>(`/api/mw/sql/${conn.id}/update-row`, {
+        database: selectedDB,
+        table: editableTable,
+        set: { [editingCell.col]: nextVal },
+        where: buildRowWherePayload(origRow),
+        columnTypes: buildColTypesMap(),
+      });
+      applyLocalRowPatch(editingCell.origIdx, { [editingCell.col]: nextVal });
+      toast.success(L(`已更新 ${editingCell.col} (${res.durationMs} ms)`, `Updated ${editingCell.col} (${res.durationMs} ms)`));
+      setEditingCell(null);
+      void loadHistoryAndSaved();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setSavingCell(false);
+    }
+  };
+
+  const startRowInspectorEdit = () => {
+    if (!editableTable || !activeTab.result || !selectedRowData) return;
+    const drafts: Record<string, { value: string; isNull: boolean }> = {};
+    activeTab.result.columns.forEach((col, idx) => {
+      const v = selectedRowData[idx];
+      const isNull = v === null || v === undefined;
+      drafts[col] = { value: isNull ? '' : String(v), isNull };
+    });
+    setRowEditDrafts(drafts);
+  };
+
+  const commitRowInspectorEdit = async () => {
+    if (!rowEditDrafts || !editableTable || !activeTab.result || !selectedRowEntry) return;
+    const origRow = selectedRowEntry.row;
+    const setPayload: Record<string, any> = {};
+    activeTab.result.columns.forEach((col, idx) => {
+      const draft = rowEditDrafts[col];
+      if (!draft) return;
+      const origVal = origRow[idx];
+      const origIsNull = origVal === null || origVal === undefined;
+      if (origIsNull && draft.isNull) return;
+      if (!origIsNull && !draft.isNull && String(origVal) === draft.value) return;
+      setPayload[col] = draft.isNull ? null : draft.value;
+    });
+    const changedCount = Object.keys(setPayload).length;
+    if (changedCount === 0) {
+      setRowEditDrafts(null);
+      return;
+    }
+
+    setSavingRowEdit(true);
+    try {
+      const res = await api.post<{ success: boolean; sql: string; durationMs: number }>(`/api/mw/sql/${conn.id}/update-row`, {
+        database: selectedDB,
+        table: editableTable,
+        set: setPayload,
+        where: buildRowWherePayload(origRow),
+        columnTypes: buildColTypesMap(),
+      });
+      applyLocalRowPatch(selectedRowEntry.origIdx, setPayload);
+      toast.success(
+        L(`已更新 ${changedCount} 个字段 (${res.durationMs} ms)`, `Updated ${changedCount} field(s) (${res.durationMs} ms)`)
+      );
+      setRowEditDrafts(null);
+      void loadHistoryAndSaved();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setSavingRowEdit(false);
+    }
+  };
 
   const formatCellDetail = (val: string) => {
     try {
@@ -621,6 +886,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                 key={tab.id}
                 onClick={() => {
                   setActiveTabId(tab.id);
+                  setSelectedSql('');
                   setSelectedRowIdx(null);
                 }}
                 className={`flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ${
@@ -662,6 +928,31 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
               {running ? L('执行中...', 'Running...') : L('执行 (⌘/Ctrl+Enter)', 'Run (⌘/Ctrl+Enter)')}
             </button>
             <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                if (!selectedSql.trim()) {
+                  toast.warning(L('请先在编辑区拖选需要执行的 SQL 文本', 'Select SQL text in the editor first'));
+                  return;
+                }
+                void runQuery(selectedSql, 1);
+              }}
+              disabled={running || !selectedSql.trim()}
+              title={
+                selectedSql.trim()
+                  ? L('仅执行当前选中的文本 (⌘/Ctrl+Shift+Enter)', 'Run only the selected text (⌘/Ctrl+Shift+Enter)')
+                  : L('请先在 SQL 编辑区拖选部分文本以启用选择执行', 'Highlight text in the editor to enable Run Selected')
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                selectedSql.trim()
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+              }`}
+            >
+              <Play className="h-3.5 w-3.5" />
+              {L('选择执行', 'Run Selected')}
+            </button>
+            <button
               onClick={() => {
                 setSaveName('');
                 setSaveModalOpen(true);
@@ -674,7 +965,11 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
             <button
               onClick={() => {
                 setExportWhere('');
-                setExportModal({ open: true, table: selectedTable, customSql: activeTab.sql.trim() });
+                setExportModal({
+                  open: true,
+                  table: activeTab.sourceTable || selectedTable,
+                  customSql: (activeTab.lastExecutedSql || activeTab.sql).trim(),
+                });
               }}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
             >
@@ -703,6 +998,8 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
             value={activeTab.sql}
             onChange={(val) => updateActiveTab({ sql: val })}
             onRun={() => void runQuery(undefined, 1)}
+            onRunSelected={(sel) => void runQuery(sel, 1)}
+            onSelectionChange={setSelectedSql}
             tables={tableNames}
             tableColumns={tableColumns}
             activeTable={selectedTable}
@@ -762,16 +1059,48 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
           </div>
 
           {bottomTab === 'results' && activeTab.result && (
-            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
               <span>
                 {activeTab.result.rowCount} {L('行', 'rows')} · {activeTab.result.durationMs} ms
               </span>
+              {editableTable && (
+                <span
+                  className="hidden items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] text-emerald-400 md:inline-flex"
+                  title={
+                    editablePKCols.length > 0
+                      ? L(`按主键 (${editablePKCols.join(', ')}) 定位更新`, `Updates match by PK (${editablePKCols.join(', ')})`)
+                      : L('未检测到主键，将按原行全部字段定位更新', 'No primary key detected; updates match by full original row values')
+                  }
+                >
+                  <Pencil className="h-3 w-3" />
+                  {L('双击单元格可编辑', 'Double-click to edit')}
+                  {editablePKCols.length > 0 ? ` · PK: ${editablePKCols.join(',')}` : ''}
+                </span>
+              )}
               <input
                 value={resultFilter}
                 onChange={(e) => setResultFilter(e.target.value)}
                 placeholder={L('过滤当前页...', 'Filter rows...')}
                 className="ops-input w-36 rounded-md px-2 py-0.5 text-xs"
               />
+              <button
+                onClick={() => handleExportCurrentResult('csv')}
+                disabled={activeTab.result.columns.length === 0}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                title={L('将当前查询结果导出为 CSV 文件（UTF-8，兼容 Excel）', 'Export current query result to CSV (UTF-8, Excel-friendly)')}
+              >
+                <Download className="h-3.5 w-3.5" />
+                {L('导出 CSV', 'CSV')}
+              </button>
+              <button
+                onClick={() => handleExportCurrentResult('sql')}
+                disabled={activeTab.result.columns.length === 0}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                title={L('将当前查询结果导出为 INSERT SQL 脚本', 'Export current query result as INSERT SQL statements')}
+              >
+                <FileCode2 className="h-3.5 w-3.5" />
+                {L('导出 SQL', 'SQL')}
+              </button>
               <button
                 onClick={() => {
                   if (!rowViewOpen && selectedRowIdx === null && filteredRows.length > 0) {
@@ -793,7 +1122,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
               <div className="flex items-center gap-1">
                 <button
                   disabled={activeTab.page <= 1 || running}
-                  onClick={() => void runQuery(undefined, activeTab.page - 1)}
+                  onClick={() => void runQuery(activeTab.lastExecutedSql || undefined, activeTab.page - 1)}
                   className="rounded p-1 hover:bg-[var(--bg-elevated)] disabled:opacity-40"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
@@ -801,7 +1130,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                 <span className="font-mono text-[11px]">P{activeTab.page}</span>
                 <button
                   disabled={!activeTab.result.hasMore || running}
-                  onClick={() => void runQuery(undefined, activeTab.page + 1)}
+                  onClick={() => void runQuery(activeTab.lastExecutedSql || undefined, activeTab.page + 1)}
                   className="rounded p-1 hover:bg-[var(--bg-elevated)] disabled:opacity-40"
                 >
                   <ChevronRight className="h-3.5 w-3.5" />
@@ -851,13 +1180,14 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredRows.map((row, rIdx) => {
+                      {filteredRows.map(({ row, origIdx }, rIdx) => {
                         const isRowSelected = selectedRowIdx === rIdx;
                         return (
                           <tr
-                            key={rIdx}
+                            key={origIdx}
                             onClick={() => {
                               setSelectedRowIdx(rIdx);
+                              setRowEditDrafts(null);
                               setRowViewOpen(true);
                             }}
                             className={`cursor-pointer transition-colors ${
@@ -865,29 +1195,131 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                             }`}
                           >
                             <td className="border-b border-r border-[var(--border-subtle)] px-2 py-1.5 text-center font-mono text-[11px] text-[var(--text-faint)]">
-                              {(activeTab.page - 1) * activeTab.pageSize + rIdx + 1}
+                              {(activeTab.page - 1) * activeTab.pageSize + origIdx + 1}
                             </td>
                             {activeTab.result!.columns.map((col, cIdx) => {
                               const v = row[cIdx];
                               const isNull = v === null || v === undefined;
                               const strVal = isNull ? '' : String(v);
+                              const isEditingThis =
+                                editingCell?.origIdx === origIdx && editingCell?.colIdx === cIdx;
+                              if (isEditingThis) {
+                                return (
+                                  <td
+                                    key={cIdx}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onDoubleClick={(e) => e.stopPropagation()}
+                                    className="min-w-[200px] border-b border-r border-sky-500/60 bg-[var(--bg-surface)] p-1 font-mono"
+                                  >
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        autoFocus
+                                        disabled={savingCell || editingCell.isNull}
+                                        value={editingCell.isNull ? '' : editingCell.value}
+                                        placeholder={editingCell.isNull ? 'NULL' : ''}
+                                        onChange={(e) =>
+                                          setEditingCell((prev) =>
+                                            prev ? { ...prev, value: e.target.value, isNull: false } : prev
+                                          )
+                                        }
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            void commitInlineCellEdit();
+                                          } else if (e.key === 'Escape') {
+                                            e.preventDefault();
+                                            setEditingCell(null);
+                                          }
+                                        }}
+                                        className="ops-input min-w-0 flex-1 rounded px-1.5 py-0.5 font-mono text-xs disabled:opacity-50"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={savingCell}
+                                        onClick={() =>
+                                          setEditingCell((prev) =>
+                                            prev ? { ...prev, isNull: !prev.isNull } : prev
+                                          )
+                                        }
+                                        title={L('切换 NULL 值', 'Toggle NULL')}
+                                        className={`rounded border px-1 py-0.5 text-[10px] font-semibold ${
+                                          editingCell.isNull
+                                            ? 'border-amber-500/60 bg-amber-500/20 text-amber-400'
+                                            : 'border-[var(--border-subtle)] text-[var(--text-faint)] hover:text-[var(--text-primary)]'
+                                        }`}
+                                      >
+                                        NULL
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={savingCell}
+                                        onClick={() => void commitInlineCellEdit()}
+                                        title={L('保存更新 (Enter)', 'Save update (Enter)')}
+                                        className="rounded bg-emerald-600 p-1 text-white hover:bg-emerald-500 disabled:opacity-50"
+                                      >
+                                        {savingCell ? (
+                                          <Loader2 className="h-3 w-3 animate-spin" />
+                                        ) : (
+                                          <Check className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={savingCell}
+                                        onClick={() => setEditingCell(null)}
+                                        title={L('取消 (Esc)', 'Cancel (Esc)')}
+                                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                                      >
+                                        <X className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  </td>
+                                );
+                              }
                               return (
                                 <td
                                   key={cIdx}
                                   onDoubleClick={(e) => {
                                     e.stopPropagation();
-                                    if (!isNull) setCellPreview({ col, value: strVal });
+                                    if (editableTable) {
+                                      startInlineCellEdit(origIdx, cIdx, col, v);
+                                    } else if (!isNull) {
+                                      setCellPreview({ col, value: strVal });
+                                    }
                                   }}
-                                  className="max-w-xs truncate border-b border-r border-[var(--border-subtle)] px-3 py-1.5 font-mono text-[var(--text-primary)]"
-                                  title={isNull ? 'NULL' : strVal}
+                                  className="group/cell max-w-xs border-b border-r border-[var(--border-subtle)] px-3 py-1.5 font-mono text-[var(--text-primary)]"
+                                  title={
+                                    editableTable
+                                      ? `${isNull ? 'NULL' : strVal}\n(${L('双击直接编辑', 'Double-click to edit')})`
+                                      : isNull
+                                        ? 'NULL'
+                                        : strVal
+                                  }
                                 >
-                                  {isNull ? (
-                                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] italic text-[var(--text-faint)]">
-                                      NULL
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="min-w-0 flex-1 truncate">
+                                      {isNull ? (
+                                        <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] italic text-[var(--text-faint)]">
+                                          NULL
+                                        </span>
+                                      ) : (
+                                        strVal
+                                      )}
                                     </span>
-                                  ) : (
-                                    strVal
-                                  )}
+                                    {editableTable && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          startInlineCellEdit(origIdx, cIdx, col, v);
+                                        }}
+                                        className="shrink-0 rounded p-0.5 text-[var(--text-faint)] opacity-0 hover:bg-[var(--bg-elevated)] hover:text-sky-400 group-hover/cell:opacity-100"
+                                        title={L('编辑该单元格', 'Edit cell')}
+                                      >
+                                        <Pencil className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
                               );
                             })}
@@ -912,8 +1344,37 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                       </span>
                     </div>
                     <div className="flex items-center gap-0.5">
+                      {editableTable && !rowEditDrafts && (
+                        <button
+                          onClick={startRowInspectorEdit}
+                          className="mr-1 inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
+                          title={L('编辑当前行多个字段', 'Edit multiple fields of this row')}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          {L('编辑', 'Edit')}
+                        </button>
+                      )}
+                      {rowEditDrafts && (
+                        <>
+                          <button
+                            onClick={() => void commitRowInspectorEdit()}
+                            disabled={savingRowEdit}
+                            className="keep-white mr-1 inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            {savingRowEdit ? <Loader2 className="h-3 w-3 animate-spin" /> : <Save className="h-3 w-3" />}
+                            {L('保存', 'Save')}
+                          </button>
+                          <button
+                            onClick={() => setRowEditDrafts(null)}
+                            disabled={savingRowEdit}
+                            className="mr-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                          >
+                            {L('取消', 'Cancel')}
+                          </button>
+                        </>
+                      )}
                       <button
-                        disabled={(selectedRowIdx ?? 0) <= 0}
+                        disabled={(selectedRowIdx ?? 0) <= 0 || Boolean(rowEditDrafts)}
                         onClick={() => setSelectedRowIdx((i) => (i !== null && i > 0 ? i - 1 : 0))}
                         className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] disabled:opacity-30"
                         title={L('上一行', 'Previous row')}
@@ -921,7 +1382,7 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                         <ChevronUp className="h-3.5 w-3.5" />
                       </button>
                       <button
-                        disabled={(selectedRowIdx ?? 0) >= filteredRows.length - 1}
+                        disabled={(selectedRowIdx ?? 0) >= filteredRows.length - 1 || Boolean(rowEditDrafts)}
                         onClick={() =>
                           setSelectedRowIdx((i) => (i !== null && i < filteredRows.length - 1 ? i + 1 : filteredRows.length - 1))
                         }
@@ -938,7 +1399,10 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                         <Copy className="h-3.5 w-3.5" />
                       </button>
                       <button
-                        onClick={() => setRowViewOpen(false)}
+                        onClick={() => {
+                          setRowEditDrafts(null);
+                          setRowViewOpen(false);
+                        }}
                         className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
                         title={L('关闭', 'Close')}
                       >
@@ -968,24 +1432,75 @@ export const SQLWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                         const isNull = val === null || val === undefined;
                         const strVal = isNull ? '' : String(val);
                         const pretty = !isNull ? formatCellDetail(strVal) : '';
+                        const draft = rowEditDrafts?.[col];
+                        const isDirty =
+                          draft !== undefined &&
+                          ((isNull && !draft.isNull) ||
+                            (!isNull && draft.isNull) ||
+                            (!isNull && !draft.isNull && strVal !== draft.value));
                         return (
-                          <div key={`${col}-${i}`} className="group px-3 py-2 hover:bg-[var(--bg-surface)]">
+                          <div
+                            key={`${col}-${i}`}
+                            className={`group px-3 py-2 hover:bg-[var(--bg-surface)] ${
+                              isDirty ? 'border-l-2 border-l-amber-400 bg-amber-500/5' : ''
+                            }`}
+                          >
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-[11px] font-semibold text-[var(--accent-text)]">{col}</span>
-                              {!isNull && (
+                              <span className="font-mono text-[11px] font-semibold text-[var(--accent-text)]">
+                                {col}
+                                {editablePKCols.includes(col) && (
+                                  <span className="ml-1 rounded bg-sky-500/15 px-1 py-0.5 text-[9px] text-sky-400">PK</span>
+                                )}
+                              </span>
+                              {draft ? (
                                 <button
-                                  onClick={() => {
-                                    void navigator.clipboard.writeText(strVal);
-                                    toast.success(L(`已复制 ${col}`, `Copied ${col}`));
-                                  }}
-                                  className="rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+                                  type="button"
+                                  onClick={() =>
+                                    setRowEditDrafts((prev) =>
+                                      prev ? { ...prev, [col]: { ...prev[col], isNull: !prev[col].isNull } } : prev
+                                    )
+                                  }
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    draft.isNull
+                                      ? 'border-amber-500/60 bg-amber-500/20 text-amber-400'
+                                      : 'border-[var(--border-subtle)] text-[var(--text-faint)] hover:text-[var(--text-primary)]'
+                                  }`}
                                 >
-                                  {L('复制', 'Copy')}
+                                  NULL
                                 </button>
+                              ) : (
+                                !isNull && (
+                                  <button
+                                    onClick={() => {
+                                      void navigator.clipboard.writeText(strVal);
+                                      toast.success(L(`已复制 ${col}`, `Copied ${col}`));
+                                    }}
+                                    className="rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+                                  >
+                                    {L('复制', 'Copy')}
+                                  </button>
+                                )
                               )}
                             </div>
                             <div className="mt-1 font-mono text-xs text-[var(--text-primary)]">
-                              {isNull ? (
+                              {draft ? (
+                                draft.isNull ? (
+                                  <div className="rounded border border-dashed border-[var(--border-subtle)] px-2 py-1 text-[11px] italic text-[var(--text-faint)]">
+                                    NULL
+                                  </div>
+                                ) : (
+                                  <textarea
+                                    rows={draft.value.includes('\n') || draft.value.length > 60 ? 3 : 1}
+                                    value={draft.value}
+                                    onChange={(e) =>
+                                      setRowEditDrafts((prev) =>
+                                        prev ? { ...prev, [col]: { value: e.target.value, isNull: false } } : prev
+                                      )
+                                    }
+                                    className="ops-input w-full rounded px-2 py-1 font-mono text-xs"
+                                  />
+                                )
+                              ) : isNull ? (
                                 <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] italic text-[var(--text-faint)]">
                                   NULL
                                 </span>

@@ -26,6 +26,8 @@ interface Props {
   value: string;
   onChange: (val: string) => void;
   onRun: () => void;
+  onRunSelected?: (selectedText: string) => void;
+  onSelectionChange?: (selectedText: string) => void;
   tables: string[];
   tableColumns: Record<string, SQLColumnMeta[]>;
   activeTable?: string;
@@ -73,6 +75,8 @@ export const SQLEditor: React.FC<Props> = ({
   value,
   onChange,
   onRun,
+  onRunSelected,
+  onSelectionChange,
   tables,
   tableColumns,
   activeTable,
@@ -83,6 +87,12 @@ export const SQLEditor: React.FC<Props> = ({
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const preRef = useRef<HTMLPreElement | null>(null);
+
+  const reportSelection = (el: HTMLTextAreaElement | null) => {
+    if (!el || !onSelectionChange) return;
+    const sel = el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '';
+    onSelectionChange(sel);
+  };
 
   const [cursorPos, setCursorPos] = useState(0);
   const [acOpen, setAcOpen] = useState(false);
@@ -329,7 +339,13 @@ export const SQLEditor: React.FC<Props> = ({
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       setAcOpen(false);
-      onRun();
+      const el = e.currentTarget;
+      const sel = el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd).trim() : '';
+      if (e.shiftKey && sel && onRunSelected) {
+        onRunSelected(sel);
+      } else {
+        onRun();
+      }
       return;
     }
     if (e.ctrlKey && e.key === ' ') {
@@ -463,15 +479,24 @@ export const SQLEditor: React.FC<Props> = ({
           onChange(e.target.value);
           setCursorPos(e.target.selectionStart);
           setAcOpen(true);
+          reportSelection(e.currentTarget);
+        }}
+        onSelect={(e) => {
+          reportSelection(e.currentTarget);
+        }}
+        onMouseUp={(e) => {
+          reportSelection(e.currentTarget);
         }}
         onClick={(e) => {
           setCursorPos(e.currentTarget.selectionStart);
           setAcOpen(false);
+          reportSelection(e.currentTarget);
         }}
         onKeyUp={(e) => {
           if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
             setCursorPos(e.currentTarget.selectionStart);
           }
+          reportSelection(e.currentTarget);
         }}
         onKeyDown={handleKeyDown}
         onScroll={syncScroll}

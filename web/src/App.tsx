@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { buildWsUrl } from './api/client';
+import { getBasePath } from './utils/basePath';
 import { GlobalFeedback } from './components/GlobalFeedback';
 import { Layout } from './components/Layout';
 import { AuditLogsPage } from './pages/AuditLogs';
@@ -82,7 +83,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={getBasePath() || undefined}>
       <GlobalFeedback />
       <MonitorStreamBridge />
       <Routes>

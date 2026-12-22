@@ -87,14 +87,26 @@ func (s *Server) handleAddTerminalHistory(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	cmd := strings.TrimSpace(req.Command)
+	cmd := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(req.Command, "\r", ""), "\n", ""))
 	if cmd == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "terminal.empty_command")})
 		return
 	}
-	item, err := s.store.AddTerminalHistory(req.HostID, req.HostName, cmd)
+	item, created, err := s.store.AddTerminalHistory(req.HostID, req.HostName, cmd)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if !created {
+		c.JSON(http.StatusOK, gin.H{
+			"id":        item.ID,
+			"hostId":    item.HostID,
+			"hostName":  item.HostName,
+			"command":   item.Command,
+			"source":    item.Source,
+			"createdAt": item.CreatedAt,
+			"duplicate": true,
+		})
 		return
 	}
 	c.JSON(http.StatusCreated, item)

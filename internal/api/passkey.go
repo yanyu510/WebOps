@@ -18,7 +18,15 @@ func (s *Server) resolveRequestRP(c *gin.Context) (rpID, origin string, err erro
 	if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
 		scheme = "https"
 	}
-	return crypto.ResolveWebAuthnRP(c.GetHeader("Origin"), c.Request.Host, scheme, s.cfg.WebAuthnRPID)
+	host := c.Request.Host
+	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 {
+		if xfh := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); xfh != "" {
+			if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
+				host = first
+			}
+		}
+	}
+	return crypto.ResolveWebAuthnRP(c.GetHeader("Origin"), host, scheme, s.cfg.WebAuthnRPID)
 }
 
 func randomChallengeB64() (string, error) {

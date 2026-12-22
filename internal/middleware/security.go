@@ -19,6 +19,10 @@ type ConnOptions struct {
 	KafkaExtraProperties   string `json:"kafkaExtraProperties,omitempty"`   // extra non-secret client.properties lines
 	ClickHouseHTTPFallback bool   `json:"clickhouseHttpFallback,omitempty"` // allow curl to :8123 if clickhouse-client absent
 	TimeoutSec             int    `json:"timeoutSec,omitempty"`             // default 30
+	UseSudo                bool   `json:"useSudo,omitempty"`                // execute CLI via sudo on host
+	RunAsUser              string `json:"runAsUser,omitempty"`              // switch OS/container user (e.g. postgres)
+	CLIArgs                string `json:"cliArgs,omitempty"`                // optional extra CLI flags (strictly tokenized & shell-quoted)
+	SQLiteDriver           string `json:"sqliteDriver,omitempty"`           // "auto" (default), "go" (built-in modernc.org/sqlite), "cli" (sqlite3 CLI)
 }
 
 func ParseConnOptions(raw string) ConnOptions {
@@ -47,6 +51,8 @@ var (
 	safeTopicRe     = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,249}$`)
 	safeGroupRe     = regexp.MustCompile(`^[a-zA-Z0-9._:@/-]{1,249}$`)
 	safeConfigKeyRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
+	safeOSUserRe    = regexp.MustCompile(`^(?:[a-zA-Z_][a-zA-Z0-9._-]{0,63}|[0-9]{1,10})$`)
+	safeCtrUserRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]+(?::[a-zA-Z0-9._-]+)?$`)
 )
 
 var allowedEngineBinPrefixes = map[string][]string{
@@ -63,6 +69,27 @@ var allowedEngineBinPrefixes = map[string][]string{
 func ValidateContainerName(name string) error {
 	if !safeContainerRe.MatchString(name) {
 		return fmt.Errorf("invalid container name: %q", name)
+	}
+	return nil
+}
+
+// ValidateRunAsUser validates an optional OS username (host/local) or container user[:group] (docker/podman).
+func ValidateRunAsUser(execMode, user string) error {
+	user = strings.TrimSpace(user)
+	if user == "" {
+		return nil
+	}
+	if len(user) > 64 || strings.HasPrefix(user, "-") || strings.ContainsAny(user, "\r\n\x00 \t'\"`$;|&<>()\\") {
+		return fmt.Errorf("invalid runAsUser: %q", user)
+	}
+	if execMode == "docker" || execMode == "podman" {
+		if !safeCtrUserRe.MatchString(user) {
+			return fmt.Errorf("invalid container user: %q", user)
+		}
+		return nil
+	}
+	if !safeOSUserRe.MatchString(user) {
+		return fmt.Errorf("invalid OS username: %q", user)
 	}
 	return nil
 }

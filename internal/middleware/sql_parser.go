@@ -279,6 +279,11 @@ func ParseClickHouseJSONCompact(output string, maxRows int) (*model.SQLQueryResu
 
 // FormatResultAsExport converts a SQLQueryResult into CSV (with UTF-8 BOM), JSON, JSONL, or SQL INSERTs.
 func FormatResultAsExport(res *model.SQLQueryResult, tableName string, format string, w io.Writer) error {
+	return FormatResultAsExportForEngine(res, "mysql", tableName, format, w)
+}
+
+// FormatResultAsExportForEngine converts a SQLQueryResult into CSV (with UTF-8 BOM), JSON, JSONL, or dialect-aware SQL INSERTs.
+func FormatResultAsExportForEngine(res *model.SQLQueryResult, engine string, tableName string, format string, w io.Writer) error {
 	switch strings.ToLower(format) {
 	case "csv":
 		if _, err := w.Write([]byte("\ufeff")); err != nil {
@@ -342,19 +347,20 @@ func FormatResultAsExport(res *model.SQLQueryResult, tableName string, format st
 		return nil
 
 	case "sql":
-		if tableName == "" {
+		if strings.TrimSpace(tableName) == "" {
 			tableName = "exported_table"
 		}
+		quotedTable := quoteIdentForEngine(engine, strings.TrimSpace(tableName))
 		quotedCols := make([]string, len(res.Columns))
 		for i, c := range res.Columns {
-			quotedCols[i] = QuoteMySQLIdent(c)
+			quotedCols[i] = quoteIdentForEngine(engine, c)
 		}
 		colList := strings.Join(quotedCols, ", ")
 		var buf bytes.Buffer
 		for _, row := range res.Rows {
 			buf.Reset()
 			buf.WriteString("INSERT INTO ")
-			buf.WriteString(tableName)
+			buf.WriteString(quotedTable)
 			buf.WriteString(" (")
 			buf.WriteString(colList)
 			buf.WriteString(") VALUES (")

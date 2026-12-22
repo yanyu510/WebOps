@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Download,
   Gauge,
   Layers,
   Loader2,
@@ -21,6 +22,7 @@ import {
 import { api, buildWsUrl } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { confirmDialog, toast } from '../../stores/feedbackStore';
+import { exportRowsToCSV } from '../../utils/resultExport';
 import type {
   KafkaBenchResult,
   KafkaClusterInfo,
@@ -110,6 +112,7 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
   const [prodTopic, setProdTopic] = useState('');
   const [prodKey, setProdKey] = useState('');
   const [prodValue, setProdValue] = useState('{"event":"test","seq":{{index}},"ts":"{{timestamp}}"}');
+  const [selectedProdValue, setSelectedProdValue] = useState('');
   const [prodCount, setProdCount] = useState(1);
   const [producing, setProducing] = useState(false);
 
@@ -406,8 +409,9 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
     }
   };
 
-  const handleProduce = async () => {
-    if (!prodTopic || !prodValue.trim()) {
+  const handleProduce = async (payloadOverride?: string) => {
+    const payload = payloadOverride ?? prodValue;
+    if (!prodTopic || !payload.trim()) {
       toast.warning(L('请填写 Topic 与消息内容', 'Topic and payload are required'));
       return;
     }
@@ -416,7 +420,7 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
       const res = await api.post<{ sent: number; durationMs: number }>(`/api/mw/kafka/${conn.id}/messages/produce`, {
         topic: prodTopic,
         key: prodKey,
-        value: prodValue,
+        value: payload,
         count: prodCount,
       });
       toast.success(L(`已发送 ${res.sent} 条消息 (${res.durationMs} ms)`, `Sent ${res.sent} message(s) in ${res.durationMs} ms`));
@@ -961,6 +965,24 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
                 </button>
               </>
             )}
+            <button
+              onClick={() => {
+                if (messages.length === 0) return;
+                const rows = messages.map((m) => [m.partition, m.offset, m.timestamp || '', m.key || '', m.value || '']);
+                const fname = exportRowsToCSV(
+                  ['partition', 'offset', 'timestamp', 'key', 'value'],
+                  rows,
+                  `${conn.name}_${msgTopic || 'messages'}`
+                );
+                toast.success(L(`已导出 ${messages.length} 条消息 (CSV)：${fname}`, `Exported ${messages.length} message(s) to CSV: ${fname}`));
+              }}
+              disabled={messages.length === 0}
+              className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-40"
+              title={L('将当前查询到的消息结果导出为 CSV', 'Export fetched messages as CSV')}
+            >
+              <Download className="h-3.5 w-3.5" />
+              {L('导出 CSV', 'CSV')}
+            </button>
           </div>
 
           <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
@@ -1031,17 +1053,60 @@ export const KafkaWorkbench: React.FC<Props> = ({ conn, isViewer }) => {
               <input value={prodKey} onChange={(e) => setProdKey(e.target.value)} placeholder="order-{{index}}" className="ops-input w-full rounded-lg px-2.5 py-1.5 font-mono text-xs" />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-[var(--text-muted)]">Payload ({L('支持 {{index}} 与 {{timestamp}}', 'supports {{index}} and {{timestamp}}')})</label>
-              <textarea rows={6} value={prodValue} onChange={(e) => setProdValue(e.target.value)} className="ops-input w-full rounded-lg bg-[var(--bg-code)] p-2.5 font-mono text-xs" />
+              <label className="mb-1 block text-xs text-[var(--text-muted)]">Payload ({L('支持 {{index}} 与 {{timestamp}}，可拖选局部文本点击「选择执行」发送', 'supports {{index}} and {{timestamp}}; select text to send selection only')})</label>
+              <textarea
+                rows={6}
+                value={prodValue}
+                onChange={(e) => {
+                  setProdValue(e.target.value);
+                  const el = e.currentTarget;
+                  setSelectedProdValue(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+                }}
+                onSelect={(e) => {
+                  const el = e.currentTarget;
+                  setSelectedProdValue(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+                }}
+                onMouseUp={(e) => {
+                  const el = e.currentTarget;
+                  setSelectedProdValue(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+                }}
+                onKeyUp={(e) => {
+                  const el = e.currentTarget;
+                  setSelectedProdValue(el.selectionStart !== el.selectionEnd ? el.value.slice(el.selectionStart, el.selectionEnd) : '');
+                }}
+                className="ops-input w-full rounded-lg bg-[var(--bg-code)] p-2.5 font-mono text-xs"
+              />
             </div>
-            <button
-              onClick={handleProduce}
-              disabled={producing || readOnly}
-              className="keep-white inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
-            >
-              {producing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-              {L('发送消息', 'Send')}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleProduce()}
+                disabled={producing || readOnly}
+                className="keep-white inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {producing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                {L('发送消息', 'Send')}
+              </button>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleProduce(selectedProdValue)}
+                disabled={producing || readOnly || !selectedProdValue.trim()}
+                title={
+                  selectedProdValue.trim()
+                    ? L('仅发送当前选中的消息文本', 'Send only the selected payload text')
+                    : L('请先在 Payload 编辑区拖选文本', 'Select payload text first to enable Run Selected')
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  selectedProdValue.trim()
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <Send className="h-3.5 w-3.5" />
+                {L('选择执行', 'Run Selected')}
+              </button>
+            </div>
           </div>
 
           {/* Performance Benchmark */}

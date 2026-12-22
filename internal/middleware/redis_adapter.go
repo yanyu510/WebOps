@@ -31,6 +31,10 @@ func (m *Manager) buildRedisBaseCmd(conn *model.MiddlewareConnection, dbIdx int,
 		port = 6379
 	}
 	opts := ParseConnOptions(conn.OptionsJSON)
+	extraCLIArgs, err := ParseAndValidateCLIArgs("redis", opts.CLIArgs)
+	if err != nil {
+		return "", err
+	}
 	bin := resolveCLIBin(conn.CLIPath, "redis-cli")
 
 	args := []string{ShellQuote(bin), "--no-auth-warning", "-h", ShellQuote(targetHost), "-p", strconv.Itoa(port)}
@@ -46,6 +50,7 @@ func (m *Manager) buildRedisBaseCmd(conn *model.MiddlewareConnection, dbIdx int,
 	if conn.Username != "" {
 		args = append(args, "--user", ShellQuote(conn.Username))
 	}
+	args = AppendQuotedCLIArgs(args, extraCLIArgs)
 	cmd := strings.Join(args, " ")
 	if hasPw {
 		return `REDISCLI_AUTH="$__pw" ` + cmd, nil
@@ -421,16 +426,18 @@ func splitRedisRawLines(out string) []string {
 
 // RedisMutateRequest describes a structured visual write operation on any Redis key type.
 type RedisMutateRequest struct {
-	DB     int               `json:"db"`
-	Key    string            `json:"key" binding:"required"`
-	Type   string            `json:"type" binding:"required"` // string, hash, list, set, zset, stream, ttl
-	Action string            `json:"action"`                  // set, add, remove, update, expire
-	Value  string            `json:"value,omitempty"`
-	Field  string            `json:"field,omitempty"`
-	Score  float64           `json:"score,omitempty"`
-	Index  int               `json:"index,omitempty"`
-	Fields map[string]string `json:"fields,omitempty"` // for stream XADD
-	TTL    *int64            `json:"ttl,omitempty"`    // -1 to persist, >0 to expire
+	DB       int               `json:"db"`
+	Key      string            `json:"key" binding:"required"`
+	Type     string            `json:"type" binding:"required"` // string, hash, list, set, zset, stream, ttl
+	Action   string            `json:"action"`                  // set, add, remove, update, expire
+	Value    string            `json:"value,omitempty"`
+	OldValue string            `json:"oldValue,omitempty"` // previous member value for inline Set/ZSet updates
+	Field    string            `json:"field,omitempty"`
+	OldField string            `json:"oldField,omitempty"` // previous field name for inline Hash field rename
+	Score    float64           `json:"score,omitempty"`
+	Index    int               `json:"index,omitempty"`
+	Fields   map[string]string `json:"fields,omitempty"` // for stream XADD
+	TTL      *int64            `json:"ttl,omitempty"`    // -1 to persist, >0 to expire
 }
 
 func (m *Manager) RedisMutateKey(ctx context.Context, conn *model.MiddlewareConnection, req RedisMutateRequest) error {
@@ -467,9 +474,15 @@ RCLI -x --raw SET %s < "$__d/val"`, ShellQuote(req.Key))
 		if req.Action == "remove" {
 			body = fmt.Sprintf("RCLI --raw HDEL %s %s", ShellQuote(req.Key), ShellQuote(req.Field))
 		} else {
+			if req.Field == "" {
+				return errors.New("hash field is required")
+			}
 			extraStdin = req.Value
 			body = fmt.Sprintf(`cat > "$__d/val"
 RCLI -x --raw HSET %s %s < "$__d/val"`, ShellQuote(req.Key), ShellQuote(req.Field))
+			if req.Action == "update" && req.OldField != "" && req.OldField != req.Field {
+				body += fmt.Sprintf(" && RCLI --raw HDEL %s %s", ShellQuote(req.Key), ShellQuote(req.OldField))
+			}
 		}
 
 	case "list":
@@ -493,6 +506,23 @@ RCLI -x --raw RPUSH %s < "$__d/val"`, ShellQuote(req.Key))
 		}
 
 	case "set":
+		if req.Action == "update" {
+			if req.OldValue == req.Value {
+				return nil
+			}
+			addBody := fmt.Sprintf(`cat > "$__d/val"
+RCLI -x --raw SADD %s < "$__d/val"`, ShellQuote(req.Key))
+			if _, err := m.runRedisScript(ctx, conn, req.DB, addBody, req.Value, 15*time.Second); err != nil {
+				return err
+			}
+			if req.OldValue != "" {
+				remBody := fmt.Sprintf(`cat > "$__d/val"
+RCLI -x --raw SREM %s < "$__d/val"`, ShellQuote(req.Key))
+				_, err := m.runRedisScript(ctx, conn, req.DB, remBody, req.OldValue, 15*time.Second)
+				return err
+			}
+			return nil
+		}
 		extraStdin = req.Value
 		if req.Action == "remove" {
 			body = fmt.Sprintf(`cat > "$__d/val"
@@ -503,6 +533,17 @@ RCLI -x --raw SADD %s < "$__d/val"`, ShellQuote(req.Key))
 		}
 
 	case "zset":
+		if req.Action == "update" && req.OldValue != "" && req.OldValue != req.Value {
+			addBody := fmt.Sprintf(`cat > "$__d/val"
+RCLI -x --raw ZADD %s %s < "$__d/val"`, ShellQuote(req.Key), ShellQuote(strconv.FormatFloat(req.Score, 'f', -1, 64)))
+			if _, err := m.runRedisScript(ctx, conn, req.DB, addBody, req.Value, 15*time.Second); err != nil {
+				return err
+			}
+			remBody := fmt.Sprintf(`cat > "$__d/val"
+RCLI -x --raw ZREM %s < "$__d/val"`, ShellQuote(req.Key))
+			_, err := m.runRedisScript(ctx, conn, req.DB, remBody, req.OldValue, 15*time.Second)
+			return err
+		}
 		extraStdin = req.Value
 		if req.Action == "remove" {
 			body = fmt.Sprintf(`cat > "$__d/val"

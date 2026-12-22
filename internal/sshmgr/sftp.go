@@ -446,39 +446,81 @@ func SanitizeRelativePath(raw string) string {
 	return path.Join(parts...)
 }
 
-func (m *Manager) UploadSingleFile(ctx context.Context, host *model.Host, remoteDir, filename string, src io.Reader) error {
+type BatchUploadItem struct {
+	RelPath string
+	Open    func() (io.ReadCloser, error)
+}
+
+func (m *Manager) UploadFilesBatch(ctx context.Context, host *model.Host, remoteDir string, items []BatchUploadItem) ([]string, error) {
 	sc, err := m.newSFTP(ctx, host)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer sc.Close()
 
-	if remoteDir == "" || remoteDir == "~" {
-		if wd, err := sc.Getwd(); err == nil && wd != "" {
-			remoteDir = wd
-		} else {
-			remoteDir = "/tmp"
-		}
-	} else if strings.HasPrefix(remoteDir, "~/") {
-		if wd, err := sc.Getwd(); err == nil && wd != "" {
-			remoteDir = path.Join(wd, strings.TrimPrefix(remoteDir, "~/"))
-		}
+	baseDir := resolveSFTPPath(sc, remoteDir)
+	if baseDir == "" {
+		baseDir = "/tmp"
 	}
-	_ = sc.MkdirAll(remoteDir)
+	if err := sc.MkdirAll(baseDir); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", baseDir, err)
+	}
 
-	relPath := SanitizeRelativePath(filename)
-	remotePath := path.Join(remoteDir, relPath)
-	if parentDir := path.Dir(remotePath); parentDir != "" && parentDir != "." && parentDir != remoteDir {
-		if err := sc.MkdirAll(parentDir); err != nil {
-			return err
+	createdDirs := map[string]bool{baseDir: true}
+	uploaded := make([]string, 0, len(items))
+
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return uploaded, ctx.Err()
 		}
+		relPath := SanitizeRelativePath(item.RelPath)
+		remotePath := path.Join(baseDir, relPath)
+		parentDir := path.Dir(remotePath)
+		if parentDir != "" && parentDir != "." && !createdDirs[parentDir] {
+			if err := sc.MkdirAll(parentDir); err != nil {
+				return uploaded, fmt.Errorf("mkdir %s: %w", parentDir, err)
+			}
+			createdDirs[parentDir] = true
+		}
+
+		// If target is a symlink (especially a dangling symlink from e.g. Python .venv),
+		// OpenFile(O_WRONLY|O_CREATE|O_TRUNC) fails with ENOENT on Linux; remove symlink first.
+		if lst, lerr := sc.Lstat(remotePath); lerr == nil && (lst.Mode()&os.ModeSymlink != 0) {
+			_ = sc.Remove(remotePath)
+		}
+
+		src, err := item.Open()
+		if err != nil {
+			return uploaded, fmt.Errorf("open upload stream %s: %w", relPath, err)
+		}
+		dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+		if err != nil {
+			_ = src.Close()
+			return uploaded, fmt.Errorf("open remote %s: %w", remotePath, err)
+		}
+		_, copyErr := io.Copy(dst, src)
+		closeDstErr := dst.Close()
+		_ = src.Close()
+		if copyErr != nil {
+			return uploaded, fmt.Errorf("write remote %s: %w", remotePath, copyErr)
+		}
+		if closeDstErr != nil {
+			return uploaded, fmt.Errorf("close remote %s: %w", remotePath, closeDstErr)
+		}
+		uploaded = append(uploaded, relPath)
 	}
-	dst, err := sc.OpenFile(remotePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	_, err = io.Copy(dst, src)
+	return uploaded, nil
+}
+
+func (m *Manager) UploadSingleFile(ctx context.Context, host *model.Host, remoteDir, filename string, src io.Reader) error {
+	_, err := m.UploadFilesBatch(ctx, host, remoteDir, []BatchUploadItem{
+		{
+			RelPath: filename,
+			Open: func() (io.ReadCloser, error) {
+				return io.NopCloser(src), nil
+			},
+		},
+	})
 	return err
 }
 

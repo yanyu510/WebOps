@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
+	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,6 +31,7 @@ var (
 
 func main() {
 	listen := flag.String("listen", "", "HTTP/HTTPS listen address (default :8080 or WEBOPS_LISTEN)")
+	basePath := flag.String("base-path", "", "Optional URL prefix when behind a reverse proxy (e.g. /webops or WEBOPS_BASE_PATH)")
 	dataDir := flag.String("data-dir", "", "Data directory path (default ./data or WEBOPS_DATA_DIR)")
 	devMode := flag.Bool("dev", false, "Run in development mode without embedded frontend")
 	tlsFlag := flag.Bool("tls", true, "Enable HTTPS with auto-generated self-signed certificate (default true)")
@@ -36,6 +39,8 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "Custom TLS private key file path (optional)")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	resetMFA := flag.String("reset-mfa", "", "Disable 2FA & Passkey-only restriction and revoke active sessions for the given username, then exit")
+	resetPassword := flag.String("reset-password", "", "Reset password and revoke active sessions for the given username, then exit")
+	newPassword := flag.String("new-password", "", "Optional new password for --reset-password (auto-generates a strong random password if omitted)")
 	flag.Parse()
 
 	if *showVersion {
@@ -50,6 +55,8 @@ func main() {
 	// Apply explicit CLI flag overrides
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "base-path":
+			cfg.BasePath = config.NormalizeBasePath(*basePath)
 		case "tls":
 			cfg.TLSEnabled = *tlsFlag
 		case "tls-cert":
@@ -86,6 +93,38 @@ func main() {
 		return
 	}
 
+	if targetUser := strings.TrimSpace(*resetPassword); targetUser != "" {
+		u, err := store.GetUserByUsername(targetUser)
+		if err != nil {
+			log.Fatalf("reset-password: user %q not found: %v", targetUser, err)
+		}
+		pw := *newPassword
+		generated := false
+		if pw == "" {
+			pw, err = generateStrongPassword(16)
+			if err != nil {
+				log.Fatalf("reset-password: generate password: %v", err)
+			}
+			generated = true
+		} else if issue := crypto.ValidatePasswordStrength(pw, u.Username); issue != crypto.PasswordOK {
+			log.Fatalf("reset-password: new password does not meet strength policy (%s)", issue)
+		}
+		hash, err := crypto.HashPassword(pw)
+		if err != nil {
+			log.Fatalf("reset-password: hash password: %v", err)
+		}
+		if _, err := store.UpdateUserPassword(u.ID, hash); err != nil {
+			log.Fatalf("reset-password: update database: %v", err)
+		}
+		_ = store.RevokeAllUserRefreshSessions(u.ID)
+		if generated {
+			fmt.Printf("Password reset for user %q.\nNew temporary password: %s\nAll previous sessions have been revoked. Please sign in and change it in Account Security.\n", u.Username, pw)
+		} else {
+			fmt.Printf("Password updated and all previous sessions revoked for user %q.\n", u.Username)
+		}
+		return
+	}
+
 	sshManager := sshmgr.NewManager(store, vault)
 	defer sshManager.Close()
 
@@ -99,7 +138,7 @@ func main() {
 	defer srv.Close()
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           srv.Router(),
+		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20, // 1 MiB
@@ -160,6 +199,52 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
+}
+
+func generateStrongPassword(length int) (string, error) {
+	if length < 12 {
+		length = 12
+	}
+	const (
+		upper  = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		lower  = "abcdefghijkmnopqrstuvwxyz"
+		digits = "23456789"
+		syms   = "!@#$%&*-_"
+		all    = upper + lower + digits + syms
+	)
+	pick := func(set string) (byte, error) {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			return 0, err
+		}
+		return set[n.Int64()], nil
+	}
+	buf := make([]byte, length)
+	sets := []string{upper, lower, digits, syms}
+	for i, s := range sets {
+		ch, err := pick(s)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	for i := len(sets); i < length; i++ {
+		ch, err := pick(all)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = ch
+	}
+	// Fisher-Yates shuffle with crypto/rand
+	for i := length - 1; i > 0; i-- {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			return "", err
+		}
+		j := int(n.Int64())
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	return string(buf), nil
 }
 
 // tlsNoiseFilterWriter suppresses expected self-signed TLS handshake noise from browsers

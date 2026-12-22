@@ -17,6 +17,7 @@ import { api } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { toast } from '../../stores/feedbackStore';
 import { DiscoveryConfigModal } from './DiscoveryConfigModal';
+import { CLIArgsModal } from './CLIArgsModal';
 import type {
   Host,
   MWCategory,
@@ -85,6 +86,11 @@ export const ConnectionModal: React.FC<Props> = ({
   const [kafkaSaslMech, setKafkaSaslMech] = useState('PLAIN');
   const [kafkaKcatPath, setKafkaKcatPath] = useState('');
   const [kafkaExtraProps, setKafkaExtraProps] = useState('');
+  const [useSudo, setUseSudo] = useState(false);
+  const [runAsUser, setRunAsUser] = useState('');
+  const [cliArgs, setCliArgs] = useState('');
+  const [argsModalOpen, setArgsModalOpen] = useState(false);
+  const [sqliteDriver, setSqliteDriver] = useState<'auto' | 'go' | 'cli'>('auto');
 
   // Auto-discovery state
   const [discovering, setDiscovering] = useState(false);
@@ -127,6 +133,10 @@ export const ConnectionModal: React.FC<Props> = ({
         setKafkaSaslMech(opts.kafkaSaslMechanism || 'PLAIN');
         setKafkaKcatPath(opts.kafkaKcatPath || '');
         setKafkaExtraProps(opts.kafkaExtraProperties || '');
+        setUseSudo(Boolean(opts.useSudo));
+        setRunAsUser(opts.runAsUser || '');
+        setCliArgs(opts.cliArgs || '');
+        setSqliteDriver(opts.sqliteDriver === 'go' || opts.sqliteDriver === 'cli' ? opts.sqliteDriver : 'auto');
       } catch {
         // defaults
       }
@@ -155,6 +165,10 @@ export const ConnectionModal: React.FC<Props> = ({
       setKafkaSaslMech('PLAIN');
       setKafkaKcatPath('');
       setKafkaExtraProps('');
+      setUseSudo(false);
+      setRunAsUser('');
+      setCliArgs('');
+      setSqliteDriver('auto');
     }
   }, [open, initial, defaultCategory, hosts]);
 
@@ -213,10 +227,15 @@ export const ConnectionModal: React.FC<Props> = ({
       kafkaSaslMechanism: engine === 'kafka' ? kafkaSaslMech : undefined,
       kafkaKcatPath: engine === 'kafka' ? kafkaKcatPath.trim() : undefined,
       kafkaExtraProperties: engine === 'kafka' ? kafkaExtraProps.trim() : undefined,
+      useSudo: useSudo || undefined,
+      runAsUser: runAsUser.trim() || undefined,
+      cliArgs: cliArgs.trim() || undefined,
+      sqliteDriver: engine === 'sqlite' ? sqliteDriver : undefined,
     };
     const mergedCands = Array.from(
       new Set([cliPath.trim(), ...cliCandidates.map((c) => c.trim())].filter(Boolean))
     );
+    const allowLocalSocket = engine === 'postgres' || engine === 'mysql' || engine === 'starrocks';
     return {
       id: initial?.id,
       name: name.trim(),
@@ -227,7 +246,7 @@ export const ConnectionModal: React.FC<Props> = ({
       containerName: execMode === 'docker' || execMode === 'podman' ? containerName.trim() : '',
       cliPath: cliPath.trim(),
       cliCandidates: mergedCands,
-      targetHost: engine === 'sqlite' ? '' : targetHost.trim() || '127.0.0.1',
+      targetHost: engine === 'sqlite' ? '' : allowLocalSocket ? targetHost.trim() : targetHost.trim() || '127.0.0.1',
       targetPort: engine === 'sqlite' ? 0 : Number(targetPort) || ENGINE_META[engine].defaultPort,
       databaseName: databaseName.trim(),
       username: username.trim(),
@@ -688,17 +707,51 @@ export const ConnectionModal: React.FC<Props> = ({
 
           {/* Step 4: Target Address & Credentials */}
           {engine === 'sqlite' ? (
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                {L('SQLite 数据库文件路径 *', 'SQLite Database File Path *')}
-              </label>
-              <input
-                value={databaseName}
-                onChange={(e) => setDatabaseName(e.target.value)}
-                placeholder="/var/lib/app/data.db"
-                className="ops-input w-full rounded-lg px-3 py-1.5 font-mono text-sm"
-                required
-              />
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  {L('SQLite 数据库文件路径 *', 'SQLite Database File Path *')}
+                </label>
+                <input
+                  value={databaseName}
+                  onChange={(e) => setDatabaseName(e.target.value)}
+                  placeholder="/var/lib/app/data.db"
+                  className="ops-input w-full rounded-lg px-3 py-1.5 font-mono text-sm"
+                  required
+                />
+              </div>
+              <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  {L('SQLite 执行驱动（无需服务器预装 sqlite3 CLI）', 'SQLite Execution Driver (No sqlite3 CLI required)')}
+                </label>
+                <select
+                  value={sqliteDriver}
+                  onChange={(e) => setSqliteDriver(e.target.value as 'auto' | 'go' | 'cli')}
+                  className="ops-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="auto">
+                    {L(
+                      '自动（本机直连 Go 驱动；远端无 sqlite3 CLI 时自动切换内置 Go 驱动）',
+                      'Auto (Go native locally; auto-fallback to built-in Go driver if sqlite3 CLI missing)'
+                    )}
+                  </option>
+                  <option value="go">
+                    {L(
+                      '始终使用内置 Go 驱动（无需目标服务器或容器安装 sqlite3）',
+                      'Always use built-in Go driver (zero sqlite3 CLI dependency)'
+                    )}
+                  </option>
+                  <option value="cli">
+                    {L('强制使用目标主机/容器的 sqlite3 CLI', 'Force target sqlite3 CLI only')}
+                  </option>
+                </select>
+                <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+                  {L(
+                    'WebOps 已内置纯 Go SQLite 驱动（支持 WAL、行内编辑与导入导出）。即使目标机器未安装 sqlite3 命令行也能直接操作（远端写入带并发哈希校验防覆盖）。',
+                    'WebOps includes a pure-Go SQLite engine (WAL, inline edit, import/export). Works even when sqlite3 CLI is not installed on the target host or container.'
+                  )}
+                </p>
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -709,7 +762,15 @@ export const ConnectionModal: React.FC<Props> = ({
                 <input
                   value={targetHost}
                   onChange={(e) => setTargetHost(e.target.value)}
-                  placeholder={engine === 'kafka' ? '127.0.0.1:9092,10.0.0.2:9092' : '127.0.0.1'}
+                  placeholder={
+                    engine === 'kafka'
+                      ? '127.0.0.1:9092,10.0.0.2:9092'
+                      : engine === 'postgres'
+                        ? L('127.0.0.1（留空走本地 Socket）', '127.0.0.1 (blank = local socket)')
+                        : engine === 'mysql' || engine === 'starrocks'
+                          ? L('127.0.0.1（留空走本地 Socket）', '127.0.0.1 (blank = local socket)')
+                          : '127.0.0.1'
+                  }
                   className="ops-input w-full rounded-lg px-3 py-1.5 font-mono text-sm"
                 />
               </div>
@@ -871,6 +932,145 @@ export const ConnectionModal: React.FC<Props> = ({
             </div>
           )}
 
+          {/* Execution Privilege & User Switch (sudo / run as OS or container user) */}
+          <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                {L('执行权限与用户切换（sudo / 切换用户）', 'Execution Privilege & User Switch (sudo / Run As)')}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {engine === 'postgres' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const isCtr = execMode === 'docker' || execMode === 'podman';
+                      if (!isCtr) setUseSudo(true);
+                      setRunAsUser('postgres');
+                      setUsername('postgres');
+                      setTargetHost('');
+                      setPassword('');
+                    }}
+                    className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
+                  >
+                    {execMode === 'docker' || execMode === 'podman'
+                      ? L('一键填充：容器 -u postgres 本地免密', 'Preset: container -u postgres peer auth')
+                      : L('一键填充：sudo -u postgres 本地免密', 'Preset: sudo -u postgres peer auth')}
+                  </button>
+                )}
+                {engine === 'mysql' && (execMode === 'host' || execMode === 'local') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUseSudo(true);
+                      setRunAsUser('');
+                      setUsername('root');
+                      setTargetHost('');
+                      setPassword('');
+                    }}
+                    className="rounded-md border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
+                  >
+                    {L('一键填充：sudo mysql 本地免密', 'Preset: sudo mysql local socket')}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex items-center gap-2 pt-1 text-xs text-[var(--text-secondary)]">
+                <input type="checkbox" checked={useSudo} onChange={(e) => setUseSudo(e.target.checked)} />
+                <span>
+                  {execMode === 'docker' || execMode === 'podman'
+                    ? L('宿主机使用 sudo 执行容器命令', 'Use host sudo for container CLI')
+                    : L('使用 sudo 提权执行命令', 'Run CLI commands with sudo')}
+                </span>
+              </label>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-muted)]">
+                  {execMode === 'docker' || execMode === 'podman'
+                    ? L('容器内执行用户（对应 -u，可选）', 'Container user (-u, optional)')
+                    : L('切换系统用户（如 postgres，可选）', 'Switch OS user (e.g. postgres, optional)')}
+                </label>
+                <input
+                  value={runAsUser}
+                  onChange={(e) => setRunAsUser(e.target.value)}
+                  placeholder={engine === 'postgres' ? 'postgres' : engine === 'mysql' ? 'mysql' : 'postgres / root'}
+                  className="ops-input w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            {(useSudo || runAsUser.trim()) && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                <span>{L('执行方式：', 'Execution:')}</span>
+                <code className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-amber-400">
+                  {execMode === 'docker' || execMode === 'podman'
+                    ? `${useSudo ? 'sudo ' : ''}${execMode} exec${runAsUser.trim() ? ` -u ${runAsUser.trim()}` : ''} ${containerName || '<container>'}`
+                    : runAsUser.trim()
+                      ? `sudo -H -u ${runAsUser.trim()}`
+                      : 'sudo'}
+                </code>
+                {engine === 'postgres' && runAsUser.trim() && targetHost.trim() !== '' && (
+                  <span className="text-amber-400/90">
+                    {L('提示：若需 peer 本地免密认证，请将上方「目标主机地址」留空', 'Tip: clear "Target Host" above to use local Unix socket peer auth')}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Custom CLI Arguments (Interactive Modal + Editable Textarea) */}
+          <div className="space-y-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+                <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                {L('命令行参数（可选）', 'CLI Arguments (Optional)')}
+              </div>
+              <div className="flex items-center gap-1.5">
+                {cliArgs.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setCliArgs('')}
+                    className="rounded-md px-2 py-1 text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-rose-400"
+                  >
+                    {L('清空', 'Clear')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setArgsModalOpen(true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  {L('参数配置 / 自动探测', 'Configure / Detect Args')}
+                </button>
+              </div>
+            </div>
+            <textarea
+              rows={2}
+              value={cliArgs}
+              onChange={(e) => setCliArgs(e.target.value)}
+              placeholder={
+                engine === 'mysql' || engine === 'starrocks'
+                  ? '--connect-timeout=10 --ssl-mode=REQUIRED'
+                  : engine === 'postgres'
+                    ? '--set=statement_timeout=15000 --no-psqlrc'
+                    : engine === 'redis'
+                      ? '--sni redis.example.com --insecure'
+                      : engine === 'sqlite'
+                        ? '-readonly -bail'
+                        : '--connect_timeout=10 --max_execution_time=60'
+              }
+              className="ops-input w-full rounded-lg px-2.5 py-1.5 font-mono text-xs leading-relaxed"
+            />
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {L(
+                '点击「参数配置 / 自动探测」可自动识别目标客户端支持的参数并勾选配置，也可直接在上方文本框手动编辑（支持空格或换行分隔）。',
+                'Click "Configure / Detect Args" to auto-probe supported flags from the target client, or edit arguments manually in the textarea above.'
+              )}
+            </p>
+          </div>
+
           {/* Read-only Guardrail */}
           <label className="flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
             <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />
@@ -952,6 +1152,20 @@ export const ConnectionModal: React.FC<Props> = ({
             void handleDiscover();
           }
         }}
+      />
+
+      <CLIArgsModal
+        open={argsModalOpen}
+        engine={engine}
+        hostId={hostId}
+        execMode={execMode}
+        containerName={containerName}
+        cliPath={cliPath}
+        useSudo={useSudo}
+        runAsUser={runAsUser}
+        value={cliArgs}
+        onClose={() => setArgsModalOpen(false)}
+        onApply={(next) => setCliArgs(next)}
       />
     </div>
   );

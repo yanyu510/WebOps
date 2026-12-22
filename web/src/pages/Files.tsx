@@ -35,6 +35,7 @@ import {
   FOLDER_INPUT_ATTRS,
   buildUploadFormData,
   extractDroppedFiles,
+  filterReadableFiles,
   getFileRelativePath,
 } from '../utils/fileUpload';
 import { formatBps, formatBytes, formatTime } from '../utils/format';
@@ -157,10 +158,25 @@ export const FilesPage: React.FC = () => {
   // Single-host actions (supports both files and recursive folders)
   const handleSingleUpload = async (fileList: FileList | File[] | null) => {
     if (!fileList || !sftpHostId) return;
-    const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
-    if (files.length === 0) return;
+    const rawFiles = Array.isArray(fileList) ? fileList : Array.from(fileList);
+    if (rawFiles.length === 0) return;
     setUploadingSingle(true);
     try {
+      const { readable: files, skipped } = await filterReadableFiles(rawFiles);
+      if (skipped.length > 0) {
+        const preview = skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? ` … (+${skipped.length - 3})` : '');
+        toast.warning(
+          L(
+            `已自动跳过 ${skipped.length} 个不可读/失效软链或已消失的文件：${preview}`,
+            `Skipped ${skipped.length} unreadable/broken symlink or vanished file(s): ${preview}`
+          ),
+          7000
+        );
+      }
+      if (files.length === 0) {
+        toast.warning(L('没有可上传的有效文件', 'No readable files to upload'));
+        return;
+      }
       const fd = buildUploadFormData(files, curPath);
       await api.post(`/api/files/${sftpHostId}/upload`, fd);
       await loadDirectory(sftpHostId, curPath);

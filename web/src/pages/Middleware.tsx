@@ -38,6 +38,25 @@ const ENGINE_BADGE: Record<string, { label: string; color: string }> = {
   kafka: { label: 'Kafka', color: 'bg-violet-500/15 text-violet-400 border-violet-500/30' },
 };
 
+function getPrivilegeBadge(conn: MiddlewareConnection): string {
+  if (!conn.optionsJson) return '';
+  try {
+    const opts = JSON.parse(conn.optionsJson);
+    const useSudo = Boolean(opts?.useSudo);
+    const runAs = typeof opts?.runAsUser === 'string' ? opts.runAsUser.trim() : '';
+    if (!useSudo && !runAs) return '';
+    if (conn.execMode === 'docker' || conn.execMode === 'podman') {
+      if (useSudo && runAs) return `sudo · -u ${runAs}`;
+      if (useSudo) return 'sudo';
+      return `-u ${runAs}`;
+    }
+    if (runAs) return `sudo -u ${runAs}`;
+    return 'sudo';
+  } catch {
+    return '';
+  }
+}
+
 export const MiddlewarePage: React.FC = () => {
   const { L } = useI18n();
   const navigate = useNavigate();
@@ -47,6 +66,7 @@ export const MiddlewarePage: React.FC = () => {
   const [connections, setConnections] = useState<MiddlewareConnection[]>([]);
   const [loading, setLoading] = useState(true);
   const [catFilter, setCatFilter] = useState<'all' | MWCategory>('all');
+  const [hostFilter, setHostFilter] = useState<string>('all');
   const [activeId, setActiveId] = useState<string>('');
   const [mountedIds, setMountedIds] = useState<string[]>([]);
 
@@ -81,10 +101,83 @@ export const MiddlewarePage: React.FC = () => {
     void loadConnections();
   }, [loadConnections]);
 
+  const hostMap = useMemo(() => {
+    const m = new Map<string, (typeof hosts)[number]>();
+    for (const h of hosts) m.set(h.id, h);
+    return m;
+  }, [hosts]);
+
+  const getConnHostKey = useCallback(
+    (c: MiddlewareConnection) => (c.execMode === 'local' || !c.hostId ? '__local__' : c.hostId),
+    []
+  );
+
+  const getConnHostDisplay = useCallback(
+    (c: MiddlewareConnection) => {
+      if (c.execMode === 'local') {
+        return { name: L('控制端本机', 'Localhost'), addr: 'local', isLocal: true };
+      }
+      const h = c.hostId ? hostMap.get(c.hostId) : undefined;
+      const name = h?.name || c.hostName || L('未知主机', 'Unknown Host');
+      const addr = h?.host || '';
+      return { name, addr, isLocal: false };
+    },
+    [hostMap, L]
+  );
+
+  const hostFilterOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    const byCat = catFilter === 'all' ? connections : connections.filter((c) => c.category === catFilter);
+    for (const c of byCat) {
+      const k = getConnHostKey(c);
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const opts: { value: string; label: string; count: number }[] = [];
+    const seen = new Set<string>();
+    // Include all managed hosts (prioritizing those with connections)
+    for (const h of hosts) {
+      const cnt = counts.get(h.id) || 0;
+      seen.add(h.id);
+      const addrPart = h.host && h.host !== h.name ? ` (${h.host})` : '';
+      opts.push({
+        value: h.id,
+        label: `${h.name}${addrPart}`,
+        count: cnt,
+      });
+    }
+    // Include any host referenced by connections that might not be in current hosts store
+    for (const c of connections) {
+      const k = getConnHostKey(c);
+      if (k === '__local__' || seen.has(k)) continue;
+      seen.add(k);
+      opts.push({
+        value: k,
+        label: c.hostName || k,
+        count: counts.get(k) || 0,
+      });
+    }
+    if (counts.has('__local__') || connections.some((c) => getConnHostKey(c) === '__local__')) {
+      opts.push({
+        value: '__local__',
+        label: L('控制端本机 (Local)', 'Localhost (Local)'),
+        count: counts.get('__local__') || 0,
+      });
+    }
+    // Sort hosts with connections first, then alphabetically
+    opts.sort((a, b) => {
+      if ((b.count > 0) !== (a.count > 0)) return b.count > 0 ? 1 : -1;
+      return a.label.localeCompare(b.label);
+    });
+    return { opts, totalForCat: byCat.length };
+  }, [connections, hosts, catFilter, getConnHostKey, L]);
+
   const filteredConnections = useMemo(() => {
-    if (catFilter === 'all') return connections;
-    return connections.filter((c) => c.category === catFilter);
-  }, [connections, catFilter]);
+    return connections.filter((c) => {
+      if (catFilter !== 'all' && c.category !== catFilter) return false;
+      if (hostFilter !== 'all' && getConnHostKey(c) !== hostFilter) return false;
+      return true;
+    });
+  }, [connections, catFilter, hostFilter, getConnHostKey]);
 
   const activeConn = useMemo(
     () => connections.find((c) => c.id === activeId) || null,
@@ -235,6 +328,38 @@ export const MiddlewarePage: React.FC = () => {
               </button>
             ))}
           </div>
+
+          {/* Host Filter Selector */}
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex flex-1 items-center">
+              <Server className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <select
+                value={hostFilter}
+                onChange={(e) => setHostFilter(e.target.value)}
+                aria-label={L('按主机过滤', 'Filter by host')}
+                className="ops-input w-full rounded-lg py-1.5 pl-7 pr-2 text-xs"
+              >
+                <option value="all">
+                  {L(`全部主机 (${hostFilterOptions.totalForCat})`, `All Hosts (${hostFilterOptions.totalForCat})`)}
+                </option>
+                {hostFilterOptions.opts.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label} ({opt.count})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {hostFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setHostFilter('all')}
+                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                title={L('清除主机筛选', 'Clear host filter')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Connections List */}
@@ -248,28 +373,45 @@ export const MiddlewarePage: React.FC = () => {
             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-6 text-center">
               <Database className="mx-auto h-7 w-7 text-[var(--text-faint)]" />
               <div className="mt-2 text-xs font-medium text-[var(--text-secondary)]">
-                {L('暂无连接配置', 'No connections yet')}
+                {connections.length > 0
+                  ? L('当前筛选条件下暂无匹配连接', 'No matching connections')
+                  : L('暂无连接配置', 'No connections yet')}
               </div>
               <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                {L('新建连接后可一键自动探测主机与容器内的数据库、Redis、Kafka 客户端', 'Create a connection to auto-discover host & container databases, Redis, and Kafka')}
+                {connections.length > 0
+                  ? L('尝试切换其他主机或清除筛选条件查看全部连接', 'Try selecting another host or clearing filters')
+                  : L('新建连接后可一键自动探测主机与容器内的数据库、Redis、Kafka 客户端', 'Create a connection to auto-discover host & container databases, Redis, and Kafka')}
               </p>
-              {!isViewer && (
+              {connections.length > 0 ? (
                 <button
                   onClick={() => {
-                    setEditingConn(null);
-                    setModalOpen(true);
+                    setCatFilter('all');
+                    setHostFilter('all');
                   }}
-                  className="keep-white mt-3 inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                  className="mt-3 inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {L('新建连接', 'New Connection')}
+                  {L('查看全部连接', 'Show All Connections')}
                 </button>
+              ) : (
+                !isViewer && (
+                  <button
+                    onClick={() => {
+                      setEditingConn(null);
+                      setModalOpen(true);
+                    }}
+                    className="keep-white mt-3 inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {L('新建连接', 'New Connection')}
+                  </button>
+                )
               )}
             </div>
           ) : (
             filteredConnections.map((conn) => {
               const isSelected = conn.id === activeId;
               const badge = ENGINE_BADGE[conn.engine] || { label: conn.engine, color: 'bg-slate-500/15 text-slate-400 border-slate-500/30' };
+              const hostInfo = getConnHostDisplay(conn);
               return (
                 <div
                   key={conn.id}
@@ -294,30 +436,49 @@ export const MiddlewarePage: React.FC = () => {
                         />
                         <span className="truncate text-xs font-semibold text-[var(--text-primary)]">{conn.name}</span>
                       </div>
+
+                      {/* Host Location Line */}
+                      <div
+                        className="mt-1 flex items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+                        title={hostInfo.addr && hostInfo.addr !== hostInfo.name ? `${hostInfo.name} (${hostInfo.addr})` : hostInfo.name}
+                      >
+                        <Server className="h-3 w-3 shrink-0 text-[var(--accent-text)] opacity-85" />
+                        <span className="truncate font-medium">{hostInfo.name}</span>
+                        {!hostInfo.isLocal && hostInfo.addr && hostInfo.addr !== hostInfo.name && (
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                            {hostInfo.addr}
+                          </span>
+                        )}
+                      </div>
+
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badge.color}`}>
                           {badge.label}
                         </span>
-                        <span className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                          {conn.execMode === 'docker' || conn.execMode === 'podman' ? (
-                            <Container className="h-2.5 w-2.5" />
-                          ) : (
-                            <Server className="h-2.5 w-2.5" />
-                          )}
-                          {conn.execMode === 'local'
-                            ? 'Local'
-                            : conn.containerName
-                              ? `${conn.hostName || 'host'}:${conn.containerName}`
-                              : conn.hostName || 'Host'}
-                        </span>
+                        {(conn.execMode === 'docker' || conn.execMode === 'podman') && conn.containerName && (
+                          <span
+                            className="inline-flex max-w-[140px] items-center gap-0.5 truncate rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]"
+                            title={`${conn.execMode}: ${conn.containerName}`}
+                          >
+                            <Container className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">{conn.containerName}</span>
+                          </span>
+                        )}
                         {conn.readOnly && (
                           <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] text-amber-400">RO</span>
+                        )}
+                        {getPrivilegeBadge(conn) && (
+                          <span className="rounded bg-amber-500/12 px-1 py-0.5 font-mono text-[10px] text-amber-400">
+                            {getPrivilegeBadge(conn)}
+                          </span>
                         )}
                       </div>
                       <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--text-muted)]">
                         {conn.engine === 'sqlite'
                           ? conn.databaseName
-                          : `${conn.targetHost}${conn.targetPort ? `:${conn.targetPort}` : ''}`}
+                          : conn.targetHost
+                            ? `${conn.targetHost}${conn.targetPort ? `:${conn.targetPort}` : ''}`
+                            : `${L('本地 Socket', 'Local Socket')}${conn.targetPort ? `:${conn.targetPort}` : ''}`}
                       </div>
                     </div>
 
@@ -415,8 +576,20 @@ export const MiddlewarePage: React.FC = () => {
                   {ENGINE_BADGE[activeConn.engine]?.label || activeConn.engine}
                 </span>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h2 className="truncate text-sm font-semibold text-[var(--text-primary)]">{activeConn.name}</h2>
+                    {(() => {
+                      const hi = getConnHostDisplay(activeConn);
+                      return (
+                        <span className="inline-flex items-center gap-1 rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                          <Server className="h-3 w-3 text-[var(--accent-text)]" />
+                          <span>{hi.name}</span>
+                          {!hi.isLocal && hi.addr && hi.addr !== hi.name && (
+                            <span className="font-mono text-[10px] text-[var(--text-muted)]">({hi.addr})</span>
+                          )}
+                        </span>
+                      );
+                    })()}
                     {activeConn.lastVersion && (
                       <span className="hidden truncate rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)] sm:inline">
                         {activeConn.lastVersion}
@@ -426,6 +599,11 @@ export const MiddlewarePage: React.FC = () => {
                       <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-400">
                         <Shield className="h-3 w-3" />
                         {L('只读', 'Read-Only')}
+                      </span>
+                    )}
+                    {getPrivilegeBadge(activeConn) && (
+                      <span className="hidden rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[11px] text-amber-400 sm:inline">
+                        {getPrivilegeBadge(activeConn)}
                       </span>
                     )}
                   </div>

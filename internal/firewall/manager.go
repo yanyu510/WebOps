@@ -37,6 +37,7 @@ type pendingConfirmJob struct {
 	Username         string
 	RemoteDir        string
 	Engine           string
+	UseSudo          bool
 	ExpiresAt        time.Time
 }
 
@@ -87,6 +88,14 @@ type ApplyRequest struct {
 	Label             string   `json:"label,omitempty"`
 	Note              string   `json:"note,omitempty"`
 	ForceOverride     bool     `json:"forceOverride,omitempty"`
+	UseSudo           *bool    `json:"useSudo,omitempty"`
+}
+
+func resolveUseSudo(ptr *bool, fallback bool) bool {
+	if ptr != nil {
+		return *ptr
+	}
+	return fallback
 }
 
 // ApplyResult returns the updated firewall state, newly captured snapshot, and optional commit-confirm token.
@@ -328,28 +337,28 @@ func splitSections(raw string) map[string]string {
 }
 
 // InspectFirewall runs a read-only probe via SSH and returns the parsed FirewallState.
-func (m *Manager) InspectFirewall(ctx context.Context, host *model.Host, lang string) (*model.FirewallState, error) {
+func (m *Manager) InspectFirewall(ctx context.Context, host *model.Host, lang string, useSudo bool) (*model.FirewallState, error) {
 	pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript, true)
+	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript, useSudo)
 	if err != nil && strings.TrimSpace(stdout) == "" {
 		return nil, fmt.Errorf("probe firewall failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
 	sec := splitSections(stdout)
-	return m.buildFirewallState(host, sec, lang, true)
+	return m.buildFirewallState(host, sec, lang, true, useSudo)
 }
 
 // InspectNetworkOverview gathers interfaces, routes, listening ports, Docker ports,
 // active connection peers, and firewall exposure audit in one SSH round-trip.
-func (m *Manager) InspectNetworkOverview(ctx context.Context, host *model.Host, lang string) (*model.NetworkOverview, error) {
+func (m *Manager) InspectNetworkOverview(ctx context.Context, host *model.Host, lang string, useSudo bool) (*model.NetworkOverview, error) {
 	pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript+"\n"+netOverviewExtraScript, true)
+	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, firewallProbeScript+"\n"+netOverviewExtraScript, useSudo)
 	if err != nil && strings.TrimSpace(stdout) == "" {
 		return nil, fmt.Errorf("probe network failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
 	sec := splitSections(stdout)
-	fw, err := m.buildFirewallState(host, sec, lang, true)
+	fw, err := m.buildFirewallState(host, sec, lang, true, useSudo)
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +379,7 @@ func (m *Manager) InspectNetworkOverview(ctx context.Context, host *model.Host, 
 	}, nil
 }
 
-func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, lang string, autoCaptureBaseline bool) (*model.FirewallState, error) {
+func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, lang string, autoCaptureBaseline bool, useSudo bool) (*model.FirewallState, error) {
 	meta := make(map[string]string)
 	for _, line := range strings.Split(sec["WEBOPS_FW_META"], "\n") {
 		if kv := strings.SplitN(strings.TrimSpace(line), "=", 2); len(kv) == 2 {
@@ -480,6 +489,13 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 	if fw.UFWActive {
 		fw.Warnings = append(fw.Warnings, i18n.L(lang, "检测到主机同时启用了 UFW，直接修改 iptables 可能与 UFW 产生冲突。", "UFW is active on this host; editing iptables directly may conflict with UFW."))
 	}
+	if !useSudo && strings.TrimSpace(host.Username) != "root" &&
+		(fw.FirewalldActive || fw.IPTablesAvailable || fw.NFTablesAvailable) &&
+		fw.RawFirewalldText == "" && fw.RawIPTablesSave == "" && fw.RawNFTablesRuleset == "" {
+		fw.Warnings = append(fw.Warnings, i18n.L(lang,
+			"当前以非 root 用户（未开启 sudo）采集，部分需要 root 权限的防火墙规则可能无法读取或修改；如需管理规则请在顶部开启「sudo」开关。",
+			"Probing as non-root with sudo OFF; root-only firewall rules may be hidden or read-only. Enable the 'sudo' toggle in the header if needed."))
+	}
 	if fw.IPTablesVariant == "legacy" && (fw.NFTablesActive || hasNativeUserNFT) {
 		fw.Warnings = append(fw.Warnings, i18n.L(lang, "检测到双后端并存：iptables-legacy 与 nftables 同时生效，规则分别位于两套内核表中，请留意规则生效顺序。", "Dual firewall backend detected: iptables-legacy and nftables are both active in separate kernel tables."))
 	}
@@ -533,6 +549,9 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 	fw.PendingConfirm = m.getPending(host.ID)
 
 	// Reconcile against stored snapshots & drift detection
+	if m.store == nil {
+		return fw, nil
+	}
 	activeSnap, err := m.store.GetActiveFirewallSnapshot(host.ID)
 	if err == nil && activeSnap != nil {
 		fw.ActiveVersion = activeSnap.Version
@@ -622,8 +641,8 @@ func (m *Manager) buildSnapshotRecord(hostID string, fw *model.FirewallState, co
 // CaptureSnapshot creates a new versioned snapshot of the host's live firewall state.
 // If the live effective config is identical to the active snapshot and no custom label/note was given,
 // returns the existing active snapshot instead of creating a redundant duplicate.
-func (m *Manager) CaptureSnapshot(ctx context.Context, host *model.Host, label, note, source, username, lang string) (*model.FirewallSnapshot, error) {
-	fw, err := m.InspectFirewall(ctx, host, lang)
+func (m *Manager) CaptureSnapshot(ctx context.Context, host *model.Host, label, note, source, username, lang string, useSudo bool) (*model.FirewallSnapshot, error) {
+	fw, err := m.InspectFirewall(ctx, host, lang, useSudo)
 	if err != nil {
 		return nil, err
 	}
@@ -650,10 +669,10 @@ func (m *Manager) CaptureSnapshot(ctx context.Context, host *model.Host, label, 
 }
 
 // DiffSnapshots compares any two snapshot IDs (or "live" for current running state).
-func (m *Manager) DiffSnapshots(ctx context.Context, host *model.Host, fromID, toID, lang string) (*model.FirewallDiffResult, error) {
+func (m *Manager) DiffSnapshots(ctx context.Context, host *model.Host, fromID, toID, lang string, useSudo bool) (*model.FirewallDiffResult, error) {
 	resolve := func(id string) (label string, raw string, err error) {
 		if id == "" || id == "live" {
-			fw, err := m.InspectFirewall(ctx, host, lang)
+			fw, err := m.InspectFirewall(ctx, host, lang, useSudo)
 			if err != nil {
 				return "", "", err
 			}
@@ -679,7 +698,8 @@ func (m *Manager) DiffSnapshots(ctx context.Context, host *model.Host, fromID, t
 // ApplyOperation validates inputs, runs anti-lockout checks, executes the rule change
 // with optional 60s Commit-Confirm auto-rollback, verifies SSH connectivity, and saves a snapshot.
 func (m *Manager) ApplyOperation(ctx context.Context, host *model.Host, req ApplyRequest, username, lang string) (*ApplyResult, error) {
-	curState, err := m.InspectFirewall(ctx, host, lang)
+	useSudo := resolveUseSudo(req.UseSudo, true)
+	curState, err := m.InspectFirewall(ctx, host, lang, useSudo)
 	if err != nil {
 		return nil, err
 	}
@@ -698,7 +718,7 @@ func (m *Manager) ApplyOperation(ctx context.Context, host *model.Host, req Appl
 		label = autoLabel
 	}
 
-	return m.executeWithCommitConfirm(ctx, host, curState, applyCmd, req.ConfirmTimeoutSec, "", label, req.Note, "apply", username, lang)
+	return m.executeWithCommitConfirm(ctx, host, curState, applyCmd, req.ConfirmTimeoutSec, "", label, req.Note, "apply", username, lang, useSudo)
 }
 
 func buildApplyCommand(req ApplyRequest, cur *model.FirewallState, sshPort int, lang string) (cmd string, autoLabel string, err error) {
@@ -1386,6 +1406,7 @@ func (m *Manager) executeWithCommitConfirm(
 	confirmTimeoutSec int,
 	targetSnapshotID string, // non-empty when switching to an existing version (reuses it, never creates a duplicate)
 	label, note, source, username, lang string,
+	useSudo bool,
 ) (*ApplyResult, error) {
 	if confirmTimeoutSec < 0 {
 		confirmTimeoutSec = 0
@@ -1444,13 +1465,13 @@ echo "__WEBOPS_APPLIED__"`,
 
 	ectx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	stdout, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ectx, host, script, true)
+	stdout, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ectx, host, script, useSudo)
 	if err != nil || exitCode != 0 {
 		return nil, fmt.Errorf("apply firewall rule failed (exit %d): %s %s", exitCode, strings.TrimSpace(stderr), strings.TrimSpace(stdout))
 	}
 
 	// Re-inspect live state to verify SSH still works
-	newState, err := m.InspectFirewall(ctx, host, lang)
+	newState, err := m.InspectFirewall(ctx, host, lang, useSudo)
 	if err != nil {
 		return nil, fmt.Errorf("post-apply verification failed: %w", err)
 	}
@@ -1470,6 +1491,7 @@ echo "__WEBOPS_APPLIED__"`,
 			Username:         username,
 			RemoteDir:        remoteDir,
 			Engine:           newState.PrimaryEngine,
+			UseSudo:          useSudo,
 			ExpiresAt:        expires,
 		}
 		m.mu.Unlock()
@@ -1541,7 +1563,7 @@ echo "__WEBOPS_APPLIED__"`,
 
 // ConfirmPending disarms the remote Commit-Confirm rollback timer and commits the active version
 // (either moving the active pointer to TargetSnapshotID on version switch, or creating a new snapshot on rule edit).
-func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, lang string) (*model.FirewallState, error) {
+func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, lang string, useSudoOverride *bool) (*model.FirewallState, error) {
 	m.mu.Lock()
 	job, ok := m.pending[host.ID]
 	if ok && token != "" && job.Token != token {
@@ -1557,17 +1579,18 @@ func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, l
 		return nil, fmt.Errorf("%s", i18n.L(lang, "没有待确认的防火墙变更或已超时回滚", "No pending firewall change to confirm or already rolled back"))
 	}
 
+	useSudo := resolveUseSudo(useSudoOverride, job.UseSudo)
 	// Remove remote pending marker & persist DOCKER-USER rules if persistence unit exists
 	cmd := fmt.Sprintf(`rm -rf %s
 if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
   iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules 2>/dev/null || true
 fi`, shellQuote(job.RemoteDir))
-	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, true)
+	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, useSudo)
 
 	if job.TargetSnapshotID != "" {
 		// Version switch confirmed: simply move ACTIVE pointer to the chosen snapshot (no duplicate copy!)
 		_ = m.store.SetActiveFirewallSnapshot(host.ID, job.TargetSnapshotID)
-		st, err := m.InspectFirewall(ctx, host, lang)
+		st, err := m.InspectFirewall(ctx, host, lang, useSudo)
 		if err != nil {
 			return nil, err
 		}
@@ -1576,7 +1599,7 @@ fi`, shellQuote(job.RemoteDir))
 	}
 
 	// Rule edit confirmed: inspect live state and commit a new snapshot (skip if effective hash unchanged)
-	st, err := m.InspectFirewall(ctx, host, lang)
+	st, err := m.InspectFirewall(ctx, host, lang, useSudo)
 	if err != nil {
 		return nil, err
 	}
@@ -1602,7 +1625,7 @@ fi`, shellQuote(job.RemoteDir))
 }
 
 // RollbackPending immediately triggers the remote backup rollback and clears the pending change.
-func (m *Manager) RollbackPending(ctx context.Context, host *model.Host, token, lang string) (*model.FirewallState, error) {
+func (m *Manager) RollbackPending(ctx context.Context, host *model.Host, token, lang string, useSudoOverride *bool) (*model.FirewallState, error) {
 	m.mu.Lock()
 	job, ok := m.pending[host.ID]
 	if ok && token != "" && job.Token != token {
@@ -1617,21 +1640,22 @@ func (m *Manager) RollbackPending(ctx context.Context, host *model.Host, token, 
 	if !ok {
 		return nil, fmt.Errorf("%s", i18n.L(lang, "没有待回滚的变更", "No pending change to roll back"))
 	}
+	useSudo := resolveUseSudo(useSudoOverride, job.UseSudo)
 	cmd := fmt.Sprintf(`if [ -x %s/rollback.sh ]; then %s/rollback.sh; fi`, shellQuote(job.RemoteDir), shellQuote(job.RemoteDir))
-	_, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, true)
+	_, stderr, exitCode, err := m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, useSudo)
 	if err != nil || exitCode != 0 {
 		return nil, fmt.Errorf("rollback failed: %v %s", err, strings.TrimSpace(stderr))
 	}
-	return m.InspectFirewall(ctx, host, lang)
+	return m.InspectFirewall(ctx, host, lang, useSudo)
 }
 
 // SwitchVersion restores a previously saved FirewallSnapshot (with optional Commit-Confirm).
-func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotID string, confirmTimeoutSec int, username, lang string) (*ApplyResult, error) {
+func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotID string, confirmTimeoutSec int, username, lang string, useSudo bool) (*ApplyResult, error) {
 	snap, err := m.store.GetFirewallSnapshot(snapshotID)
 	if err != nil || snap.HostID != host.ID {
 		return nil, fmt.Errorf("%s", i18n.L(lang, "目标版本快照不存在", "Target firewall snapshot not found"))
 	}
-	curState, err := m.InspectFirewall(ctx, host, lang)
+	curState, err := m.InspectFirewall(ctx, host, lang, useSudo)
 	if err != nil {
 		return nil, err
 	}
@@ -1766,12 +1790,12 @@ func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotI
 	if len(restoreCmds) == 0 {
 		// Nothing differed on wire; just mark snapshot active
 		_ = m.store.SetActiveFirewallSnapshot(host.ID, snap.ID)
-		st, _ := m.InspectFirewall(ctx, host, lang)
+		st, _ := m.InspectFirewall(ctx, host, lang, useSudo)
 		return &ApplyResult{State: st, Snapshot: snap}, nil
 	}
 
 	label := fmt.Sprintf(i18n.L(lang, "切换至 v%d (%s)", "Switched to v%d (%s)"), snap.Version, snap.Label)
-	return m.executeWithCommitConfirm(ctx, host, curState, strings.Join(restoreCmds, "\n"), confirmTimeoutSec, snap.ID, label, snap.Note, "rollback", username, lang)
+	return m.executeWithCommitConfirm(ctx, host, curState, strings.Join(restoreCmds, "\n"), confirmTimeoutSec, snap.ID, label, snap.Note, "rollback", username, lang, useSudo)
 }
 
 func sliceToSet(in []string) map[string]bool {

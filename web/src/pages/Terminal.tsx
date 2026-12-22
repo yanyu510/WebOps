@@ -76,6 +76,10 @@ export const TerminalPage: React.FC<{ isActive?: boolean }> = ({ isActive = true
   const [historyItems, setHistoryItems] = useState<TerminalHistoryItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const lastHistoryPushRef = useRef<{ cmd: string; ts: number }>({ cmd: '', ts: 0 });
+  const historyCmdSetRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    historyCmdSetRef.current = new Set(historyItems.map((x) => x.command.trim()));
+  }, [historyItems]);
 
   const activePane =
     terminalPanes.find((p) => p.paneId === activePaneId) || terminalPanes[0] || null;
@@ -114,27 +118,38 @@ export const TerminalPage: React.FC<{ isActive?: boolean }> = ({ isActive = true
   }, [activeHostId, loadHistory]);
 
   const recordHistoryCommand = useCallback((hostId: string, hostName: string, cmd: string) => {
-    const trimmed = cmd.trim();
+    const trimmed = cmd.replace(/[\r\n]+/g, ' ').trim();
     if (!trimmed) return;
+    // Skip duplicate commands already present in history (both local & remote)
+    if (historyCmdSetRef.current.has(trimmed)) {
+      return;
+    }
     // Deduplicate identical synced broadcast commands triggered across multiple panes within 300ms
     const now = Date.now();
     if (lastHistoryPushRef.current.cmd === trimmed && now - lastHistoryPushRef.current.ts < 300) {
       return;
     }
     lastHistoryPushRef.current = { cmd: trimmed, ts: now };
+    historyCmdSetRef.current.add(trimmed);
 
     void api
-      .post<TerminalHistoryItem>('/api/terminal/history', {
+      .post<TerminalHistoryItem & { duplicate?: boolean }>('/api/terminal/history', {
         hostId,
         hostName,
         command: trimmed,
       })
       .then((saved) => {
-        setHistoryItems((prev) =>
-          [saved, ...prev.filter((x) => x.command !== saved.command && x.id !== saved.id)].slice(0, 300)
-        );
+        if (saved.duplicate) return;
+        setHistoryItems((prev) => {
+          if (prev.some((x) => x.command.trim() === saved.command.trim())) {
+            return prev;
+          }
+          return [saved, ...prev].slice(0, 300);
+        });
       })
-      .catch(() => {});
+      .catch(() => {
+        historyCmdSetRef.current.delete(trimmed);
+      });
   }, []);
 
   const handleDeleteHistory = async (id: number) => {

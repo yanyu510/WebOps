@@ -13,6 +13,7 @@ import (
 
 type Config struct {
 	ListenAddr       string
+	BasePath         string
 	DataDir          string
 	DevMode          bool
 	TLSEnabled       bool
@@ -110,6 +111,7 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 
 	return &Config{
 		ListenAddr:       listenAddr,
+		BasePath:         NormalizeBasePath(os.Getenv("WEBOPS_BASE_PATH")),
 		DataDir:          absDataDir,
 		DevMode:          devMode,
 		TLSEnabled:       tlsEnabled,
@@ -133,6 +135,22 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// NormalizeBasePath cleans an optional URL mount prefix (e.g. "/webops/" -> "/webops", "/" -> "").
+func NormalizeBasePath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" || p == "/" || strings.Contains(p, "..") || strings.Contains(p, "//") {
+		return ""
+	}
+	return p
 }
 
 func loadOrCreateKey(envHex, filePath string, size int) ([]byte, error) {

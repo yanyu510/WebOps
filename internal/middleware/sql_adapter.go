@@ -10,7 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -27,8 +27,9 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		return "", "", fmt.Errorf("decrypt password: %w", err)
 	}
 	opts := ParseConnOptions(conn.OptionsJSON)
-	targetHost := conn.TargetHost
-	if targetHost == "" {
+	rawTargetHost := strings.TrimSpace(conn.TargetHost)
+	targetHost := rawTargetHost
+	if targetHost == "" && conn.Engine != "postgres" && conn.Engine != "mysql" && conn.Engine != "starrocks" {
 		targetHost = "127.0.0.1"
 	}
 	if err := ValidateHostSpec(targetHost); err != nil {
@@ -43,8 +44,13 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 	if err := ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
 		return "", "", err
 	}
+	extraCLIArgs, err := ParseAndValidateCLIArgs(conn.Engine, opts.CLIArgs)
+	if err != nil {
+		return "", "", err
+	}
 	dbName := strings.TrimSpace(database)
-	if dbName == "" {
+	if conn.Engine == "sqlite" || dbName == "" {
+		// SQLite always targets the connection's configured file path, never a UI display basename/label.
 		dbName = strings.TrimSpace(conn.DatabaseName)
 	}
 	if err := ValidateSingleLineField("database", dbName, 300); err != nil {
@@ -77,7 +83,12 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		if pw != "" {
 			args = append(args, `--defaults-extra-file="$__d/my.cnf"`)
 		}
-		args = append(args, "--batch", "--column-names", "-h", ShellQuote(targetHost), "-P", strconv.Itoa(port))
+		args = append(args, "--batch", "--column-names")
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost), "-P", strconv.Itoa(port))
+		} else if conn.TargetPort > 0 {
+			args = append(args, "-P", strconv.Itoa(conn.TargetPort))
+		}
 		if conn.Username != "" {
 			args = append(args, "-u", ShellQuote(conn.Username))
 		}
@@ -89,6 +100,7 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		if opts.TLS {
 			args = append(args, "--ssl-mode=REQUIRED")
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		if dbName != "" {
 			args = append(args, ShellQuote(dbName))
 		}
@@ -116,8 +128,12 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 			} else {
 				user = escapePGPassField(user)
 			}
+			pgpassHost := "*"
+			if rawTargetHost != "" {
+				pgpassHost = escapePGPassField(rawTargetHost)
+			}
 			sb.WriteString(fmt.Sprintf(`printf '%%s:%%s:*:%%s:%%s\n' %s %s %s "$__pw" > "$__d/pgpass" && chmod 600 "$__d/pgpass"`+"\n",
-				ShellQuote(escapePGPassField(targetHost)), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
+				ShellQuote(pgpassHost), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
 			sb.WriteString(`export PGPASSFILE="$__d/pgpass"` + "\n")
 		}
 		if opts.TLS {
@@ -125,10 +141,14 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		}
 		var args []string
 		args = append(args, ShellQuote(bin), "-X", "-v", "ON_ERROR_STOP=1", "--csv", "-P", "null="+ShellQuote(pgNullSentinel))
-		args = append(args, "-h", ShellQuote(targetHost), "-p", strconv.Itoa(port))
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost))
+		}
+		args = append(args, "-p", strconv.Itoa(port))
 		if conn.Username != "" {
 			args = append(args, "-U", ShellQuote(conn.Username))
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		args = append(args, "-d", ShellQuote(dbName), "-f", `"$__d/query.sql"`)
 		sb.WriteString(strings.Join(args, " ") + "\n")
 		return sb.String(), escapedPw + "\n" + sqlText + "\n", nil
@@ -141,13 +161,23 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		var sb strings.Builder
 		sb.WriteString(mkTempDirPreamble)
 		sb.WriteString("cat > \"$__d/query.sql\"\n")
+		// Safely expand leading ~/ while keeping spaces/special chars properly quoted
+		sb.WriteString(fmt.Sprintf("__db=%s\n", ShellQuote(dbName)))
+		sb.WriteString("case \"$__db\" in \"~/\"*) __db=\"$HOME/${__db#~/}\" ;; esac\n")
+		if conn.ReadOnly && dbName != ":memory:" {
+			sb.WriteString("if [ ! -f \"$__db\" ]; then printf 'SQLite database file not found: %s\\n' \"$__db\" >&2; exit 1; fi\n")
+		}
 		sb.WriteString(fmt.Sprintf("SAFE_FLAG=\"\"; if %s -safe :memory: 'SELECT 1' >/dev/null 2>&1; then SAFE_FLAG=\"-safe\"; fi\n", ShellQuote(bin)))
+		extraSQLite := ""
+		if len(extraCLIArgs) > 0 {
+			extraSQLite = " " + strings.Join(AppendQuotedCLIArgs(nil, extraCLIArgs), " ")
+		}
 		if format == "csv" {
-			sb.WriteString(fmt.Sprintf("%s $SAFE_FLAG -csv -header %s < \"$__d/query.sql\"\n", ShellQuote(bin), ShellQuote(dbName)))
+			sb.WriteString(fmt.Sprintf("%s $SAFE_FLAG%s -csv -header \"$__db\" < \"$__d/query.sql\"\n", ShellQuote(bin), extraSQLite))
 		} else {
 			// Prefer -json (SQLite 3.33+), auto-fallback to -csv -header on older sqlite3
-			sb.WriteString(fmt.Sprintf("if %s $SAFE_FLAG -json :memory: 'SELECT 1' >/dev/null 2>&1; then\n  %s $SAFE_FLAG -json %s < \"$__d/query.sql\"\nelse\n  printf '__CSV_FALLBACK__\\n'\n  %s $SAFE_FLAG -csv -header %s < \"$__d/query.sql\"\nfi\n",
-				ShellQuote(bin), ShellQuote(bin), ShellQuote(dbName), ShellQuote(bin), ShellQuote(dbName)))
+			sb.WriteString(fmt.Sprintf("if %s $SAFE_FLAG -json :memory: 'SELECT 1' >/dev/null 2>&1; then\n  %s $SAFE_FLAG%s -json \"$__db\" < \"$__d/query.sql\"\nelse\n  printf '__CSV_FALLBACK__\\n'\n  %s $SAFE_FLAG%s -csv -header \"$__db\" < \"$__d/query.sql\"\nfi\n",
+				ShellQuote(bin), ShellQuote(bin), extraSQLite, ShellQuote(bin), extraSQLite))
 		}
 		return sb.String(), sqlText + "\n", nil
 
@@ -187,6 +217,7 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 		if opts.TLS {
 			args = append(args, "--secure")
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		cliCmd := strings.Join(args, " ") + ` < "$__d/query.sql"`
 
 		if opts.ClickHouseHTTPFallback || port == 8123 || port == 8443 {
@@ -229,6 +260,53 @@ func (m *Manager) buildSQLRunner(conn *model.MiddlewareConnection, database stri
 }
 
 func (m *Manager) runSQLInternal(ctx context.Context, conn *model.MiddlewareConnection, database string, sqlText string, maxRows int, timeout time.Duration) (*model.SQLQueryResult, error) {
+	if conn.Engine == "sqlite" {
+		opts := ParseConnOptions(conn.OptionsJSON)
+		forceGo, allowFallback := m.shouldUseGoSQLite(conn, opts)
+		if forceGo {
+			return m.runSQLiteGo(ctx, conn, sqlText, maxRows, timeout)
+		}
+		script, stdinData, err := m.buildSQLRunner(conn, database, sqlText, "")
+		if err != nil {
+			return nil, err
+		}
+		res, runErr := m.Exec(ctx, conn, script, stdinData, timeout)
+		if runErr != nil {
+			if allowFallback && isMissingSQLiteCLIError(res.ExitCode, res.Stderr, res.Stdout, runErr) {
+				m.markSQLiteCLIMissing(conn)
+				return m.runSQLiteGo(ctx, conn, sqlText, maxRows, timeout)
+			}
+			msg := strings.TrimSpace(res.Stderr)
+			if msg == "" {
+				msg = strings.TrimSpace(res.Stdout)
+			}
+			if msg == "" {
+				msg = runErr.Error()
+			}
+			return nil, errors.New(msg)
+		}
+		var parsed *model.SQLQueryResult
+		var parseErr error
+		if strings.HasPrefix(res.Stdout, "__CSV_FALLBACK__\n") {
+			parsed, parseErr = ParseCSVResult(strings.TrimPrefix(res.Stdout, "__CSV_FALLBACK__\n"), "", maxRows)
+		} else {
+			parsed, parseErr = ParseSQLiteJSON(res.Stdout, maxRows)
+		}
+		if parseErr != nil {
+			if strings.TrimSpace(res.Stdout) != "" {
+				return &model.SQLQueryResult{
+					Columns:    []string{},
+					Rows:       [][]any{},
+					DurationMs: res.DurationMs,
+					Message:    strings.TrimSpace(res.Stdout),
+				}, nil
+			}
+			return nil, fmt.Errorf("parse query output: %w", parseErr)
+		}
+		parsed.DurationMs = res.DurationMs
+		return parsed, nil
+	}
+
 	script, stdinData, err := m.buildSQLRunner(conn, database, sqlText, "")
 	if err != nil {
 		return nil, err
@@ -313,6 +391,11 @@ func (m *Manager) TestSQLConnection(ctx context.Context, conn *model.MiddlewareC
 			ver = ver[:80]
 		}
 	}
+	if conn.Engine == "sqlite" {
+		if forceGo, _ := m.shouldUseGoSQLite(conn, ParseConnOptions(conn.OptionsJSON)); forceGo && ver != "" && !strings.Contains(ver, "(Go)") {
+			ver = "SQLite " + ver + " (Go)"
+		}
+	}
 	return &model.MWTestResult{
 		Success:   true,
 		Version:   ver,
@@ -324,11 +407,11 @@ func (m *Manager) TestSQLConnection(ctx context.Context, conn *model.MiddlewareC
 func (m *Manager) ListSQLDatabases(ctx context.Context, conn *model.MiddlewareConnection) ([]string, error) {
 	switch conn.Engine {
 	case "sqlite":
-		name := filepath.Base(conn.DatabaseName)
-		if name == "" || name == "." {
-			name = "main"
+		dbPath := strings.TrimSpace(conn.DatabaseName)
+		if dbPath == "" {
+			dbPath = "main"
 		}
-		return []string{name}, nil
+		return []string{dbPath}, nil
 	case "mysql", "starrocks":
 		res, err := m.runSQLInternal(ctx, conn, "", "SHOW DATABASES;", 500, 15*time.Second)
 		if err != nil {
@@ -520,6 +603,16 @@ func (m *Manager) GetSQLTableDetail(ctx context.Context, conn *model.MiddlewareC
 
 	case "postgres":
 		schemaName, tblName := splitPGTable(table)
+		pkSet := make(map[string]bool)
+		pkSQL := fmt.Sprintf(`SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = %s AND tc.table_name = %s;`,
+			QuoteSQLString(schemaName), QuoteSQLString(tblName))
+		if pkRes, err := m.runSQLInternal(ctx, conn, database, pkSQL, 100, 15*time.Second); err == nil {
+			for _, r := range pkRes.Rows {
+				if len(r) > 0 {
+					pkSet[cellToString(r[0])] = true
+				}
+			}
+		}
 		colSQL := fmt.Sprintf(`SELECT column_name, data_type, is_nullable, COALESCE(column_default,'') FROM information_schema.columns WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position;`,
 			QuoteSQLString(schemaName), QuoteSQLString(tblName))
 		if res, err := m.runSQLInternal(ctx, conn, database, colSQL, 500, 15*time.Second); err == nil {
@@ -527,11 +620,17 @@ func (m *Manager) GetSQLTableDetail(ctx context.Context, conn *model.MiddlewareC
 				if len(r) < 3 {
 					continue
 				}
+				colName := cellToString(r[0])
+				key := ""
+				if pkSet[colName] {
+					key = "PRI"
+				}
 				detail.Columns = append(detail.Columns, model.SQLColumnMeta{
-					Name:     cellToString(r[0]),
+					Name:     colName,
 					Type:     cellToString(r[1]),
 					Nullable: strings.EqualFold(cellToString(r[2]), "YES"),
 					Default:  cellToString(r[3]),
+					Key:      key,
 				})
 			}
 		}
@@ -606,7 +705,7 @@ func (m *Manager) GetSQLTableDetail(ctx context.Context, conn *model.MiddlewareC
 		}
 
 	case "clickhouse":
-		colSQL := fmt.Sprintf("SELECT name, type, default_expression, comment FROM system.columns WHERE database = %s AND table = %s ORDER BY position",
+		colSQL := fmt.Sprintf("SELECT name, type, default_expression, comment, is_in_primary_key FROM system.columns WHERE database = %s AND table = %s ORDER BY position",
 			QuoteSQLString(database), QuoteSQLString(table))
 		if res, err := m.runSQLInternal(ctx, conn, database, colSQL, 500, 15*time.Second); err == nil {
 			for _, r := range res.Rows {
@@ -614,12 +713,17 @@ func (m *Manager) GetSQLTableDetail(ctx context.Context, conn *model.MiddlewareC
 					continue
 				}
 				tp := cellToString(r[1])
+				key := ""
+				if len(r) > 4 && cellToString(r[4]) == "1" {
+					key = "PRI"
+				}
 				detail.Columns = append(detail.Columns, model.SQLColumnMeta{
 					Name:     cellToString(r[0]),
 					Type:     tp,
 					Nullable: strings.HasPrefix(tp, "Nullable("),
 					Default:  cellToString(r[2]),
 					Comment:  cellToString(r[3]),
+					Key:      key,
 				})
 			}
 		}
@@ -638,6 +742,208 @@ func splitPGTable(table string) (string, string) {
 		return parts[0], parts[1]
 	}
 	return "public", table
+}
+
+// SQLUpdateRowRequest describes an inline table row update from the SQL results grid.
+type SQLUpdateRowRequest struct {
+	Database    string            `json:"database"`
+	Table       string            `json:"table" binding:"required"`
+	Set         map[string]any    `json:"set" binding:"required"`   // column -> new value (nil for NULL)
+	Where       map[string]any    `json:"where" binding:"required"` // PK or original row columns -> original value (nil for IS NULL)
+	ColumnTypes map[string]string `json:"columnTypes,omitempty"`    // optional column type hints (for ClickHouse numeric coercion)
+}
+
+type SQLUpdateRowResult struct {
+	Success    bool   `json:"success"`
+	SQL        string `json:"sql"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+func quoteIdentForEngine(engine, ident string) string {
+	switch engine {
+	case "postgres":
+		parts := strings.Split(ident, ".")
+		for i := range parts {
+			parts[i] = QuotePGIdent(parts[i])
+		}
+		return strings.Join(parts, ".")
+	case "sqlite":
+		return QuotePGIdent(ident)
+	default:
+		parts := strings.Split(ident, ".")
+		for i := range parts {
+			parts[i] = QuoteMySQLIdent(parts[i])
+		}
+		return strings.Join(parts, ".")
+	}
+}
+
+func isNumericColumnType(colType string) bool {
+	u := strings.ToUpper(strings.TrimSpace(colType))
+	u = strings.TrimPrefix(u, "NULLABLE(")
+	u = strings.TrimPrefix(u, "LOWCARDINALITY(")
+	return strings.HasPrefix(u, "INT") ||
+		strings.HasPrefix(u, "UINT") ||
+		strings.HasPrefix(u, "BIGINT") ||
+		strings.HasPrefix(u, "SMALLINT") ||
+		strings.HasPrefix(u, "TINYINT") ||
+		strings.HasPrefix(u, "FLOAT") ||
+		strings.HasPrefix(u, "DOUBLE") ||
+		strings.HasPrefix(u, "DECIMAL") ||
+		strings.HasPrefix(u, "NUMERIC") ||
+		strings.HasPrefix(u, "REAL")
+}
+
+func formatSQLLiteral(engine string, val any, colType string) string {
+	if val == nil {
+		return "NULL"
+	}
+	switch v := val.(type) {
+	case bool:
+		if engine == "sqlite" {
+			if v {
+				return "1"
+			}
+			return "0"
+		}
+		if v {
+			return "TRUE"
+		}
+		return "FALSE"
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case string:
+		if engine == "clickhouse" && isNumericColumnType(colType) {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" {
+				if _, err := strconv.ParseFloat(trimmed, 64); err == nil {
+					return trimmed
+				}
+			}
+		}
+		return QuoteSQLString(v)
+	default:
+		return QuoteSQLString(fmt.Sprint(v))
+	}
+}
+
+// buildUpdateRowSQL constructs a strictly validated, safely escaped single-row UPDATE statement.
+func buildUpdateRowSQL(engine, database string, req SQLUpdateRowRequest) (string, error) {
+	table := strings.TrimSpace(req.Table)
+	if err := ValidateSQLIdent(table); err != nil {
+		return "", fmt.Errorf("invalid table name: %w", err)
+	}
+	if database != "" && engine != "sqlite" {
+		if err := ValidateSQLIdent(database); err != nil {
+			return "", fmt.Errorf("invalid database name: %w", err)
+		}
+	}
+	if len(req.Set) == 0 {
+		return "", errors.New("at least one column to update is required")
+	}
+	if len(req.Where) == 0 {
+		return "", errors.New("WHERE key columns are required for safe row update")
+	}
+
+	setKeys := make([]string, 0, len(req.Set))
+	for col := range req.Set {
+		if err := ValidateSQLIdent(col); err != nil {
+			return "", fmt.Errorf("invalid column name %q: %w", col, err)
+		}
+		setKeys = append(setKeys, col)
+	}
+	sort.Strings(setKeys)
+
+	whereKeys := make([]string, 0, len(req.Where))
+	for col := range req.Where {
+		if err := ValidateSQLIdent(col); err != nil {
+			return "", fmt.Errorf("invalid where column %q: %w", col, err)
+		}
+		whereKeys = append(whereKeys, col)
+	}
+	sort.Strings(whereKeys)
+
+	setParts := make([]string, 0, len(setKeys))
+	for _, col := range setKeys {
+		colRef := quoteIdentForEngine(engine, col)
+		lit := formatSQLLiteral(engine, req.Set[col], req.ColumnTypes[col])
+		setParts = append(setParts, fmt.Sprintf("%s = %s", colRef, lit))
+	}
+
+	whereParts := make([]string, 0, len(whereKeys))
+	for _, col := range whereKeys {
+		colRef := quoteIdentForEngine(engine, col)
+		val := req.Where[col]
+		if val == nil {
+			whereParts = append(whereParts, fmt.Sprintf("%s IS NULL", colRef))
+		} else {
+			lit := formatSQLLiteral(engine, val, req.ColumnTypes[col])
+			whereParts = append(whereParts, fmt.Sprintf("%s = %s", colRef, lit))
+		}
+	}
+
+	tableRef := quoteIdentForEngine(engine, table)
+	if database != "" && !strings.Contains(table, ".") && (engine == "mysql" || engine == "starrocks" || engine == "clickhouse") {
+		tableRef = QuoteMySQLIdent(database) + "." + QuoteMySQLIdent(table)
+	}
+
+	switch engine {
+	case "mysql":
+		return fmt.Sprintf("UPDATE %s SET %s WHERE %s LIMIT 1;", tableRef, strings.Join(setParts, ", "), strings.Join(whereParts, " AND ")), nil
+	case "starrocks", "postgres", "sqlite":
+		return fmt.Sprintf("UPDATE %s SET %s WHERE %s;", tableRef, strings.Join(setParts, ", "), strings.Join(whereParts, " AND ")), nil
+	case "clickhouse":
+		return fmt.Sprintf("ALTER TABLE %s UPDATE %s WHERE %s SETTINGS mutations_sync = 1;", tableRef, strings.Join(setParts, ", "), strings.Join(whereParts, " AND ")), nil
+	default:
+		return "", fmt.Errorf("inline update is not supported for engine: %s", engine)
+	}
+}
+
+// UpdateSQLRow executes a structured inline row update from the SQL results grid.
+func (m *Manager) UpdateSQLRow(ctx context.Context, conn *model.MiddlewareConnection, req SQLUpdateRowRequest, isViewer bool, username string) (*SQLUpdateRowResult, error) {
+	if isViewer || conn.ReadOnly {
+		return nil, errors.New("read-only mode: write operations are disabled")
+	}
+	updateSQL, err := buildUpdateRowSQL(conn.Engine, strings.TrimSpace(req.Database), req)
+	if err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	_, runErr := m.runSQLInternal(ctx, conn, req.Database, updateSQL, 1, 0)
+	dur := time.Since(start).Milliseconds()
+
+	status := "ok"
+	errMsg := ""
+	if runErr != nil {
+		status = "error"
+		errMsg = runErr.Error()
+	}
+	if m.store != nil {
+		_ = m.store.AddMWQueryHistory(&model.MWQueryHistory{
+			ConnectionID: conn.ID,
+			Category:     "database",
+			DatabaseName: req.Database,
+			QueryText:    updateSQL,
+			DurationMs:   dur,
+			RowCount:     1,
+			Status:       status,
+			Error:        errMsg,
+			CreatedBy:    username,
+		})
+	}
+	if runErr != nil {
+		return nil, runErr
+	}
+	return &SQLUpdateRowResult{
+		Success:    true,
+		SQL:        updateSQL,
+		DurationMs: dur,
+	}, nil
 }
 
 // ExecuteSQL executes a user SQL query with RBAC read-only enforcement, dangerous-query guardrails, and pagination.
@@ -789,7 +1095,7 @@ func (m *Manager) StreamExportSQL(ctx context.Context, conn *model.MiddlewareCon
 	if flusher, ok := w.(http.Flusher); ok {
 		defer flusher.Flush()
 	}
-	return FormatResultAsExport(res, table, format, w)
+	return FormatResultAsExportForEngine(res, conn.Engine, table, format, w)
 }
 
 func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareConnection, database, table string, w io.Writer) error {
@@ -801,8 +1107,9 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		return err
 	}
 	cleanPw := strings.ReplaceAll(strings.ReplaceAll(pw, "\r", ""), "\n", "")
-	targetHost := conn.TargetHost
-	if targetHost == "" {
+	rawTargetHost := strings.TrimSpace(conn.TargetHost)
+	targetHost := rawTargetHost
+	if targetHost == "" && conn.Engine != "postgres" && conn.Engine != "mysql" {
 		targetHost = "127.0.0.1"
 	}
 
@@ -823,7 +1130,12 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		if pw != "" {
 			args = append(args, `--defaults-extra-file="$__d/my.cnf"`)
 		}
-		args = append(args, "--single-transaction", "--skip-lock-tables", "-h", ShellQuote(targetHost), "-P", strconv.Itoa(port))
+		args = append(args, "--single-transaction", "--skip-lock-tables")
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost), "-P", strconv.Itoa(port))
+		} else if conn.TargetPort > 0 {
+			args = append(args, "-P", strconv.Itoa(conn.TargetPort))
+		}
 		if conn.Username != "" {
 			args = append(args, "-u", ShellQuote(conn.Username))
 		}
@@ -846,11 +1158,19 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 			if user == "" {
 				user = "*"
 			}
+			pgpassHost := "*"
+			if rawTargetHost != "" {
+				pgpassHost = escapePGPassField(rawTargetHost)
+			}
 			sb.WriteString(fmt.Sprintf(`printf '%%s:%%s:*:%%s:%%s\n' %s %s %s "$__pw" > "$__d/pgpass" && chmod 600 "$__d/pgpass"`+"\n",
-				ShellQuote(targetHost), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
+				ShellQuote(pgpassHost), ShellQuote(strconv.Itoa(port)), ShellQuote(user)))
 			sb.WriteString(`export PGPASSFILE="$__d/pgpass"` + "\n")
 		}
-		args := []string{"pg_dump", "--inserts", "-h", ShellQuote(targetHost), "-p", strconv.Itoa(port)}
+		args := []string{"pg_dump", "--inserts"}
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost))
+		}
+		args = append(args, "-p", strconv.Itoa(port))
 		if conn.Username != "" {
 			args = append(args, "-U", ShellQuote(conn.Username))
 		}
@@ -860,6 +1180,10 @@ func (m *Manager) tryNativeSQLDump(ctx context.Context, conn *model.MiddlewareCo
 		stdinData = escapedPw + "\n"
 
 	case "sqlite":
+		opts := ParseConnOptions(conn.OptionsJSON)
+		if forceGo, _ := m.shouldUseGoSQLite(conn, opts); forceGo {
+			return errors.New("use Go SQL export fallback")
+		}
 		if err := ValidateCLIPathForEngine("sqlite", conn.CLIPath); err != nil {
 			return err
 		}

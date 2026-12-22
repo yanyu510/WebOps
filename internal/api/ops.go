@@ -294,25 +294,24 @@ func (s *Server) handleUploadSingleFile(c *gin.Context) {
 		return
 	}
 	relPaths := form.Value["relativePaths"]
-	uploaded := make([]string, 0, len(files))
+	batch := make([]sshmgr.BatchUploadItem, 0, len(files))
 	for i, fh := range files {
-		f, err := fh.Open()
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		nameOrRel := fh.Filename
+		fileHeader := fh
+		nameOrRel := fileHeader.Filename
 		if i < len(relPaths) && strings.TrimSpace(relPaths[i]) != "" {
 			nameOrRel = relPaths[i]
 		}
-		safeRel := sshmgr.SanitizeRelativePath(nameOrRel)
-		uerr := s.sshMgr.UploadSingleFile(c.Request.Context(), host, targetDir, safeRel, f)
-		_ = f.Close()
-		if uerr != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": uerr.Error()})
-			return
-		}
-		uploaded = append(uploaded, safeRel)
+		batch = append(batch, sshmgr.BatchUploadItem{
+			RelPath: sshmgr.SanitizeRelativePath(nameOrRel),
+			Open: func() (io.ReadCloser, error) {
+				return fileHeader.Open()
+			},
+		})
+	}
+	uploaded, uerr := s.sshMgr.UploadFilesBatch(c.Request.Context(), host, targetDir, batch)
+	if uerr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": uerr.Error()})
+		return
 	}
 	s.recordAudit(c, "file.upload", "host", fmt.Sprintf("%s -> %s (%d files)", host.Name, targetDir, len(uploaded)), gin.H{"files": uploaded}, "success")
 	c.JSON(http.StatusOK, gin.H{"uploaded": uploaded})

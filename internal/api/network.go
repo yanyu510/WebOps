@@ -14,13 +14,32 @@ import (
 
 // ---- Network & Firewall Management ----
 
+func parseUseSudoQuery(c *gin.Context, defaultVal bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(c.Query("useSudo")))
+	switch raw {
+	case "false", "0", "no", "off":
+		return false
+	case "true", "1", "yes", "on":
+		return true
+	default:
+		return defaultVal
+	}
+}
+
+func resolveUseSudoFlag(bodyVal *bool, c *gin.Context, defaultVal bool) bool {
+	if bodyVal != nil {
+		return *bodyVal
+	}
+	return parseUseSudoQuery(c, defaultVal)
+}
+
 func (s *Server) handleNetworkOverview(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
-	ov, err := s.fwMgr.InspectNetworkOverview(c.Request.Context(), host, reqLang(c))
+	ov, err := s.fwMgr.InspectNetworkOverview(c.Request.Context(), host, reqLang(c), parseUseSudoQuery(c, true))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -34,7 +53,7 @@ func (s *Server) handleGetFirewall(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
-	st, err := s.fwMgr.InspectFirewall(c.Request.Context(), host, reqLang(c))
+	st, err := s.fwMgr.InspectFirewall(c.Request.Context(), host, reqLang(c), parseUseSudoQuery(c, true))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -53,6 +72,10 @@ func (s *Server) handleApplyFirewall(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if req.UseSudo == nil && strings.TrimSpace(c.Query("useSudo")) != "" {
+		v := parseUseSudoQuery(c, true)
+		req.UseSudo = &v
+	}
 	res, err := s.fwMgr.ApplyOperation(c.Request.Context(), host, req, c.GetString("username"), reqLang(c))
 	if err != nil {
 		s.recordAudit(c, "firewall.apply", "host", fmt.Sprintf("%s (%s:%s)", host.Name, req.Plane, req.Action), gin.H{"error": err.Error()}, "failed")
@@ -63,6 +86,7 @@ func (s *Server) handleApplyFirewall(c *gin.Context) {
 		"plane":          req.Plane,
 		"action":         req.Action,
 		"confirmTimeout": req.ConfirmTimeoutSec,
+		"useSudo":        req.UseSudo == nil || *req.UseSudo,
 	}, "success")
 	c.JSON(http.StatusOK, res)
 }
@@ -74,10 +98,11 @@ func (s *Server) handleConfirmFirewall(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Token string `json:"token"`
+		Token   string `json:"token"`
+		UseSudo *bool  `json:"useSudo"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	st, err := s.fwMgr.ConfirmPending(c.Request.Context(), host, strings.TrimSpace(req.Token), reqLang(c))
+	st, err := s.fwMgr.ConfirmPending(c.Request.Context(), host, strings.TrimSpace(req.Token), reqLang(c), req.UseSudo)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -93,10 +118,11 @@ func (s *Server) handleRollbackFirewall(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Token string `json:"token"`
+		Token   string `json:"token"`
+		UseSudo *bool  `json:"useSudo"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	st, err := s.fwMgr.RollbackPending(c.Request.Context(), host, strings.TrimSpace(req.Token), reqLang(c))
+	st, err := s.fwMgr.RollbackPending(c.Request.Context(), host, strings.TrimSpace(req.Token), reqLang(c), req.UseSudo)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -127,11 +153,13 @@ func (s *Server) handleCreateFirewallVersion(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Label string `json:"label"`
-		Note  string `json:"note"`
+		Label   string `json:"label"`
+		Note    string `json:"note"`
+		UseSudo *bool  `json:"useSudo"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	snap, err := s.fwMgr.CaptureSnapshot(c.Request.Context(), host, req.Label, req.Note, "manual", c.GetString("username"), reqLang(c))
+	useSudo := resolveUseSudoFlag(req.UseSudo, c, true)
+	snap, err := s.fwMgr.CaptureSnapshot(c.Request.Context(), host, req.Label, req.Note, "manual", c.GetString("username"), reqLang(c), useSudo)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
@@ -148,10 +176,12 @@ func (s *Server) handleSwitchFirewallVersion(c *gin.Context) {
 	}
 	versionID := c.Param("versionId")
 	var req struct {
-		ConfirmTimeoutSec int `json:"confirmTimeoutSec"`
+		ConfirmTimeoutSec int   `json:"confirmTimeoutSec"`
+		UseSudo           *bool `json:"useSudo"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	res, err := s.fwMgr.SwitchVersion(c.Request.Context(), host, versionID, req.ConfirmTimeoutSec, c.GetString("username"), reqLang(c))
+	useSudo := resolveUseSudoFlag(req.UseSudo, c, true)
+	res, err := s.fwMgr.SwitchVersion(c.Request.Context(), host, versionID, req.ConfirmTimeoutSec, c.GetString("username"), reqLang(c), useSudo)
 	if err != nil {
 		s.recordAudit(c, "firewall.switch_version", "host", host.Name, gin.H{"versionId": versionID, "error": err.Error()}, "failed")
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -180,7 +210,7 @@ func (s *Server) handleDiffFirewallVersions(c *gin.Context) {
 	}
 	fromID := strings.TrimSpace(c.Query("from"))
 	toID := strings.TrimSpace(c.DefaultQuery("to", "live"))
-	diff, err := s.fwMgr.DiffSnapshots(c.Request.Context(), host, fromID, toID, reqLang(c))
+	diff, err := s.fwMgr.DiffSnapshots(c.Request.Context(), host, fromID, toID, reqLang(c), parseUseSudoQuery(c, true))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -194,17 +224,21 @@ func (s *Server) handleSimulatePacket(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
-	var req model.PacketSimRequest
+	var req struct {
+		model.PacketSimRequest
+		UseSudo *bool `json:"useSudo"`
+	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	fw, err := s.fwMgr.InspectFirewall(c.Request.Context(), host, reqLang(c))
+	useSudo := resolveUseSudoFlag(req.UseSudo, c, true)
+	fw, err := s.fwMgr.InspectFirewall(c.Request.Context(), host, reqLang(c), useSudo)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	res := firewall.SimulatePacket(fw, req, reqLang(c))
+	res := firewall.SimulatePacket(fw, req.PacketSimRequest, reqLang(c))
 	c.JSON(http.StatusOK, res)
 }
 

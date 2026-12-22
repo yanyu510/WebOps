@@ -49,6 +49,46 @@ function normalizeRelPath(raw: string): string {
 }
 
 /**
+ * Probe picked/dropped files in parallel and filter out unreadable entries
+ * (e.g. broken/dangling symlinks in Python `.venv` or transient `__pycache__` temp files
+ * that vanish mid-upload and otherwise cause browser `NotFoundError` / `ERR_FILE_NOT_FOUND`).
+ */
+export async function filterReadableFiles(
+  files: File[],
+  concurrency = 16
+): Promise<{ readable: File[]; skipped: string[] }> {
+  const results: Array<{ ok: boolean; file: File; path: string }> = new Array(files.length);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= files.length) return;
+      const f = files[idx];
+      const rel = getFileRelativePath(f);
+      try {
+        // Probing the first byte verifies the backing OS entry actually exists and is readable.
+        await f.slice(0, Math.min(1, f.size)).arrayBuffer();
+        results[idx] = { ok: true, file: f, path: rel };
+      } catch {
+        results[idx] = { ok: false, file: f, path: rel };
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, files.length)) }, () => worker());
+  await Promise.all(workers);
+
+  const readable: File[] = [];
+  const skipped: string[] = [];
+  for (const r of results) {
+    if (r?.ok) readable.push(r.file);
+    else if (r) skipped.push(r.path);
+  }
+  return { readable, skipped };
+}
+
+/**
  * Build FormData for POST /api/files/:hostId/upload with parallel `relativePaths` entries
  * so the Go backend creates nested subdirectories cleanly.
  */

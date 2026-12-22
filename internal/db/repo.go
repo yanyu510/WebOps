@@ -1340,17 +1340,27 @@ func (s *Store) SetSetting(key, value string) error {
 
 // ---- Terminal History ----
 
-func (s *Store) AddTerminalHistory(hostID, hostName, command string) (*model.TerminalHistoryItem, error) {
-	now := time.Now().UTC()
-	// Deduplicate exact command across stored history: remove older duplicate and insert fresh at top
-	_, _ = s.db.Exec(`DELETE FROM terminal_history WHERE command = ?`, command)
+func (s *Store) AddTerminalHistory(hostID, hostName, command string) (*model.TerminalHistoryItem, bool, error) {
+	// Skip duplicate commands: if an identical command is already stored, do not record it again.
+	existing := &model.TerminalHistoryItem{Source: "webops"}
+	err := s.db.QueryRow(
+		`SELECT id, host_id, host_name, command, created_at FROM terminal_history WHERE command = ? ORDER BY id DESC LIMIT 1`,
+		command,
+	).Scan(&existing.ID, &existing.HostID, &existing.HostName, &existing.Command, &existing.CreatedAt)
+	if err == nil {
+		return existing, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
 
+	now := time.Now().UTC()
 	res, err := s.db.Exec(
 		`INSERT INTO terminal_history (host_id, host_name, command, created_at) VALUES (?, ?, ?, ?)`,
 		hostID, hostName, command, now,
 	)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	id, _ := res.LastInsertId()
 	// Keep at most 1000 recent unique entries
@@ -1362,7 +1372,7 @@ func (s *Store) AddTerminalHistory(hostID, hostName, command string) (*model.Ter
 		Command:   command,
 		Source:    "webops",
 		CreatedAt: now,
-	}, nil
+	}, true, nil
 }
 
 func (s *Store) ListTerminalHistory(keyword string, limit int) ([]*model.TerminalHistoryItem, error) {

@@ -20,7 +20,7 @@ import { useI18n } from '../i18n';
 import { useAppStore, type TerminalPaneConfig } from '../stores/appStore';
 import { toast } from '../stores/feedbackStore';
 import { useQuickOpsStore, type QuickOpsTab } from '../stores/quickOpsStore';
-import { buildUploadFormData } from '../utils/fileUpload';
+import { buildUploadFormData, filterReadableFiles } from '../utils/fileUpload';
 import { TerminalAssistantPanel } from './TerminalAssistantPanel';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
@@ -283,7 +283,7 @@ export const GlobalQuickOpsDock: React.FC = () => {
   const handleCommandExecuted = useCallback(
     (cmd: string) => {
       if (!selectedHost) return;
-      const trimmed = cmd.trim();
+      const trimmed = cmd.replace(/[\r\n]+/g, ' ').trim();
       if (!trimmed) return;
       const now = Date.now();
       if (lastCmdRef.current.cmd === trimmed && now - lastCmdRef.current.ts < 300) return;
@@ -300,10 +300,21 @@ export const GlobalQuickOpsDock: React.FC = () => {
   );
 
   const handleQuickUpload = useCallback(
-    async (files: File[], targetDir = '~') => {
-      if (!selectedHost || files.length === 0) return;
+    async (rawFiles: File[], targetDir = '~') => {
+      if (!selectedHost || rawFiles.length === 0) return;
       setUploadingQuick(true);
       try {
+        const { readable: files, skipped } = await filterReadableFiles(rawFiles);
+        if (skipped.length > 0) {
+          toast.warning(
+            L(
+              `已自动跳过 ${skipped.length} 个不可读/失效软链文件`,
+              `Skipped ${skipped.length} unreadable or broken symlink file(s)`
+            ),
+            6000
+          );
+        }
+        if (files.length === 0) return;
         const fd = buildUploadFormData(files, targetDir || '~');
         await api.post(`/api/files/${selectedHost.id}/upload`, fd);
         setFilesRefreshKey((k) => k + 1);

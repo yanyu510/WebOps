@@ -103,6 +103,15 @@ func (s *Server) buildMWConnection(req mwConnRequest, existing *model.Middleware
 	if err := middleware.ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
 		return nil, err
 	}
+	if err := middleware.ValidateRunAsUser(execMode, opts.RunAsUser); err != nil {
+		return nil, err
+	}
+	if _, err := middleware.ParseAndValidateCLIArgs(engine, opts.CLIArgs); err != nil {
+		return nil, err
+	}
+	if opts.SQLiteDriver != "" && opts.SQLiteDriver != "auto" && opts.SQLiteDriver != "go" && opts.SQLiteDriver != "cli" {
+		return nil, fmt.Errorf("invalid sqliteDriver: %q", opts.SQLiteDriver)
+	}
 	if opts.KafkaKcatPath != "" {
 		if err := middleware.ValidateCLIPathForEngine("kcat", opts.KafkaKcatPath); err != nil {
 			return nil, err
@@ -256,6 +265,48 @@ func (s *Server) handleMWDiscover(c *gin.Context) {
 	res.Cached = false
 	if b, err := json.Marshal(res); err == nil {
 		_ = s.store.SetSetting(cacheKey, string(b))
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleMWProbeCLIOptions(c *gin.Context) {
+	var req struct {
+		HostID        string `json:"hostId"`
+		ExecMode      string `json:"execMode"`
+		ContainerName string `json:"containerName"`
+		Engine        string `json:"engine" binding:"required"`
+		CLIPath       string `json:"cliPath"`
+		UseSudo       bool   `json:"useSudo"`
+		RunAsUser     string `json:"runAsUser"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	execMode := strings.TrimSpace(req.ExecMode)
+	if execMode == "" {
+		execMode = "host"
+	}
+	if execMode == "local" && c.GetString("role") != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "control-plane local execution requires admin role"})
+		return
+	}
+	optsBytes, _ := json.Marshal(middleware.ConnOptions{
+		UseSudo:   req.UseSudo,
+		RunAsUser: strings.TrimSpace(req.RunAsUser),
+	})
+	conn := &model.MiddlewareConnection{
+		Engine:        strings.ToLower(strings.TrimSpace(req.Engine)),
+		HostID:        strings.TrimSpace(req.HostID),
+		ExecMode:      execMode,
+		ContainerName: strings.TrimSpace(req.ContainerName),
+		CLIPath:       strings.TrimSpace(req.CLIPath),
+		OptionsJSON:   string(optsBytes),
+	}
+	res, err := s.mwMgr.ProbeCLIOptions(c.Request.Context(), conn)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 	c.JSON(http.StatusOK, res)
 }
@@ -590,6 +641,31 @@ func (s *Server) handleSQLQuery(c *gin.Context) {
 	if !middleware.IsReadOnlySQL(req.SQL) {
 		s.recordAudit(c, "middleware.sql.exec", "middleware", fmt.Sprintf("%s/%s", conn.Name, req.Database), gin.H{"rows": res.RowCount, "ms": res.DurationMs}, "success")
 	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleSQLUpdateRow(c *gin.Context) {
+	conn, err := s.store.GetMiddlewareConnection(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "connection not found"})
+		return
+	}
+	var req middleware.SQLUpdateRowRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	isViewer := c.GetString("role") == "viewer"
+	res, err := s.mwMgr.UpdateSQLRow(c.Request.Context(), conn, req, isViewer, c.GetString("username"))
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "read-only mode:") {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, "middleware.sql.update_row", "middleware", fmt.Sprintf("%s/%s.%s", conn.Name, req.Database, req.Table), gin.H{"ms": res.DurationMs}, "success")
 	c.JSON(http.StatusOK, res)
 }
 

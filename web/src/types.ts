@@ -684,6 +684,24 @@ export interface MWTestResult {
   error?: string;
 }
 
+export interface MWCLIOption {
+  flag: string;
+  shortFlag?: string;
+  valueHint?: string;
+  takesValue: boolean;
+  description?: string;
+  source?: 'detected' | 'builtin';
+}
+
+export interface MWCLIOptionsResult {
+  engine: MWEngine;
+  cliPath: string;
+  version?: string;
+  detected: boolean;
+  options: MWCLIOption[];
+  warning?: string;
+}
+
 export interface MWQueryHistory {
   id: number;
   connectionId: string;

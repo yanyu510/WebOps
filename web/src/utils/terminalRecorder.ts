@@ -2,12 +2,14 @@ import type { Terminal as XTerm } from '@xterm/xterm';
 
 const PASSWORD_PROMPT_RE = /(password|passphrase|pin|密码|口令)\s*(for\s+[^\s:]+)?\s*[:：]\s*$/i;
 
-// Common shell prompts:
-// - root@node-1:~# cmd
+// Common shell prompts (with optional trailing space after prompt sigil):
+// - root@node-1:~# cmd   / root@node-1:~#
 // - [ubuntu@gpu-01 /tmp]$ cmd
-// - (venv) user@host:~/app$ cmd
-// - bash-5.2# cmd / sh-5.1$ cmd / # cmd / $ cmd / ❯ cmd
-const SHELL_PROMPT_RE = /^(?:[^\n]*?(?:\]\s*[$#%❯>]|[@:][^\n]*?[$#%❯>]|(?:bash|sh|zsh|ash|fish)[^\n]*?[$#%❯>])|\s*[$#%❯>])\s+/;
+// - (venv) user@host:~/app % cmd
+// - ➜  project git:(main) ✗ cmd
+// - bash-5.2# cmd / sh-5.1$ cmd / # cmd / $ cmd / % cmd / ❯ cmd
+const SHELL_PROMPT_RE = /^(?:[^\n]*?(?:\]\s*[$#%❯>]|[@:][^\n]*?[$#%❯>]|(?:bash|sh|zsh|ash|fish)[^\n]*?[$#%❯>]|➜\s+\S+(?:\s+git:\([^)]+\)(?:\s*[✗✘✓✔*+-])?)?)|\s*[$#%❯>])(?:\s+|$)/;
+const BARE_PROMPT_END_RE = /(?:^|\s|\]|[@:~\/])[$#%❯➜>]\s*$/;
 
 function readLogicalCursorLine(term: XTerm): string {
   const buf = term.buffer.active;
@@ -33,15 +35,19 @@ function extractCommandFromScreenLine(screenLine: string): string {
   if (!trimmed) return '';
   if (PASSWORD_PROMPT_RE.test(trimmed)) return '';
   const stripped = screenLine.replace(SHELL_PROMPT_RE, '').trim();
-  // If regex didn't match any prompt prefix, fall back carefully
-  if (stripped === screenLine.trim()) {
-    // Handle continuation prompt like "> "
-    if (trimmed.startsWith('> ')) {
-      return trimmed.slice(2).trim();
-    }
-    return trimmed;
+  // If regex matched a prompt prefix, return whatever command follows (empty string if bare prompt)
+  if (stripped !== trimmed) {
+    return stripped;
   }
-  return stripped;
+  // Handle continuation prompt like "> cmd" (ignore bare ">")
+  if (trimmed.startsWith('>')) {
+    return trimmed.slice(1).trim();
+  }
+  // Never treat a bare shell prompt line as a command
+  if (BARE_PROMPT_END_RE.test(trimmed)) {
+    return '';
+  }
+  return '';
 }
 
 export class TerminalCommandRecorder {
@@ -136,6 +142,9 @@ export class TerminalCommandRecorder {
         // Ctrl+C or Ctrl+D aborts current line
         this.lineBuf = '';
         this.usedSpecial = false;
+      } else if (code === 0x0e || code === 0x10 || code === 0x12) {
+        // Ctrl+N / Ctrl+P / Ctrl+R history navigation -> read actual screen line on Enter
+        this.usedSpecial = true;
       } else if (code === 0x15) {
         // Ctrl+U clears line
         this.lineBuf = '';
@@ -178,18 +187,15 @@ export class TerminalCommandRecorder {
       const screenLine = readLogicalCursorLine(term);
       cmd = extractCommandFromScreenLine(screenLine);
     } else {
+      // Bare Enter (no typed characters and no arrow/tab/Ctrl+R history recall) must never record anything
       cmd = this.lineBuf.trim();
-      // Fallback: if user pressed Enter after up-arrow/history without triggering special flag
-      if (!cmd && term) {
-        const screenLine = readLogicalCursorLine(term);
-        const extracted = extractCommandFromScreenLine(screenLine);
-        if (extracted) cmd = extracted;
-      }
     }
 
     this.lineBuf = '';
     this.usedSpecial = false;
 
+    // Strip stray CR/LF and skip empty commands
+    cmd = cmd.replace(/[\r\n]+/g, ' ').trim();
     if (!cmd) return false;
     this.commands.push(cmd);
     return true;

@@ -531,3 +531,51 @@ COMMIT
 		t.Fatalf("expected real DOCKER-USER rule change to change drift hash, both=%s", hBase)
 	}
 }
+
+func TestResolveUseSudoAndNonRootWarning(t *testing.T) {
+	fVal := false
+	tVal := true
+	if !resolveUseSudo(nil, true) {
+		t.Fatalf("expected nil pointer to fall back to true")
+	}
+	if resolveUseSudo(nil, false) {
+		t.Fatalf("expected nil pointer to fall back to false")
+	}
+	if resolveUseSudo(&fVal, true) {
+		t.Fatalf("expected explicit false pointer to override true fallback")
+	}
+	if !resolveUseSudo(&tVal, false) {
+		t.Fatalf("expected explicit true pointer to override false fallback")
+	}
+
+	mgr := NewManager(nil, nil)
+	nonRootHost := &model.Host{ID: "h-nonroot", Username: "ubuntu", Port: 22}
+	sec := map[string]string{
+		"WEBOPS_FW_META": "FIREWALLD_ACTIVE=0\nIPTABLES_AVAIL=1\nNFT_AVAIL=0\nNFT_ACTIVE=0\nUFW_ACTIVE=0\nDOCKER_RUNNING=0",
+	}
+	fwNoSudo, err := mgr.buildFirewallState(nonRootHost, sec, "en", false, false)
+	if err != nil {
+		t.Fatalf("buildFirewallState without sudo failed: %v", err)
+	}
+	foundHint := false
+	for _, w := range fwNoSudo.Warnings {
+		if strings.Contains(w, "sudo OFF") {
+			foundHint = true
+			break
+		}
+	}
+	if !foundHint {
+		t.Fatalf("expected non-root no-sudo warning when rules are empty, got warnings=%v", fwNoSudo.Warnings)
+	}
+
+	rootHost := &model.Host{ID: "h-root", Username: "root", Port: 22}
+	fwRoot, err := mgr.buildFirewallState(rootHost, sec, "en", false, false)
+	if err != nil {
+		t.Fatalf("buildFirewallState for root failed: %v", err)
+	}
+	for _, w := range fwRoot.Warnings {
+		if strings.Contains(w, "sudo OFF") {
+			t.Fatalf("did not expect non-root sudo warning for root host: %v", fwRoot.Warnings)
+		}
+	}
+}

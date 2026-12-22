@@ -21,9 +21,10 @@ import (
 
 // Manager orchestrates agentless SSH-CLI operations for Databases, Redis, and Kafka.
 type Manager struct {
-	store  *db.Store
-	vault  *crypto.Vault
-	sshMgr *sshmgr.Manager
+	store            *db.Store
+	vault            *crypto.Vault
+	sshMgr           *sshmgr.Manager
+	sqliteCLIMissing sync.Map // cache of remote targets lacking sqlite3 CLI
 }
 
 func NewManager(store *db.Store, vault *crypto.Vault, sshMgr *sshmgr.Manager) *Manager {
@@ -71,7 +72,12 @@ func (m *Manager) decryptSecret(enc string) (string, error) {
 }
 
 // wrapForExecMode adapts a POSIX sh script for host, docker exec, podman exec, or local execution.
-func wrapForExecMode(conn *model.MiddlewareConnection, innerScript string) (string, error) {
+// For docker/podman, opts.RunAsUser is passed via `-u` so the command runs as that container user.
+func wrapForExecMode(conn *model.MiddlewareConnection, opts ConnOptions, innerScript string) (string, error) {
+	runAs := strings.TrimSpace(opts.RunAsUser)
+	if err := ValidateRunAsUser(conn.ExecMode, runAs); err != nil {
+		return "", err
+	}
 	switch conn.ExecMode {
 	case "", "host", "local":
 		return innerScript, nil
@@ -80,25 +86,52 @@ func wrapForExecMode(conn *model.MiddlewareConnection, innerScript string) (stri
 			return "", err
 		}
 		runtimeBin := conn.ExecMode
+		if runAs != "" {
+			return fmt.Sprintf("%s exec -i -u %s %s sh -c %s", runtimeBin, ShellQuote(runAs), ShellQuote(conn.ContainerName), ShellQuote(innerScript)), nil
+		}
 		return fmt.Sprintf("%s exec -i %s sh -c %s", runtimeBin, ShellQuote(conn.ContainerName), ShellQuote(innerScript)), nil
 	default:
 		return "", fmt.Errorf("unsupported execution mode: %s", conn.ExecMode)
 	}
 }
 
-// wrapInteractiveForExecMode wraps a command for interactive PTY launch.
-func wrapInteractiveForExecMode(conn *model.MiddlewareConnection, innerScript string) (string, error) {
-	switch conn.ExecMode {
-	case "", "host":
-		return "sh -c " + ShellQuote(innerScript), nil
-	case "docker", "podman":
-		if err := ValidateContainerName(conn.ContainerName); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%s exec -it %s sh -c %s", conn.ExecMode, ShellQuote(conn.ContainerName), ShellQuote(innerScript)), nil
-	default:
-		return "", fmt.Errorf("interactive terminal is only supported for managed hosts (host/docker/podman)")
+// resolveHostEscalation determines host-level sudo/user switching flags for a connection.
+// In docker/podman mode, RunAsUser is handled inside `docker/podman exec -u`, while UseSudo elevates the host runtime CLI.
+func resolveHostEscalation(conn *model.MiddlewareConnection, opts ConnOptions) (hostUseSudo bool, hostRunAsUser string) {
+	if conn.ExecMode == "docker" || conn.ExecMode == "podman" {
+		return opts.UseSudo, ""
 	}
+	hostRunAsUser = strings.TrimSpace(opts.RunAsUser)
+	hostUseSudo = opts.UseSudo || hostRunAsUser != ""
+	return hostUseSudo, hostRunAsUser
+}
+
+// wrapLocalEscalation wraps a local command with non-interactive sudo/su when requested in local mode.
+func wrapLocalEscalation(cmdStr string, useSudo bool, runAsUser string) string {
+	runAsUser = strings.TrimSpace(runAsUser)
+	if !useSudo && runAsUser == "" {
+		return cmdStr
+	}
+	quotedCmd := ShellQuote(cmdStr)
+	if runAsUser != "" {
+		quotedUser := ShellQuote(runAsUser)
+		return fmt.Sprintf(`if [ "$(id -un)" = %s ]; then
+  sh -c %s
+elif [ "$(id -u)" -eq 0 ]; then
+  if command -v sudo >/dev/null 2>&1; then
+    sudo -H -u %s sh -c %s
+  else
+    su -s /bin/sh %s -c %s
+  fi
+else
+  sudo -n -H -u %s sh -c %s
+fi`, quotedUser, quotedCmd, quotedUser, quotedCmd, quotedUser, quotedCmd, quotedUser, quotedCmd)
+	}
+	return fmt.Sprintf(`if [ "$(id -u)" -eq 0 ]; then
+  sh -c %s
+else
+  sudo -n sh -c %s
+fi`, quotedCmd, quotedCmd)
 }
 
 // mkTempDirPreamble returns a portable POSIX snippet creating a 0700 temp directory in $__d with automatic cleanup.
@@ -109,20 +142,22 @@ trap 'rm -rf "$__d"' EXIT INT TERM
 
 // Exec runs an inner POSIX script on the connection's target (host / docker / podman / local) with optional stdin.
 func (m *Manager) Exec(ctx context.Context, conn *model.MiddlewareConnection, innerScript string, stdinData string, timeout time.Duration) (*RunResult, error) {
+	opts := ParseConnOptions(conn.OptionsJSON)
 	if timeout <= 0 {
-		opts := ParseConnOptions(conn.OptionsJSON)
 		timeout = time.Duration(opts.TimeoutSec) * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmdStr, err := wrapForExecMode(conn, innerScript)
+	cmdStr, err := wrapForExecMode(conn, opts, innerScript)
 	if err != nil {
 		return nil, err
 	}
+	hostUseSudo, hostRunAsUser := resolveHostEscalation(conn, opts)
 
 	start := time.Now()
 	if conn.ExecMode == "local" {
+		cmdStr = wrapLocalEscalation(cmdStr, hostUseSudo, hostRunAsUser)
 		cmd := exec.CommandContext(runCtx, "sh", "-c", cmdStr)
 		if stdinData != "" {
 			cmd.Stdin = strings.NewReader(stdinData)
@@ -153,7 +188,8 @@ func (m *Manager) Exec(ctx context.Context, conn *model.MiddlewareConnection, in
 	if err != nil {
 		return nil, err
 	}
-	stdout, stderr, exitCode, runErr := m.sshMgr.ExecOutputWithStdin(runCtx, host, cmdStr, stdinData)
+	wrappedCmd, wrappedStdin := m.sshMgr.PrepareSudoCommandWithStdin(host, cmdStr, stdinData, hostUseSudo, hostRunAsUser)
+	stdout, stderr, exitCode, runErr := m.sshMgr.ExecOutputWithStdin(runCtx, host, wrappedCmd, wrappedStdin)
 	return &RunResult{
 		Stdout:     stdout,
 		Stderr:     stderr,
@@ -162,14 +198,125 @@ func (m *Manager) Exec(ctx context.Context, conn *model.MiddlewareConnection, in
 	}, runErr
 }
 
-// StartStream starts a long-running or streaming CLI command (used for streaming SQL exports and Kafka Live Tail).
-func (m *Manager) StartStream(ctx context.Context, conn *model.MiddlewareConnection, innerScript string, stdinData string) (*StreamHandle, error) {
-	cmdStr, err := wrapForExecMode(conn, innerScript)
+// ExecWithStdinReader runs an inner POSIX script streaming an arbitrary binary io.Reader to stdin
+// (used for zero-copy remote SQLite file write-back over host/docker/podman + optional sudo/runAsUser).
+func (m *Manager) ExecWithStdinReader(ctx context.Context, conn *model.MiddlewareConnection, innerScript string, stdinReader io.Reader, timeout time.Duration) (*RunResult, error) {
+	opts := ParseConnOptions(conn.OptionsJSON)
+	if timeout <= 0 {
+		timeout = time.Duration(opts.TimeoutSec) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmdStr, err := wrapForExecMode(conn, opts, innerScript)
 	if err != nil {
 		return nil, err
 	}
+	hostUseSudo, hostRunAsUser := resolveHostEscalation(conn, opts)
+
+	start := time.Now()
+	if conn.ExecMode == "local" {
+		cmdStr = wrapLocalEscalation(cmdStr, hostUseSudo, hostRunAsUser)
+		cmd := exec.CommandContext(runCtx, "sh", "-c", cmdStr)
+		cmd.Stdin = stdinReader
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		runErr := cmd.Run()
+		exitCode := 0
+		if runErr != nil {
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				exitCode = ee.ExitCode()
+			} else {
+				exitCode = -1
+			}
+		}
+		return &RunResult{
+			Stdout:     outBuf.String(),
+			Stderr:     errBuf.String(),
+			ExitCode:   exitCode,
+			DurationMs: time.Since(start).Milliseconds(),
+		}, runErr
+	}
+
+	host, err := m.resolveHost(conn)
+	if err != nil {
+		return nil, err
+	}
+	wrappedCmd, sudoPrefix := m.sshMgr.PrepareSudoCommandWithStdin(host, cmdStr, "", hostUseSudo, hostRunAsUser)
+	client, err := m.sshMgr.GetClient(runCtx, host)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := client.NewSession()
+	if err != nil {
+		m.sshMgr.Invalidate(host.ID)
+		client, err = m.sshMgr.GetClient(runCtx, host)
+		if err != nil {
+			return nil, err
+		}
+		sess, err = client.NewSession()
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer sess.Close()
+
+	if sudoPrefix != "" {
+		if stdinReader != nil {
+			sess.Stdin = io.MultiReader(strings.NewReader(sudoPrefix), stdinReader)
+		} else {
+			sess.Stdin = strings.NewReader(sudoPrefix)
+		}
+	} else {
+		sess.Stdin = stdinReader
+	}
+	var outBuf, errBuf bytes.Buffer
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run(wrappedCmd)
+	}()
+	var runErr error
+	select {
+	case <-runCtx.Done():
+		_ = sess.Signal(ssh.SIGKILL)
+		_ = sess.Close()
+		runErr = runCtx.Err()
+	case runErr = <-done:
+	}
+
+	exitCode := 0
+	if runErr != nil {
+		var ee *ssh.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitStatus()
+		} else {
+			exitCode = -1
+		}
+	}
+	return &RunResult{
+		Stdout:     outBuf.String(),
+		Stderr:     errBuf.String(),
+		ExitCode:   exitCode,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, runErr
+}
+
+// StartStream starts a long-running or streaming CLI command (used for streaming SQL exports and Kafka Live Tail).
+func (m *Manager) StartStream(ctx context.Context, conn *model.MiddlewareConnection, innerScript string, stdinData string) (*StreamHandle, error) {
+	opts := ParseConnOptions(conn.OptionsJSON)
+	cmdStr, err := wrapForExecMode(conn, opts, innerScript)
+	if err != nil {
+		return nil, err
+	}
+	hostUseSudo, hostRunAsUser := resolveHostEscalation(conn, opts)
 
 	if conn.ExecMode == "local" {
+		cmdStr = wrapLocalEscalation(cmdStr, hostUseSudo, hostRunAsUser)
 		cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
 		if stdinData != "" {
 			cmd.Stdin = strings.NewReader(stdinData)
@@ -202,6 +349,7 @@ func (m *Manager) StartStream(ctx context.Context, conn *model.MiddlewareConnect
 	if err != nil {
 		return nil, err
 	}
+	wrappedCmd, wrappedStdin := m.sshMgr.PrepareSudoCommandWithStdin(host, cmdStr, stdinData, hostUseSudo, hostRunAsUser)
 	client, err := m.sshMgr.GetClient(ctx, host)
 	if err != nil {
 		return nil, err
@@ -219,8 +367,8 @@ func (m *Manager) StartStream(ctx context.Context, conn *model.MiddlewareConnect
 		}
 	}
 
-	if stdinData != "" {
-		sess.Stdin = strings.NewReader(stdinData)
+	if wrappedStdin != "" {
+		sess.Stdin = strings.NewReader(wrappedStdin)
 	}
 	stdoutR, err := sess.StdoutPipe()
 	if err != nil {
@@ -230,7 +378,7 @@ func (m *Manager) StartStream(ctx context.Context, conn *model.MiddlewareConnect
 	var errBuf bytes.Buffer
 	sess.Stderr = &errBuf
 
-	if err := sess.Start(cmdStr); err != nil {
+	if err := sess.Start(wrappedCmd); err != nil {
 		_ = sess.Close()
 		return nil, err
 	}
@@ -316,13 +464,21 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 	if err := ValidateSingleLineField("charset", opts.Charset, 64); err != nil {
 		return nil, "", "", nil, err
 	}
+	if err := ValidateRunAsUser(conn.ExecMode, opts.RunAsUser); err != nil {
+		return nil, "", "", nil, err
+	}
+	extraCLIArgs, err := ParseAndValidateCLIArgs(conn.Engine, opts.CLIArgs)
+	if err != nil {
+		return nil, "", "", nil, err
+	}
 
 	// Build an inner launch script that runs inside the target environment (host or container).
 	// For host mode, we stage credentials into a 0700 temp file on the host via stdin, then return `sh /tmp/.../run.sh`.
 	// For docker/podman mode, we stage into a 0700 temp file inside the container via `docker exec -i`, then return `docker exec -it <c> sh /tmp/.../run.sh`.
 	var launchBody string
 	var bannerTitle string
-	targetHost := conn.TargetHost
+	rawTargetHost := strings.TrimSpace(conn.TargetHost)
+	targetHost := rawTargetHost
 	if targetHost == "" {
 		targetHost = "127.0.0.1"
 	}
@@ -343,18 +499,27 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		if pw != "" {
 			args = append(args, `--defaults-extra-file="$__d/my.cnf"`)
 		}
-		args = append(args, "-h", ShellQuote(targetHost), "-P", fmt.Sprintf("%d", port))
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost), "-P", fmt.Sprintf("%d", port))
+		} else if conn.TargetPort > 0 {
+			args = append(args, "-P", fmt.Sprintf("%d", conn.TargetPort))
+		}
 		if conn.Username != "" {
 			args = append(args, "-u", ShellQuote(conn.Username))
 		}
 		if opts.Charset != "" {
 			args = append(args, "--default-character-set="+ShellQuote(opts.Charset))
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		if conn.DatabaseName != "" {
 			args = append(args, ShellQuote(conn.DatabaseName))
 		}
 		launchBody = strings.Join(args, " ")
-		bannerTitle = fmt.Sprintf("%s CLI (%s) -> %s:%d", strings.ToUpper(conn.Engine), conn.Name, targetHost, port)
+		ep := "local socket"
+		if rawTargetHost != "" {
+			ep = fmt.Sprintf("%s:%d", rawTargetHost, port)
+		}
+		bannerTitle = fmt.Sprintf("%s CLI (%s) -> %s", strings.ToUpper(conn.Engine), conn.Name, ep)
 
 	case "postgres":
 		bin := resolveCLIBin(conn.CLIPath, "psql")
@@ -366,15 +531,24 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		if pw != "" {
 			args = append(args, `PGPASSFILE="$__d/pgpass"`)
 		}
-		args = append(args, ShellQuote(bin), "-h", ShellQuote(targetHost), "-p", fmt.Sprintf("%d", port))
+		args = append(args, ShellQuote(bin))
+		if rawTargetHost != "" {
+			args = append(args, "-h", ShellQuote(rawTargetHost))
+		}
+		args = append(args, "-p", fmt.Sprintf("%d", port))
 		if conn.Username != "" {
 			args = append(args, "-U", ShellQuote(conn.Username))
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		if conn.DatabaseName != "" {
 			args = append(args, "-d", ShellQuote(conn.DatabaseName))
 		}
 		launchBody = strings.Join(args, " ")
-		bannerTitle = fmt.Sprintf("PostgreSQL CLI (%s) -> %s:%d", conn.Name, targetHost, port)
+		ep := fmt.Sprintf("local socket:%d", port)
+		if rawTargetHost != "" {
+			ep = fmt.Sprintf("%s:%d", rawTargetHost, port)
+		}
+		bannerTitle = fmt.Sprintf("PostgreSQL CLI (%s) -> %s", conn.Name, ep)
 
 	case "sqlite":
 		bin := resolveCLIBin(conn.CLIPath, "sqlite3")
@@ -382,7 +556,11 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		if dbPath == "" {
 			dbPath = ":memory:"
 		}
-		launchBody = fmt.Sprintf("%s %s", ShellQuote(bin), ShellQuote(dbPath))
+		var sqliteArgs []string
+		sqliteArgs = append(sqliteArgs, ShellQuote(bin))
+		sqliteArgs = AppendQuotedCLIArgs(sqliteArgs, extraCLIArgs)
+		sqliteArgs = append(sqliteArgs, ShellQuote(dbPath))
+		launchBody = strings.Join(sqliteArgs, " ")
 		bannerTitle = fmt.Sprintf("SQLite CLI (%s) -> %s", conn.Name, dbPath)
 
 	case "clickhouse":
@@ -403,6 +581,7 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		if conn.DatabaseName != "" {
 			args = append(args, "--database", ShellQuote(conn.DatabaseName))
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		launchBody = strings.Join(args, " ")
 		bannerTitle = fmt.Sprintf("ClickHouse CLI (%s) -> %s:%d", conn.Name, targetHost, port)
 
@@ -429,6 +608,7 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		if conn.Username != "" {
 			args = append(args, "--user", ShellQuote(conn.Username))
 		}
+		args = AppendQuotedCLIArgs(args, extraCLIArgs)
 		launchBody = strings.Join(args, " ")
 		bannerTitle = fmt.Sprintf("Redis CLI (%s) -> %s:%d", conn.Name, targetHost, port)
 
@@ -486,8 +666,12 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 			escapedPw := escapePGPassField(cleanPw)
 			stdinBuf.Reset()
 			stdinBuf.WriteString(escapedPw + "\n")
+			pgpassHost := "*"
+			if rawTargetHost != "" {
+				pgpassHost = escapePGPassField(rawTargetHost)
+			}
 			stageBuilder.WriteString(fmt.Sprintf(`printf '%%s:%%s:*:%%s:%%s\n' %s %s %s "$__pw" > "$__d/pgpass" && chmod 600 "$__d/pgpass"`+"\n",
-				ShellQuote(escapePGPassField(targetHost)), ShellQuote(fmt.Sprintf("%d", port)), ShellQuote(user)))
+				ShellQuote(pgpassHost), ShellQuote(fmt.Sprintf("%d", port)), ShellQuote(user)))
 		}
 	case "clickhouse":
 		if pw != "" {
@@ -533,14 +717,34 @@ func (m *Manager) PrepareInteractiveCLI(ctx context.Context, conn *model.Middlew
 		_, _ = m.Exec(cctx, conn, "rm -rf "+ShellQuote(remoteDir), "", 5*time.Second)
 	}
 
+	runAs := strings.TrimSpace(opts.RunAsUser)
+	sshUser := strings.TrimSpace(host.Username)
 	if conn.ExecMode == "docker" || conn.ExecMode == "podman" {
 		if err := ValidateContainerName(conn.ContainerName); err != nil {
 			cleanup()
 			return nil, "", "", nil, err
 		}
-		startCmd = fmt.Sprintf("%s exec -it %s sh %s", conn.ExecMode, ShellQuote(conn.ContainerName), ShellQuote(remoteRunScript))
+		if runAs != "" {
+			startCmd = fmt.Sprintf("%s exec -it -u %s %s sh %s", conn.ExecMode, ShellQuote(runAs), ShellQuote(conn.ContainerName), ShellQuote(remoteRunScript))
+		} else {
+			startCmd = fmt.Sprintf("%s exec -it %s sh %s", conn.ExecMode, ShellQuote(conn.ContainerName), ShellQuote(remoteRunScript))
+		}
+		if opts.UseSudo && sshUser != "root" {
+			startCmd = "sudo " + startCmd
+		}
 	} else {
-		startCmd = fmt.Sprintf("sh %s", ShellQuote(remoteRunScript))
+		if runAs != "" && runAs != sshUser {
+			if sshUser == "root" {
+				startCmd = fmt.Sprintf("if command -v sudo >/dev/null 2>&1; then sudo -H -u %s sh %s; else su -s /bin/sh %s -c %s; fi",
+					ShellQuote(runAs), ShellQuote(remoteRunScript), ShellQuote(runAs), ShellQuote("sh "+ShellQuote(remoteRunScript)))
+			} else {
+				startCmd = fmt.Sprintf("sudo -H -u %s sh %s", ShellQuote(runAs), ShellQuote(remoteRunScript))
+			}
+		} else if opts.UseSudo && sshUser != "root" {
+			startCmd = fmt.Sprintf("sudo sh %s", ShellQuote(remoteRunScript))
+		} else {
+			startCmd = fmt.Sprintf("sh %s", ShellQuote(remoteRunScript))
+		}
 	}
 	return host, startCmd, bannerTitle, cleanup, nil
 }
