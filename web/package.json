@@ -20,12 +20,19 @@
     "zustand": "^5.0.4"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.1.6",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
-    "tailwindcss": "^4.1.6",
+    "autoprefixer": "^10.4.21",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"
-  }
+  },
+  "browserslist": [
+    "Chrome >= 94",
+    "Edge >= 94",
+    "Firefox >= 94",
+    "Safari >= 15"
+  ]
 }

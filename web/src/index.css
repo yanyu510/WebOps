@@ -1,5 +1,6 @@
-@import "tailwindcss";
-@import "@xterm/xterm/css/xterm.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
 
 /* ==========================================================================
    WebOps Design System Tokens — Dual Theme (Precision Dark & Architectural Light)
@@ -194,6 +195,46 @@
   width: 6px;
 }
 
+/* Shared pixel-locked layout & typography for SQL editor mirror (<pre>) and input (<textarea>) */
+.ops-sql-layer {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 13px;
+  line-height: 21px;
+  font-weight: 400;
+  font-style: normal;
+  font-synthesis: none;
+  letter-spacing: 0;
+  word-spacing: 0;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+  font-variant-numeric: normal;
+  tab-size: 2;
+  -moz-tab-size: 2;
+  box-sizing: border-box;
+  margin: 0;
+  border: 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+
+.ops-sql-mirror::-webkit-scrollbar-track,
+.ops-sql-mirror::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+.ops-sql-textarea {
+  background-color: transparent !important;
+  color: transparent !important;
+  border: 0 !important;
+  transition: none !important;
+}
+
 /* Respect reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -375,6 +416,9 @@
   color: #1d4ed8 !important;
 }
 :root[data-theme="light"] .text-violet-300,
+:root[data-theme="light"] .text-violet-400 {
+  color: #6d28d9 !important;
+}
 :root[data-theme="light"] .text-teal-200,
 :root[data-theme="light"] .text-teal-300 {
   color: #0f766e !important;
@@ -383,7 +427,7 @@
 /* Keep inputs & selects crisp white in light mode */
 :root[data-theme="light"] input:not([type="checkbox"]):not([type="radio"]),
 :root[data-theme="light"] select,
-:root[data-theme="light"] textarea {
+:root[data-theme="light"] textarea:not(.ops-sql-textarea) {
   background-color: #ffffff !important;
   color: #0f172a !important;
   border-color: #cbd5e1 !important;

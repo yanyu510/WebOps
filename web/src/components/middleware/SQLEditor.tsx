@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SQLColumnMeta } from '../../types';
 
 const SQL_KEYWORDS = [
@@ -127,37 +127,42 @@ export const SQLEditor: React.FC<Props> = ({
   }, [referenced.tables, activeTable, tableColumns]);
 
   // Lightweight syntax highlighter
+  // IMPORTANT: Never apply font-weight or font-style (bold/medium/italic) to tokens here.
+  // Because the visible <pre> is overlaid by a transparent <textarea> (which renders at
+  // normal 400 weight / normal style), any weight or style change can widen glyphs (especially
+  // with synthetic bold or CJK/system monospace fallbacks) and shift the caret left of the text.
   const highlightedNodes = useMemo(() => {
     if (!value) return null;
+    const normalized = value.replace(/\r\n?/g, '\n');
     const tokenRe = /(--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|`(?:``|[^`])*`|\b\d+(?:\.\d+)?\b|\b[a-zA-Z_][a-zA-Z0-9_]*\b)/g;
     const nodes: React.ReactNode[] = [];
     let last = 0;
     let m: RegExpExecArray | null;
     let key = 0;
 
-    while ((m = tokenRe.exec(value)) !== null) {
+    while ((m = tokenRe.exec(normalized)) !== null) {
       if (m.index > last) {
-        nodes.push(value.slice(last, m.index));
+        nodes.push(normalized.slice(last, m.index));
       }
       const tok = m[0];
       if (tok.startsWith('--') || tok.startsWith('/*')) {
         nodes.push(
-          <span key={key++} className="italic text-[var(--text-faint)]">
+          <span key={key++} className="text-[var(--text-faint)]">
             {tok}
           </span>
         );
       } else if (tok.startsWith("'")) {
         nodes.push(
-          <span key={key++} className="text-amber-500">
+          <span key={key++} className="text-amber-400">
             {tok}
           </span>
         );
       } else if (tok.startsWith('`') || tok.startsWith('"')) {
         const inner = tok.slice(1, -1).toLowerCase();
         const cls = tableLowerSet.has(inner)
-          ? 'text-emerald-500 font-medium'
+          ? 'text-emerald-400'
           : activeColSet.has(inner)
-            ? 'text-cyan-500'
+            ? 'text-cyan-400'
             : 'text-[var(--text-primary)]';
         nodes.push(
           <span key={key++} className={cls}>
@@ -175,19 +180,19 @@ export const SQLEditor: React.FC<Props> = ({
         const low = tok.toLowerCase();
         if (KEYWORD_SET.has(up)) {
           nodes.push(
-            <span key={key++} className="font-semibold text-sky-500">
+            <span key={key++} className="text-sky-400">
               {tok}
             </span>
           );
         } else if (tableLowerSet.has(low)) {
           nodes.push(
-            <span key={key++} className="font-medium text-emerald-500">
+            <span key={key++} className="text-emerald-400">
               {tok}
             </span>
           );
         } else if (activeColSet.has(low)) {
           nodes.push(
-            <span key={key++} className="text-cyan-500">
+            <span key={key++} className="text-cyan-400">
               {tok}
             </span>
           );
@@ -197,11 +202,11 @@ export const SQLEditor: React.FC<Props> = ({
       }
       last = m.index + tok.length;
     }
-    if (last < value.length) {
-      nodes.push(value.slice(last));
+    if (last < normalized.length) {
+      nodes.push(normalized.slice(last));
     }
     // Trailing newline keeps <pre> height synced with <textarea>
-    if (value.endsWith('\n')) {
+    if (normalized.endsWith('\n')) {
       nodes.push('\n');
     }
     return nodes;
@@ -314,12 +319,24 @@ export const SQLEditor: React.FC<Props> = ({
     }
   }, [suggestions.length, replaceStart]);
 
-  const syncScroll = () => {
+  const syncScroll = useCallback(() => {
     if (textareaRef.current && preRef.current) {
       preRef.current.scrollTop = textareaRef.current.scrollTop;
       preRef.current.scrollLeft = textareaRef.current.scrollLeft;
     }
-  };
+  }, []);
+
+  useLayoutEffect(() => {
+    syncScroll();
+  }, [value, syncScroll]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncScroll());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncScroll]);
 
   const applySuggestion = (s: Suggestion) => {
     const nextVal = value.slice(0, replaceStart) + s.insertText + value.slice(cursorPos);
@@ -466,7 +483,7 @@ export const SQLEditor: React.FC<Props> = ({
       <pre
         ref={preRef}
         aria-hidden="true"
-        className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre-wrap break-words p-3 font-mono text-[13px] leading-[1.6] text-[var(--text-primary)]"
+        className="ops-sql-layer ops-sql-mirror pointer-events-none absolute inset-0 text-[var(--text-primary)]"
       >
         {highlightedNodes}
       </pre>
@@ -504,8 +521,11 @@ export const SQLEditor: React.FC<Props> = ({
           window.setTimeout(() => setAcOpen(false), 150);
         }}
         spellCheck={false}
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="off"
         placeholder={placeholder}
-        className="relative z-10 h-full w-full resize-none bg-transparent p-3 font-mono text-[13px] leading-[1.6] text-transparent caret-[var(--text-primary)] outline-none selection:bg-sky-500/30 placeholder:text-[var(--text-faint)]"
+        className="ops-sql-layer ops-sql-textarea relative z-10 block h-full w-full resize-none bg-transparent text-transparent caret-[var(--text-primary)] outline-none selection:bg-sky-500/30 selection:text-transparent placeholder:text-[var(--text-faint)]"
       />
 
       {/* Drop Hint Overlay */}

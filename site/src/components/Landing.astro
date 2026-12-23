@@ -13,86 +13,451 @@ const home = `${base}${english ? '/en/' : '/'}`;
 const guide = `${home}guide/`;
 const otherHome = `${base}${english ? '/' : '/en/'}`;
 const github = 'https://github.com/yanyu510/WebOps';
-const copy = english ? {
-  title: 'Cluster operations in one workspace',
-  intro: 'Manage Linux and GPU nodes from your browser. Run one binary on a control node and connect to your servers over SSH.',
-  docs: 'Docs',
-  features: 'Features',
-  showcase: 'Product preview',
-  getStarted: 'Get started',
-  demo: 'Demo data',
-  original: 'Open full-size screenshot',
-  featureTitle: 'Tools for the work you do every day',
-  featureIntro: 'From adding the first host to managing a fleet, use the same workspace for access, deployment, and troubleshooting.',
-  startTitle: 'Start with one control node',
-  startIntro: 'Launch WebOps, create an admin account in the browser, and add your first Linux host over SSH.',
-  install: 'Read the installation guide',
-  source: 'Source on GitHub',
-  theme: 'Switch color theme',
-  skip: 'Skip to content',
-} : {
-  title: '在一个工作台管理整个集群',
-  intro: '在控制节点运行一个二进制文件，通过浏览器接入 Linux 与 GPU 节点，统一完成运维、部署和监控。',
-  docs: '使用文档',
-  features: '产品功能',
-  showcase: '界面预览',
-  getStarted: '快速开始',
-  demo: '演示数据',
-  original: '查看原图',
-  featureTitle: '覆盖日常集群运维',
-  featureIntro: '从添加第一台主机到管理整个集群，接入、部署和排障都在同一个工作台完成。',
-  startTitle: '从一台控制节点开始',
-  startIntro: '启动 WebOps，在浏览器里创建管理员账号，再通过 SSH 添加第一台 Linux 主机。',
-  install: '查看安装指南',
-  source: '在 GitHub 查看源码',
-  theme: '切换配色主题',
-  skip: '跳到正文',
-};
+const releases = `${github}/releases`;
 
-const previews = english ? [
-  { id: 'overview', label: 'Cluster overview', description: 'See node health, CPU and memory usage, and NVIDIA GPU telemetry together.' },
-  { id: 'terminal', label: 'Web terminal', description: 'Open multiple SSH sessions in one workspace and record repeatable tasks as playbooks.' },
-  { id: 'network', label: 'Network & firewall', description: 'Inspect listening ports, Docker exposure, and firewall status for a host.' },
-  { id: 'middleware', label: 'Middleware studio', description: 'Browse database connections, run SQL, and inspect results in the same workspace.' },
-] : [
-  { id: 'overview', label: '集群总览', description: '集中查看节点健康状态、CPU 与内存用量，以及 NVIDIA GPU 指标。' },
-  { id: 'terminal', label: '多窗终端', description: '并排打开多个 SSH 会话，把重复操作录制成可复用剧本。' },
-  { id: 'network', label: '网络与防火墙', description: '查看主机的监听端口、Docker 端口暴露和防火墙状态。' },
-  { id: 'middleware', label: '中间件工作台', description: '在同一个工作台管理数据库连接、执行 SQL 并查看结果。' },
-];
+const copy = english
+  ? {
+      eyebrow: 'Single Binary Control Node · Zero Target Agents · Browser-Native Ops',
+      title: 'Deploy once. Operate your entire fleet from any browser.',
+      intro:
+        'Stop reinstalling SSH tools, SFTP clients, DB GUIs, and Kafka-UI every time you switch machines in an air-gapped or private network. Run one Go binary on a control node to unify multi-pane sync terminals, drag-and-drop & cluster fan-out uploads, Docker-aware firewall control, CLI-powered database/middleware studios, and terminal-synced AI ops.',
+      highlightsNav: 'Highlights',
+      previewNav: 'Preview',
+      docsNav: 'Docs',
+      getStarted: 'Get started',
+      exploreHighlights: 'Explore 6 highlights',
+      showcase: 'Product preview',
+      demo: 'Demo data',
+      original: 'Full-size screenshot',
+      highlightsEyebrow: '6 Core Highlights',
+      highlightsTitle: 'Built for real private-network & cluster operations',
+      highlightsIntro:
+        'Every capability is designed to remove repetitive tool setup, tab-switching, and manual risk across Linux and GPU fleets.',
+      viewGuide: 'Read guide',
+      viewPreview: 'See preview',
+      compareEyebrow: 'One Workspace vs. A Toolbox of Clients',
+      compareTitle: 'Switch laptops without reinstalling your entire ops stack',
+      compareIntro:
+        'Especially in intranet deliveries and on-site troubleshooting, changing workstations shouldn’t mean setting up five desktop apps and opening extra ports.',
+      compareBeforeTitle: 'Traditional workflow',
+      compareAfterTitle: 'With WebOps',
+      moreTitle: 'Also built into the same binary',
+      moreIntro:
+        'Beyond daily terminal, transfer, firewall, and middleware workflows, WebOps includes the cluster essentials out of the box.',
+      startTitle: 'Up and running in one command',
+      startIntro:
+        'Start the single binary on any control node, create your admin account in the browser, and connect to managed servers over standard SSH.',
+      install: 'Installation guide',
+      releasesLabel: 'GitHub Releases',
+      source: 'Source on GitHub',
+      theme: 'Switch color theme',
+      skip: 'Skip to content',
+    }
+  : {
+      eyebrow: '单二进制控制节点 · 零被控端 Agent · 打开浏览器即运维',
+      title: '一次部署，打开浏览器接管整片内网集群',
+      intro:
+        '告别内网实施时“每换一台电脑就要重装 SSH、SFTP、数据库客户端和 Kafka-UI”的烦恼。只需在控制节点运行一个纯 Go 单文件，即可在任意浏览器里完成多窗同步终端、拖拽与多机分发上传、Docker 友好防火墙治理、零插件数据库/中间件管理，以及与终端实时联动的 AI 排障。',
+      highlightsNav: '核心亮点',
+      previewNav: '界面预览',
+      docsNav: '使用文档',
+      getStarted: '快速开始',
+      exploreHighlights: '查看 6 大亮点',
+      showcase: '产品界面预览',
+      demo: '演示数据',
+      original: '查看原图',
+      highlightsEyebrow: '6 大核心亮点',
+      highlightsTitle: '直击内网交付与多机运维的真实痛点',
+      highlightsIntro:
+        '不再在终端软件、传输工具、数据库客户端和防火墙命令之间反复横跳，所有高频动作都在同一个浏览器工作台闭环完成。',
+      viewGuide: '查看文档',
+      viewPreview: '看界面',
+      compareEyebrow: '一个入口替代一整套桌面客户端',
+      compareTitle: '换一台电脑，打开网页就能立刻干活',
+      compareIntro:
+        '在内网实施、客户现场或临时借用终端时，无需再折腾客户端安装与配置迁移，也不必给中间件额外开放公网端口。',
+      compareBeforeTitle: '传统运维方式',
+      compareAfterTitle: '使用 WebOps',
+      moreTitle: '更多开箱即用的集群能力',
+      moreIntro: '除 6 大核心亮点外，监控、密钥互信与安全审计同样内置在同一个单文件中。',
+      startTitle: '一条命令启动，即刻在浏览器接管服务器',
+      startIntro:
+        '在任意控制节点运行单个二进制文件，通过浏览器完成管理员初始化，即可基于标准 SSH 纳管所有 Linux 与 GPU 主机。',
+      install: '查看安装指南',
+      releasesLabel: '下载发布版本',
+      source: '在 GitHub 查看源码',
+      theme: '切换配色主题',
+      skip: '跳到正文',
+    };
 
-const features = [
-  {
-    path: 'hosts',
-    title: english ? 'Bring hosts into one inventory' : '集中管理主机',
-    text: english ? 'Group and import hosts, test SSH before saving, and manage systemd services from the browser.' : '按集群分组或批量导入主机，保存前测试 SSH 连接，并在浏览器里管理 systemd 服务。',
-  },
-  {
-    path: 'terminal',
-    title: english ? 'SSH terminals and AI assistance' : '多窗终端与 AI 运维助手',
-    text: english ? 'Work in up to nine SSH panes, synchronize input, record playbooks, and ask the AI assistant to interpret recent terminal output.' : '在最多 9 个 SSH 窗格中同步操作、录制剧本，也能让 AI 助手解读终端输出并协助排障。',
-  },
-  {
-    path: 'files',
-    title: english ? 'Resume large transfers' : '断点续传与多机分发',
-    text: english ? 'Pause and resume SFTP uploads in the background, and distribute files to multiple nodes through a relay host.' : 'SFTP 上传可在后台暂停、续传，也可用一台中转主机向集群节点分发文件。',
-  },
-  {
-    path: 'monitoring',
-    title: english ? 'Track Linux and GPU health' : '监控 Linux 与 GPU 节点',
-    text: english ? 'Collect CPU, memory, disks, network throughput, and NVIDIA GPU metrics over SSH.' : '通过 SSH 采集 CPU、内存、磁盘、网络流量和 NVIDIA GPU 指标。',
-  },
-  {
-    path: 'network',
-    title: english ? 'Review and manage firewall rules' : '查看与管理防火墙规则',
-    text: english ? 'Review exposed ports, compare rule snapshots, and use timed rollback when applying changes.' : '检查端口暴露面、对比规则快照，变更防火墙规则时可启用超时自动回滚。',
-  },
-  {
-    path: 'middleware',
-    title: english ? 'Inspect databases and middleware' : '管理数据库与中间件',
-    text: english ? 'Use one workbench for SQL engines, Redis or Valkey, and Kafka through their native clients.' : '通过各引擎的原生客户端，在统一工作台管理 SQL 数据库、Redis、Valkey 和 Kafka。',
-  },
-];
+const proofChips = english
+  ? [
+      'Zero client software · Browser only',
+      'Up to 3×3 synced SSH panes + drag upload',
+      'Upload once → fan-out to all nodes',
+      'No DB ports exposed · Remote CLI engine',
+    ]
+  : [
+      '客户端零安装 · 换机打开浏览器即用',
+      '最多 3×3 多窗同步终端 + 拖拽直传',
+      '文件上传一份 → 分发至全集群节点',
+      '直调远端 CLI · 无需额外部署 Kafka-UI / DB 客户端',
+    ];
+
+const previews = english
+  ? [
+      {
+        id: 'terminal',
+        label: 'Multi-Pane Sync Terminal',
+        badge: 'Up to 9 panes · Drag-to-upload · AI panel',
+        description:
+          'Operate up to 9 servers side by side with synchronized input, drop files directly onto any pane to upload, and share live output with the AI assistant.',
+        guidePath: 'terminal',
+      },
+      {
+        id: 'network',
+        label: 'Network & Docker Firewall',
+        badge: 'DOCKER-USER rules · 60s anti-lockout',
+        description:
+          'Visualize packet flow across firewalld / iptables / DOCKER-USER, catch Docker port bypasses in one glance, and apply changes safely with timed rollback.',
+        guidePath: 'network',
+      },
+      {
+        id: 'middleware',
+        label: 'Data & Middleware Studio',
+        badge: 'SQL · Redis · Kafka via remote CLI',
+        description:
+          'Manage MySQL, PostgreSQL, ClickHouse, SQLite, Redis, and Kafka through the server’s own CLI tools over SSH—no local DB client or Kafka-UI required.',
+        guidePath: 'middleware',
+      },
+      {
+        id: 'overview',
+        label: 'Cluster & GPU Overview',
+        badge: 'Agentless Linux + NVIDIA GPU telemetry',
+        description:
+          'Monitor node health, CPU, memory, disk, network throughput, and NVIDIA GPU utilization in real time, then jump straight into any terminal or file browser.',
+        guidePath: 'monitoring',
+      },
+    ]
+  : [
+      {
+        id: 'terminal',
+        label: '多窗同步终端',
+        badge: '最多 9 窗格同屏 · 拖拽直传 · 右侧 AI 联动',
+        description:
+          '同屏并排操作多台机器，无需反复切换标签页；支持多机同步敲命令、文件直接拖入目标窗格上传，并将终端状态实时同步给右侧 AI 助手。',
+        guidePath: 'terminal',
+      },
+      {
+        id: 'network',
+        label: '网络与 Docker 防火墙',
+        badge: 'DOCKER-USER 独立治理 · 60s 防锁死回滚',
+        description:
+          '可视化呈现主机与 Docker 流量路径，一键识别 Docker 映射绕过宿主机防火墙的高危暴露端口并单独配置规则，变更支持超时自动回滚。',
+        guidePath: 'network',
+      },
+      {
+        id: 'middleware',
+        label: '数据与中间件工作台',
+        badge: '直调远端 CLI · 零客户端 / 零 Kafka-UI',
+        description:
+          '直接复用目标主机或容器内已安装的 mysql、psql、redis-cli、kafka 脚本交互，无需在本地装客户端或部署 Kafka-UI，也不必暴露数据库端口。',
+        guidePath: 'middleware',
+      },
+      {
+        id: 'overview',
+        label: '集群与 GPU 总览',
+        badge: '零 Agent 采集 · Linux 与 NVIDIA GPU 监控',
+        description:
+          '一站式掌控全集群节点健康度、CPU/内存/网络吞吐与 NVIDIA GPU 算力状态，卡片上可一键直达单机终端或 SFTP 文件管理。',
+        guidePath: 'monitoring',
+      },
+    ];
+
+interface Highlight {
+  num: string;
+  icon: 'browser' | 'terminal' | 'fanout' | 'firewall' | 'middleware' | 'ai';
+  tag: string;
+  title: string;
+  summary: string;
+  bullets: string[];
+  guidePath: string;
+  previewId?: string;
+}
+
+const highlights: Highlight[] = english
+  ? [
+      {
+        num: '01',
+        icon: 'browser',
+        tag: 'Built for Intranet Delivery',
+        title: 'Install once, operate from any browser with zero SSH client setup',
+        summary:
+          'Switching laptops during an on-site or private-network deployment no longer means hunting for Xshell, PuTTY, or SFTP installers. Deploy one WebOps binary on a control node and manage every server directly in the browser.',
+        bullets: [
+          'Single pure-Go binary with auto-generated HTTPS out of the box',
+          'Zero client software on operator machines and zero agents on target servers',
+          'Credentials and SSH keys stay AES-256-GCM encrypted in one central vault',
+        ],
+        guidePath: 'hosts',
+        previewId: 'overview',
+      },
+      {
+        num: '02',
+        icon: 'terminal',
+        tag: '1×1 to 3×3 Grid + Drag Upload',
+        title: 'Multi-pane synchronized terminal with direct drag-and-drop uploads',
+        summary:
+          'Operate up to 9 servers side by side on one screen without hopping across tabs. Turn on broadcast sync to run commands in parallel, and drop local files directly onto any terminal pane to upload to its current directory.',
+        bullets: [
+          'Live synchronized input across selected panes, with per-pane opt-out & visual guards',
+          'Drag files straight into a terminal pane—no switching to a separate SFTP window',
+          'Record terminal sessions into reusable, host-independent deployment playbooks',
+        ],
+        guidePath: 'terminal',
+        previewId: 'terminal',
+      },
+      {
+        num: '03',
+        icon: 'fanout',
+        tag: 'Upload Once, Fan-Out Everywhere',
+        title: 'Batch command execution & single-upload multi-node distribution',
+        summary:
+          'Distributing large packages or running rollouts across dozens of nodes shouldn’t multiply your upload wait time. Upload once with 4 MB chunked resume and let WebOps fan out to every node concurrently.',
+        bullets: [
+          'Upload a single copy and relay-distribute across the whole cluster automatically',
+          'Background resumable transfers with Pause, Resume, Stop, and per-node retry',
+          'Concurrent batch script runner with live step checklist and secure stdin sudo injection',
+        ],
+        guidePath: 'files',
+      },
+      {
+        num: '04',
+        icon: 'firewall',
+        tag: 'DOCKER-USER & Anti-Lockout',
+        title: 'Visual firewall management that resolves Docker & iptables conflicts',
+        summary:
+          'Inspect firewalld, nftables, and iptables rules in a clear visual layout instead of deciphering raw chains. Manage the DOCKER-USER chain independently to stop Docker port publishing from silently bypassing host rules.',
+        bullets: [
+          'Visual packet path diagram distinguishing host firewalld vs. DOCKER-USER traffic',
+          'One-click exposure audit highlights Docker-bypassed ports and restricts access safely',
+          '60-second commit-confirm auto-rollback plus versioned snapshots and diffs',
+        ],
+        guidePath: 'network',
+        previewId: 'network',
+      },
+      {
+        num: '05',
+        icon: 'middleware',
+        tag: 'Zero Extra UI or DB Clients',
+        title: 'Databases, Redis & Kafka powered directly by remote server CLIs',
+        summary:
+          'Manage MySQL, StarRocks, PostgreSQL, SQLite, ClickHouse, Redis/Valkey, and Apache Kafka without installing desktop DB tools or deploying Kafka-UI. WebOps orchestrates native host or container CLIs over SSH.',
+        bullets: [
+          'Reuses mysql, psql, clickhouse-client, redis-cli, and kafka-*.sh over SSH or docker/podman exec',
+          'Works even when databases bind strictly to 127.0.0.1—zero extra ports exposed',
+          'SQL highlight/autocomplete, inline editing, CSV/SQL export, Redis 6-type editor & Kafka Live Tail',
+        ],
+        guidePath: 'middleware',
+        previewId: 'middleware',
+      },
+      {
+        num: '06',
+        icon: 'ai',
+        tag: 'Terminal-Synced AI Ops',
+        title: 'AI command & script generation synced with live terminal state',
+        summary:
+          'Skip copying stack traces back and forth. The docked AI assistant reads recent terminal output automatically, explains failures, generates runnable scripts, and executes approved commands with destructive-action guardrails.',
+        bullets: [
+          'Auto-syncs active pane output (or up to 3 synced panes) directly into AI troubleshooting context',
+          'Review and execute AI-generated commands in one click, with dangerous command blocking',
+          'Supports private on-node Ollama (auto-bootstrap) as well as any OpenAI-compatible API',
+        ],
+        guidePath: 'ai-ops',
+        previewId: 'terminal',
+      },
+    ]
+  : [
+      {
+        num: '01',
+        icon: 'browser',
+        tag: '内网实施首选',
+        title: '一次部署，换任何电脑打开浏览器即运维',
+        summary:
+          '内网交付、客户现场或临时换机器时，最怕电脑没装 SSH 客户端。WebOps 只需在控制节点一次安装，全部操作通过浏览器完成，换台电脑打开网页即可直接连入集群，彻底告别重复装软件与导配置。',
+        bullets: [
+          '控制节点纯 Go 单二进制，默认自带自签 HTTPS，无需复杂运行环境',
+          '操作端无需安装任何 SSH / SFTP 软件，被控服务器无需预装 Agent',
+          '主机凭据与 SSH 私钥采用 AES-256-GCM 集中加密托管，不散落个人电脑',
+        ],
+        guidePath: 'hosts',
+        previewId: 'overview',
+      },
+      {
+        num: '02',
+        icon: 'terminal',
+        tag: '最多 3×3 同屏 · 拖拽上传',
+        title: '多窗同步终端，一屏操控多机、拖拽直传文件',
+        summary:
+          '无需在十几个标签页之间来回切换。同一界面可并排打开最多 9 台机器的终端，开启同步广播即可一次输入多机并行执行；传文件也无需切换工具，直接把本地文件拖进对应终端窗口即可上传。',
+        bullets: [
+          '支持 1×1 至 3×3 分屏网格，琥珀色同步状态提示，单窗可随时独立退出同步',
+          '文件直接拖拽到任意终端窗格即可直传当前目录，边敲命令边传包零打断',
+          '支持将交互操作录制成主机无关的可复用剧本，一键重复执行',
+        ],
+        guidePath: 'terminal',
+        previewId: 'terminal',
+      },
+      {
+        num: '03',
+        icon: 'fanout',
+        tag: '上传一份 · 全集群分发',
+        title: '多机批量执行与“上传一次、分发全节点”',
+        summary:
+          '批量升级配置或给多台服务器分发大镜像、大安装包时，不用逐台重复上传。浏览器只需上传一份文件，即可自动中转分发至所有目标节点，并可并发执行批量脚本与查看实时步骤进度。',
+        bullets: [
+          '单机中转多机分发：本地只需传一份，显著节省内网/VPN 出口带宽',
+          '4 MB 分片后台断点续传，随时暂停、恢复、终止或仅重试失败节点',
+          '多机并发执行命令与剧本，支持清单进度视图与安全 stdin 注入 sudo 密码',
+        ],
+        guidePath: 'files',
+      },
+      {
+        num: '04',
+        icon: 'firewall',
+        tag: '专治 Docker / iptables 冲突',
+        title: '可视化网络与防火墙，独立治理 DOCKER-USER',
+        summary:
+          '用直观的可视化界面掌握主机监听端口与防火墙生效规则，不再盲敲复杂的 iptables / firewalld 命令。针对 Docker 端口映射绕过宿主机防火墙的经典痛点，支持独立查看与配置 DOCKER-USER 链。',
+        bullets: [
+          '清晰展示 PREROUTING → firewalld / DOCKER-USER 流量路径与高危绕过告警',
+          '对 Docker 与 iptables 冲突规则可单独配置、一键限制公网暴露端口',
+          '内置 60 秒防锁死自动回滚、规则版本快照对比与数据包路径模拟',
+        ],
+        guidePath: 'network',
+        previewId: 'network',
+      },
+      {
+        num: '05',
+        icon: 'middleware',
+        tag: '零客户端 · 零 Kafka-UI',
+        title: '数据与中间件工作台：直调远端 CLI 实现交互',
+        summary:
+          '统一可视化管理 MySQL、StarRocks、PostgreSQL、SQLite、ClickHouse、Redis/Valkey 与 Apache Kafka。无需本地装 Navicat/DBeaver，也无需部署 Kafka-UI，直接复用服务器或容器里已有的 CLI 程序经 SSH 完成交互。',
+        bullets: [
+          '直调宿主机或 docker/podman 容器内原生 CLI（mysql、psql、redis-cli、kafka-*.sh 等）',
+          '无需开放数据库/中间件端口到公网，仅监听 127.0.0.1 也能安全管理',
+          '内置 SQL 补全与行内编辑、CSV/SQL 导出导入、Redis 6 类键值编辑及 Kafka 实时尾随',
+        ],
+        guidePath: 'middleware',
+        previewId: 'middleware',
+      },
+      {
+        num: '06',
+        icon: 'ai',
+        tag: '终端状态实时同步 AI',
+        title: 'AI 生成命令脚本并联动终端执行排障',
+        summary:
+          '排查故障时不用来回复制终端报错。终端右侧内置 AI 运维助手，自动同步当前终端（或同步组内最多 3 个窗格）的实时状态与输出，精准生成命令和脚本，经确认后可直接在目标终端执行。',
+        bullets: [
+          '终端状态与近期输出实时同步给 AI，长对话自动压缩摘要保持上下文连贯',
+          'AI 生成的命令与脚本支持审阅后一键执行，高危删除/关机命令自动拦截',
+          '同时支持内网本机 Ollama（一键引导就绪）与任意 OpenAI 兼容模型接口',
+        ],
+        guidePath: 'ai-ops',
+        previewId: 'terminal',
+      },
+    ];
+
+const comparisons = english
+  ? [
+      {
+        before: 'Install Xshell / MobaXterm / WinSCP on every new laptop',
+        after: 'Deploy WebOps once on a control node; any browser is a full workstation',
+      },
+      {
+        before: 'Jump between 10 SSH tabs and a separate SFTP app to upload files',
+        after: 'Up to 3×3 synchronized panes on one screen + drag files onto the target pane',
+      },
+      {
+        before: 'Upload the same 2 GB package repeatedly to 20 servers',
+        after: 'Upload one resumable copy and relay-distribute it to all nodes at once',
+      },
+      {
+        before: 'Docker published ports silently bypass firewalld / iptables rules',
+        after: 'Visual exposure audit + dedicated DOCKER-USER rules + 60s anti-lockout rollback',
+      },
+      {
+        before: 'Install Navicat, RDM, and deploy Kafka-UI with extra open ports',
+        after: 'Unified SQL / Redis / Kafka studio driven by remote server CLIs over SSH',
+      },
+      {
+        before: 'Copy-paste terminal errors into a separate AI chat window',
+        after: 'Live terminal output syncs directly into AI Ops with guarded command execution',
+      },
+    ]
+  : [
+      {
+        before: '每换一台电脑都要重新安装配置 Xshell、WinSCP、Navicat 等一堆客户端',
+        after: '控制节点一次部署，任何电脑打开浏览器直接登录接管全部服务器',
+      },
+      {
+        before: '操作多台机器在十几个标签页来回切换，传文件还得另开 SFTP 工具',
+        after: '同屏最多 3×3 多机同步终端，本地文件直接拖入对应窗格即可上传',
+      },
+      {
+        before: '给几十台节点发同一个大包，本地反复上传耗时又占满带宽',
+        after: '断点续传只需上传一份，通过中转分发机制自动同步到所有目标节点',
+      },
+      {
+        before: 'Docker 映射端口绕过宿主机防火墙，手敲 iptables 极易配错锁死 SSH',
+        after: '可视化流量路径与暴露面体检，独立管理 DOCKER-USER 且自带 60 秒防锁死',
+      },
+      {
+        before: '既要装本地数据库客户端，又要在内网额外部署 Kafka-UI 等管理服务',
+        after: '直接调用服务器/容器自带 CLI 经 SSH 交互，零额外组件、零多余开放端口',
+      },
+      {
+        before: '终端报错后手动截屏或复制大段日志切到外部聊天框问 AI',
+        after: '终端状态自动同步给侧边 AI 助手，生成命令脚本并支持带防护的一键执行',
+      },
+    ];
+
+const extras = english
+  ? [
+      {
+        title: 'Agentless Linux & NVIDIA GPU monitoring',
+        text: 'Track CPU, memory, disks, network RX/TX, top processes, and auto-detected NVIDIA GPU telemetry over SSH.',
+        path: 'monitoring',
+      },
+      {
+        title: '1-click SSH key distribution & cluster full-mesh',
+        text: 'Generate Ed25519 / RSA-4096 keys, distribute public keys, and configure N×N passwordless mesh with /etc/hosts sync.',
+        path: 'hosts',
+      },
+      {
+        title: 'Encrypted vault, RBAC, 2FA/Passkey & audit trail',
+        text: 'Protect secrets with AES-256-GCM at rest, enforce role-based access, and keep a complete operation audit log.',
+        path: '',
+      },
+    ]
+  : [
+      {
+        title: '零 Agent 主机与 NVIDIA GPU 监控',
+        text: '仅通过 SSH 轻量采集 CPU、内存、磁盘、网络吞吐、热点进程，并自动识别 NVIDIA GPU 显存与利用率。',
+        path: 'monitoring',
+      },
+      {
+        title: 'SSH 密钥生命周期与全网 N×N 互信',
+        text: '内置生成 Ed25519 / RSA-4096 密钥，一键下发公钥，并自动打通集群免密互信与 /etc/hosts 同步。',
+        path: 'hosts',
+      },
+      {
+        title: '加密凭据库、多因素认证与全量审计',
+        text: '所有密码与私钥经 AES-256-GCM 加密落盘，支持角色权限、TOTP / Passkey 登录以及完整操作审计追溯。',
+        path: '',
+      },
+    ];
 ---
 
 <!doctype html>
@@ -119,8 +484,9 @@ const features = [
           <img src={`${base}/favicon.svg`} width="34" height="34" alt="" /> WebOps
         </a>
         <nav aria-label={english ? 'Main navigation' : '主导航'}>
-          <a class="feature-nav" href="#features">{copy.features}</a>
-          <a href={guide}>{copy.docs}</a>
+          <a class="nav-secondary" href="#highlights">{copy.highlightsNav}</a>
+          <a class="nav-secondary" href="#preview">{copy.previewNav}</a>
+          <a href={guide}>{copy.docsNav}</a>
           <a href={github} class="github-nav"><Icon name="github" size="1.1em" /> GitHub</a>
         </nav>
         <div class="topbar-actions">
@@ -137,9 +503,21 @@ const features = [
       <section class="hero" aria-labelledby="hero-title">
         <div class="hero-backdrop"></div>
         <div class="hero-copy">
+          <p class="eyebrow">{copy.eyebrow}</p>
           <h1 id="hero-title">{copy.title}</h1>
-          <p>{copy.intro}</p>
-          <a class="primary-link" href={guide}>{copy.getStarted}<Icon name="right-arrow" size="1.1em" /></a>
+          <p class="hero-lead">{copy.intro}</p>
+          <div class="hero-cta">
+            <a class="primary-link" href={guide}>{copy.getStarted}<Icon name="right-arrow" size="1.1em" /></a>
+            <a class="secondary-link" href="#highlights">{copy.exploreHighlights}</a>
+          </div>
+          <ul class="proof-chips" aria-label={english ? 'Key advantages' : '核心特性摘要'}>
+            {proofChips.map((chip) => (
+              <li>
+                <span class="chip-dot" aria-hidden="true"></span>
+                <span>{chip}</span>
+              </li>
+            ))}
+          </ul>
         </div>
 
         <div class="showcase" id="preview">
@@ -149,10 +527,13 @@ const features = [
                 id={`tab-${preview.id}`}
                 type="button"
                 role="tab"
+                data-preview-id={preview.id}
                 aria-controls={`panel-${preview.id}`}
                 aria-selected={index === 0 ? 'true' : 'false'}
                 tabindex={index === 0 ? 0 : -1}
-              >{preview.label}</button>
+              >
+                {preview.label}
+              </button>
             ))}
           </div>
           {previews.map((preview, index) => (
@@ -174,9 +555,15 @@ const features = [
                 fetchpriority={index === 0 ? 'high' : 'auto'}
               />
               <figcaption>
-                <span>{preview.description}</span>
+                <div class="caption-copy">
+                  <span class="caption-badge">{preview.badge}</span>
+                  <span>{preview.description}</span>
+                </div>
                 <span class="caption-actions">
-                  {copy.demo}
+                  <span class="caption-meta">{copy.demo}</span>
+                  <a href={`${guide}${preview.guidePath}/`}>
+                    {copy.viewGuide}<Icon name="right-arrow" size="1em" />
+                  </a>
                   <a href={`${base}/screenshots/${preview.id}-${english ? 'en' : 'zh'}.webp`} target="_blank" rel="noopener">
                     {copy.original}<Icon name="external" size="1em" />
                   </a>
@@ -187,16 +574,134 @@ const features = [
         </div>
       </section>
 
-      <section class="features wrap" id="features" aria-labelledby="feature-title">
+      <section class="highlights wrap" id="highlights" aria-labelledby="highlights-title">
         <div class="section-heading">
-          <h2 id="feature-title">{copy.featureTitle}</h2>
-          <p>{copy.featureIntro}</p>
+          <p class="section-eyebrow">{copy.highlightsEyebrow}</p>
+          <h2 id="highlights-title">{copy.highlightsTitle}</h2>
+          <p>{copy.highlightsIntro}</p>
         </div>
-        <div class="feature-grid">
-          {features.map((feature) => (
+
+        <div class="highlight-grid">
+          {highlights.map((item) => (
+            <article class="highlight-card">
+              <div class="card-head">
+                <div class="card-icon" aria-hidden="true">
+                  {item.icon === 'browser' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="2" y="3" width="20" height="18" rx="2.5" />
+                      <path d="M2 8.5h20" />
+                      <circle cx="6" cy="5.8" r="0.8" fill="currentColor" stroke="none" />
+                      <circle cx="9" cy="5.8" r="0.8" fill="currentColor" stroke="none" />
+                      <path d="M8 14.5l2.5 2L16 12" />
+                    </svg>
+                  )}
+                  {item.icon === 'terminal' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="3" width="8" height="8" rx="1.5" />
+                      <rect x="13" y="3" width="8" height="8" rx="1.5" />
+                      <rect x="3" y="13" width="8" height="8" rx="1.5" />
+                      <rect x="13" y="13" width="8" height="8" rx="1.5" />
+                    </svg>
+                  )}
+                  {item.icon === 'fanout' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 3v10" />
+                      <path d="M8.5 6.5L12 3l3.5 3.5" />
+                      <path d="M5 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4z" />
+                      <path d="M12 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4z" />
+                      <path d="M19 17a2 2 0 1 0 0 4 2 2 0 0 0 0-4z" />
+                      <path d="M12 13v4M12 13l-7 4M12 13l7 4" />
+                    </svg>
+                  )}
+                  {item.icon === 'firewall' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 2.5L4 6v6c0 5 3.4 8.7 8 10 4.6-1.3 8-5 8-10V6l-8-3.5z" />
+                      <path d="M9 12l2 2 4-4" />
+                    </svg>
+                  )}
+                  {item.icon === 'middleware' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <ellipse cx="12" cy="5.5" rx="8" ry="3" />
+                      <path d="M4 5.5v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V5.5" />
+                      <path d="M4 12v6.5c0 1.66 3.58 3 8 3s8-1.34 8-3V12" />
+                    </svg>
+                  )}
+                  {item.icon === 'ai' && (
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M4 17l5-5-5-5" />
+                      <path d="M11 19h5" />
+                      <path d="M18 4l.9 2.6L21.5 7.5l-2.6.9L18 11l-.9-2.6-2.6-.9 2.6-.9L18 4z" />
+                    </svg>
+                  )}
+                </div>
+                <span class="card-tag">{item.tag}</span>
+                <span class="card-num" aria-hidden="true">{item.num}</span>
+              </div>
+              <h3>{item.title}</h3>
+              <p class="card-summary">{item.summary}</p>
+              <ul class="card-bullets">
+                {item.bullets.map((bullet) => (
+                  <li>{bullet}</li>
+                ))}
+              </ul>
+              <div class="card-footer">
+                <a href={`${guide}${item.guidePath}/`}>
+                  {copy.viewGuide}<Icon name="right-arrow" size="1em" />
+                </a>
+                {item.previewId && (
+                  <button type="button" class="preview-jump" data-jump-preview={item.previewId}>
+                    {copy.viewPreview}
+                  </button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section class="compare-band" aria-labelledby="compare-title">
+        <div class="wrap">
+          <div class="section-heading">
+            <p class="section-eyebrow">{copy.compareEyebrow}</p>
+            <h2 id="compare-title">{copy.compareTitle}</h2>
+            <p>{copy.compareIntro}</p>
+          </div>
+          <div class="compare-table" role="table" aria-label={copy.compareTitle}>
+            <div class="compare-row compare-header" role="row">
+              <div role="columnheader">{copy.compareBeforeTitle}</div>
+              <div role="columnheader">{copy.compareAfterTitle}</div>
+            </div>
+            {comparisons.map((row) => (
+              <div class="compare-row" role="row">
+                <div class="compare-before" role="cell">
+                  <span class="compare-mark" aria-hidden="true">×</span>
+                  <span>{row.before}</span>
+                </div>
+                <div class="compare-after" role="cell">
+                  <span class="compare-mark" aria-hidden="true">✓</span>
+                  <span>{row.after}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section class="extras wrap" aria-labelledby="more-title">
+        <div class="section-heading">
+          <h2 id="more-title">{copy.moreTitle}</h2>
+          <p>{copy.moreIntro}</p>
+        </div>
+        <div class="extra-grid">
+          {extras.map((extra) => (
             <article>
-              <h3><a href={`${guide}${feature.path}/`}>{feature.title}<Icon name="right-arrow" size="1em" /></a></h3>
-              <p>{feature.text}</p>
+              <h3>
+                <a href={extra.path ? `${guide}${extra.path}/` : guide}>
+                  {extra.title}
+                  <Icon name="right-arrow" size="1em" />
+                </a>
+              </h3>
+              <p>{extra.text}</p>
             </article>
           ))}
         </div>
@@ -204,11 +709,17 @@ const features = [
 
       <section class="start" aria-labelledby="start-title">
         <div class="wrap start-inner">
-          <div>
+          <div class="start-copy">
             <h2 id="start-title">{copy.startTitle}</h2>
             <p>{copy.startIntro}</p>
+            <pre class="quick-cmd"><code>./webops --listen :8080 --data-dir ./data</code></pre>
           </div>
-          <a class="primary-link" href={guide}>{copy.install}<Icon name="right-arrow" size="1.1em" /></a>
+          <div class="start-actions">
+            <a class="primary-link" href={guide}>{copy.install}<Icon name="right-arrow" size="1.1em" /></a>
+            <a class="secondary-link" href={releases} target="_blank" rel="noopener">
+              {copy.releasesLabel}<Icon name="external" size="1em" />
+            </a>
+          </div>
         </div>
       </section>
     </main>
@@ -219,6 +730,7 @@ const features = [
       </a>
       <a href={github}>{copy.source}<Icon name="external" size="1em" /></a>
     </footer>
+
     <script>
       const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('.preview-tabs [role="tab"]'));
 
@@ -249,6 +761,18 @@ const features = [
           const next = tabs[nextIndex];
           selectTab(next);
           next.focus();
+        });
+      });
+
+      const previewSection = document.getElementById('preview');
+      document.querySelectorAll<HTMLButtonElement>('[data-jump-preview]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.jumpPreview;
+          const targetTab = tabs.find((t) => t.dataset.previewId === id);
+          if (targetTab) {
+            selectTab(targetTab);
+            previewSection?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
         });
       });
 
