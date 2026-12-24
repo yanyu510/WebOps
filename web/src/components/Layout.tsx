@@ -14,6 +14,7 @@ import {
   Menu,
   Moon,
   PlaySquare,
+  Radar,
   ScrollText,
   Server,
   Shield,
@@ -30,6 +31,7 @@ import { useQuickOpsStore } from '../stores/quickOpsStore';
 import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
 import { MiddlewarePage } from '../pages/Middleware';
+import { NetDebugPage } from '../pages/NetDebug';
 import { TerminalPage } from '../pages/Terminal';
 import { AccountSecurityModal } from './AccountSecurityModal';
 import { GlobalQuickOpsDock } from './GlobalQuickOpsDock';
@@ -42,6 +44,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any
   { to: '/files', key: 'nav.files', icon: FolderUp },
   { to: '/monitor', key: 'nav.monitor', icon: Activity },
   { to: '/network', key: 'nav.network', icon: Shield },
+  { to: '/netdebug', key: 'nav.netdebug', icon: Radar },
   { to: '/middleware', key: 'nav.middleware', icon: Database },
   { to: '/tasks', key: 'nav.tasks', icon: PlaySquare },
   { to: '/audit', key: 'nav.audit', icon: ScrollText },
@@ -75,10 +78,13 @@ export const Layout: React.FC = () => {
     location.pathname === '/terminal' || location.pathname.startsWith('/terminal/');
   const isMiddlewareRoute =
     location.pathname === '/middleware' || location.pathname.startsWith('/middleware/');
+  const isNetDebugRoute =
+    location.pathname === '/netdebug' || location.pathname.startsWith('/netdebug/');
   const [terminalMounted, setTerminalMounted] = useState<boolean>(
     isTerminalRoute || terminalPanes.length > 0
   );
   const [middlewareMounted, setMiddlewareMounted] = useState<boolean>(isMiddlewareRoute);
+  const [netDebugMounted, setNetDebugMounted] = useState<boolean>(isNetDebugRoute);
 
   useEffect(() => {
     if (isTerminalRoute || terminalPanes.length > 0) {
@@ -91,6 +97,12 @@ export const Layout: React.FC = () => {
       setMiddlewareMounted(true);
     }
   }, [isMiddlewareRoute]);
+
+  useEffect(() => {
+    if (isNetDebugRoute) {
+      setNetDebugMounted(true);
+    }
+  }, [isNetDebugRoute]);
 
   useEffect(() => {
     void fetchTransfers();
@@ -510,7 +522,13 @@ export const Layout: React.FC = () => {
             <MiddlewarePage />
           </div>
         )}
-        {!isTerminalRoute && !isMiddlewareRoute && <Outlet />}
+        {/* Keep /netdebug mounted across route switches to preserve live packet captures and probe results */}
+        {netDebugMounted && (
+          <div className={isNetDebugRoute ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+            <NetDebugPage />
+          </div>
+        )}
+        {!isTerminalRoute && !isMiddlewareRoute && !isNetDebugRoute && <Outlet />}
       </main>
 
       {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}

@@ -1,0 +1,1149 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  BarChart3,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileCode2,
+  Filter,
+  Loader2,
+  Play,
+  RefreshCw,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { api, buildDownloadUrl, buildWsUrl } from '../../api/client';
+import { useI18n } from '../../i18n';
+import { confirmDialog, toast } from '../../stores/feedbackStore';
+import type {
+  CaptureStats,
+  DecodedPacket,
+  NetDebugCaptureRecord,
+  NetDebugToolsReport,
+  TCPStreamResult,
+} from '../../types';
+import { formatBytes, formatTime } from '../../utils/format';
+
+interface Props {
+  hostId: string;
+  hostName: string;
+  useSudo: boolean;
+  canEdit: boolean;
+  toolsReport: NetDebugToolsReport | null;
+  prefillBPF?: string;
+  onConsumePrefillBPF?: () => void;
+  onAskAI: (kind: string, summary: string) => void;
+}
+
+const BPF_PRESETS = [
+  { labelZh: '全部', labelEn: 'All', bpf: '' },
+  { labelZh: 'HTTP/HTTPS', labelEn: 'HTTP/S', bpf: 'tcp and (port 80 or port 443 or port 8080)' },
+  { labelZh: 'DNS', labelEn: 'DNS', bpf: 'port 53' },
+  { labelZh: 'TCP SYN/RST', labelEn: 'SYN/RST', bpf: 'tcp[tcpflags] & (tcp-syn|tcp-rst) != 0' },
+  { labelZh: 'ICMP', labelEn: 'ICMP', bpf: 'icmp or icmp6' },
+  { labelZh: 'MySQL/Redis', labelEn: 'DB/Redis', bpf: 'tcp and (port 3306 or port 5432 or port 6379)' },
+];
+
+function protoColorClass(proto: string, severity?: string): string {
+  if (severity === 'error') return 'bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]';
+  if (severity === 'warn') return 'bg-[var(--status-warn-soft)] text-[var(--status-warn-text)]';
+  const p = proto.toUpperCase();
+  if (p === 'HTTP') return 'bg-[var(--status-ok-soft)] text-[var(--status-ok-text)]';
+  if (p === 'DNS') return 'bg-[var(--accent-soft)] text-[var(--accent-text)]';
+  if (p.startsWith('TLS') || p.startsWith('SSL')) return 'bg-indigo-500/15 text-indigo-400';
+  if (p === 'SSH' || p === 'MYSQL' || p === 'REDIS') return 'bg-amber-500/15 text-amber-400';
+  return 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]';
+}
+
+function buildHexLines(rawHex: string): { offset: number; bytes: string[]; ascii: string }[] {
+  const bytes: number[] = [];
+  for (let i = 0; i + 1 < rawHex.length; i += 2) {
+    bytes.push(parseInt(rawHex.slice(i, i + 2), 16));
+  }
+  const lines: { offset: number; bytes: string[]; ascii: string }[] = [];
+  for (let off = 0; off < bytes.length; off += 16) {
+    const slice = bytes.slice(off, off + 16);
+    lines.push({
+      offset: off,
+      bytes: slice.map((b) => b.toString(16).padStart(2, '0')),
+      ascii: slice.map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.')).join(''),
+    });
+  }
+  return lines;
+}
+
+export const CaptureWorkbench: React.FC<Props> = ({
+  hostId,
+  hostName,
+  useSudo,
+  canEdit,
+  toolsReport,
+  prefillBPF,
+  onConsumePrefillBPF,
+  onAskAI,
+}) => {
+  const { L } = useI18n();
+
+  // Capture launch config
+  const [iface, setIface] = useState('any');
+  const [containerName, setContainerName] = useState('');
+  const [bpf, setBpf] = useState('');
+  const [maxDuration, setMaxDuration] = useState(60);
+  const [maxPackets, setMaxPackets] = useState(2000);
+  const [excludeSSH, setExcludeSSH] = useState(true);
+  const [starting, setStarting] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  // Capture library & active capture
+  const [captures, setCaptures] = useState<NetDebugCaptureRecord[]>([]);
+  const [activeId, setActiveId] = useState('');
+  const [activeRecord, setActiveRecord] = useState<NetDebugCaptureRecord | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Analysis panes
+  const [subView, setSubView] = useState<'packets' | 'stats'>('packets');
+  const [displayFilter, setDisplayFilter] = useState('');
+  const [appliedFilter, setAppliedFilter] = useState('');
+  const [packets, setPackets] = useState<DecodedPacket[]>([]);
+  const [matchedTotal, setMatchedTotal] = useState(0);
+  const [allTotal, setAllTotal] = useState(0);
+  const [loadingPkts, setLoadingPkts] = useState(false);
+
+  const [selectedNum, setSelectedNum] = useState<number | null>(null);
+  const [detail, setDetail] = useState<DecodedPacket | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [expandedLayers, setExpandedLayers] = useState<Record<number, boolean>>({ 0: true, 1: true, 2: true, 3: true, 4: true });
+  const [highlightRange, setHighlightRange] = useState<{ start: number; end: number } | null>(null);
+
+  const [stats, setStats] = useState<CaptureStats | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+
+  // Follow TCP Stream modal
+  const [streamData, setStreamData] = useState<TCPStreamResult | null>(null);
+  const [streamMode, setStreamMode] = useState<'text' | 'hex'>('text');
+  const [loadingStream, setLoadingStream] = useState(false);
+
+  useEffect(() => {
+    if (prefillBPF) {
+      setBpf(prefillBPF);
+      onConsumePrefillBPF?.();
+    }
+  }, [prefillBPF, onConsumePrefillBPF]);
+
+  const loadCaptures = useCallback(async () => {
+    try {
+      const list = await api.get<NetDebugCaptureRecord[]>('/api/netdebug/captures?limit=100');
+      setCaptures(list || []);
+      if (!activeId && list && list.length > 0) {
+        setActiveId(list[0].id);
+        setActiveRecord(list[0]);
+      }
+    } catch {
+      // ignore
+    }
+  }, [activeId]);
+
+  useEffect(() => {
+    void loadCaptures();
+  }, [loadCaptures]);
+
+  // Clean up WS on unmount
+  useEffect(() => {
+    return () => {
+      wsRef.current?.close();
+    };
+  }, []);
+
+  const loadPackets = useCallback(async (capId: string, filter: string) => {
+    if (!capId) return;
+    setLoadingPkts(true);
+    try {
+      const q = new URLSearchParams({ limit: '1000' });
+      if (filter.trim()) q.set('filter', filter.trim());
+      const res = await api.get<{
+        capture: NetDebugCaptureRecord;
+        packets: DecodedPacket[];
+        matched: number;
+        total: number;
+      }>(`/api/netdebug/captures/${capId}/packets?${q.toString()}`);
+      setActiveRecord(res.capture);
+      setPackets(res.packets || []);
+      setMatchedTotal(res.matched || 0);
+      setAllTotal(res.total || 0);
+    } catch (e: any) {
+      toast.error(e?.message || L('加载数据包失败', 'Failed to load packets'));
+    } finally {
+      setLoadingPkts(false);
+    }
+  }, [L]);
+
+  const loadStats = useCallback(async (capId: string, filter: string) => {
+    if (!capId) return;
+    setLoadingStats(true);
+    try {
+      const q = filter.trim() ? `?filter=${encodeURIComponent(filter.trim())}` : '';
+      const res = await api.get<CaptureStats>(`/api/netdebug/captures/${capId}/stats${q}`);
+      setStats(res);
+    } catch (e: any) {
+      toast.error(e?.message || L('统计分析失败', 'Failed to compute stats'));
+    } finally {
+      setLoadingStats(false);
+    }
+  }, [L]);
+
+  // When activeId changes and it is not running, load packets from disk
+  const selectCapture = useCallback(
+    async (rec: NetDebugCaptureRecord) => {
+      wsRef.current?.close();
+      wsRef.current = null;
+      setActiveId(rec.id);
+      setActiveRecord(rec);
+      setSelectedNum(null);
+      setDetail(null);
+      setHighlightRange(null);
+      setStats(null);
+      if (rec.status === 'running') {
+        void attachLiveWS(rec.id);
+      } else {
+        await loadPackets(rec.id, appliedFilter);
+        if (subView === 'stats') {
+          await loadStats(rec.id, appliedFilter);
+        }
+      }
+    },
+    [appliedFilter, loadPackets, loadStats, subView]
+  );
+
+  const attachLiveWS = async (capId: string) => {
+    wsRef.current?.close();
+    try {
+      const wsUrl = await buildWsUrl(`/api/ws/netdebug/capture/${capId}`);
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+      setPackets([]);
+      setMatchedTotal(0);
+      setAllTotal(0);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'status' && msg.record) {
+            setActiveRecord(msg.record);
+          } else if (msg.type === 'packet' && msg.packet) {
+            setPackets((prev) => {
+              const next = prev.length >= 2000 ? prev.slice(prev.length - 1999) : prev;
+              return [...next, msg.packet];
+            });
+            setAllTotal((n) => n + 1);
+            setMatchedTotal((n) => n + 1);
+          } else if (msg.type === 'done' && msg.record) {
+            setActiveRecord(msg.record);
+            if (msg.record.error) {
+              toast.error(msg.record.error);
+            }
+            void loadCaptures();
+            void loadPackets(capId, '');
+          } else if (msg.type === 'error' && msg.message) {
+            toast.error(msg.message);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (wsRef.current === ws) wsRef.current = null;
+      };
+    } catch (e: any) {
+      toast.error(e?.message || L('实时抓包流连接失败', 'Live capture WebSocket failed'));
+    }
+  };
+
+  const handleStartCapture = async () => {
+    if (!hostId) {
+      toast.error(L('请先选择目标主机', 'Select a host first'));
+      return;
+    }
+    setStarting(true);
+    try {
+      const selContainer = toolsReport?.containers.find((c) => c.name === containerName);
+      const rec = await api.post<NetDebugCaptureRecord>('/api/netdebug/captures', {
+        hostId,
+        interface: iface,
+        containerName: containerName || undefined,
+        containerRuntime: selContainer?.runtime || undefined,
+        bpf: bpf.trim(),
+        maxDurationSec: maxDuration,
+        maxPackets,
+        excludeSsh: excludeSSH,
+        useSudo,
+      });
+      setActiveId(rec.id);
+      setActiveRecord(rec);
+      setSelectedNum(null);
+      setDetail(null);
+      setDisplayFilter('');
+      setAppliedFilter('');
+      setSubView('packets');
+      setCaptures((prev) => [rec, ...prev]);
+      toast.success(L(`抓包已启动（引擎：${rec.engine}）`, `Capture started (engine: ${rec.engine})`));
+      void attachLiveWS(rec.id);
+    } catch (e: any) {
+      toast.error(e?.message || L('启动抓包失败', 'Failed to start capture'));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const handleStopCapture = async () => {
+    if (!activeId) return;
+    try {
+      const res = await api.post<{ capture: NetDebugCaptureRecord }>(`/api/netdebug/captures/${activeId}/stop`, {});
+      if (res.capture) setActiveRecord(res.capture);
+      toast.success(L('已停止抓包', 'Capture stopped'));
+    } catch (e: any) {
+      toast.error(e?.message || L('停止失败', 'Failed to stop capture'));
+    }
+  };
+
+  const handleUploadFile = async (file: File) => {
+    setUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const rec = await api.post<NetDebugCaptureRecord>('/api/netdebug/captures/upload', fd);
+      setCaptures((prev) => [rec, ...prev]);
+      toast.success(L(`已导入 Wireshark 抓包：${rec.packetCount} 个包`, `Imported capture: ${rec.packetCount} packets`));
+      await selectCapture(rec);
+    } catch (e: any) {
+      toast.error(e?.message || L('导入抓包文件失败', 'Failed to import capture file'));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteCapture = async (rec: NetDebugCaptureRecord) => {
+    const ok = await confirmDialog({
+      title: L('删除抓包记录', 'Delete capture'),
+      message: L(`确定删除「${rec.name}」及其磁盘 .pcap 文件？`, `Delete "${rec.name}" and its .pcap file?`),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.del(`/api/netdebug/captures/${rec.id}`);
+      const next = captures.filter((c) => c.id !== rec.id);
+      setCaptures(next);
+      if (activeId === rec.id) {
+        if (next.length > 0) {
+          void selectCapture(next[0]);
+        } else {
+          setActiveId('');
+          setActiveRecord(null);
+          setPackets([]);
+          setDetail(null);
+        }
+      }
+      toast.success(L('已删除', 'Deleted'));
+    } catch (e: any) {
+      toast.error(e?.message || L('删除失败', 'Delete failed'));
+    }
+  };
+
+  const handleDownloadPCAP = async (filtered: boolean) => {
+    if (!activeId) return;
+    const q = filtered && appliedFilter.trim() ? `?filter=${encodeURIComponent(appliedFilter.trim())}` : '';
+    try {
+      const url = await buildDownloadUrl(`/api/netdebug/captures/${activeId}/download${q}`);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (e: any) {
+      toast.error(e?.message || L('导出失败', 'Download failed'));
+    }
+  };
+
+  const handleSelectPacket = async (pkt: DecodedPacket) => {
+    setSelectedNum(pkt.number);
+    setHighlightRange(null);
+    if (!activeId) return;
+    setLoadingDetail(true);
+    try {
+      const det = await api.get<DecodedPacket>(`/api/netdebug/captures/${activeId}/packets/${pkt.number}`);
+      setDetail(det);
+    } catch {
+      setDetail(pkt);
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  const handleFollowStream = async (streamId: number) => {
+    if (!activeId || streamId < 0) return;
+    setLoadingStream(true);
+    try {
+      const res = await api.get<TCPStreamResult>(`/api/netdebug/captures/${activeId}/streams/${streamId}`);
+      setStreamData(res);
+    } catch (e: any) {
+      toast.error(e?.message || L('追踪 TCP 流失败', 'Failed to follow TCP stream'));
+    } finally {
+      setLoadingStream(false);
+    }
+  };
+
+  const applyFilter = () => {
+    setAppliedFilter(displayFilter);
+    if (activeId && activeRecord?.status !== 'running') {
+      void loadPackets(activeId, displayFilter);
+      if (subView === 'stats') void loadStats(activeId, displayFilter);
+    }
+  };
+
+  const triggerAIDiagnose = async () => {
+    if (!activeId) return;
+    let st = stats;
+    if (!st) {
+      try {
+        const q = appliedFilter.trim() ? `?filter=${encodeURIComponent(appliedFilter.trim())}` : '';
+        st = await api.get<CaptureStats>(`/api/netdebug/captures/${activeId}/stats${q}`);
+        setStats(st);
+      } catch {
+        // fallback to visible packets
+      }
+    }
+    const anomalies = packets.filter((p) => p.anomaly || p.severity === 'error' || p.severity === 'warn').slice(0, 25);
+    const samplePkts = packets.slice(0, 30);
+    const summary = JSON.stringify(
+      {
+        capture: activeRecord ? { name: activeRecord.name, host: activeRecord.hostName, iface: activeRecord.interface, bpf: activeRecord.bpf, engine: activeRecord.engine } : null,
+        stats: st,
+        anomalies: anomalies.map((p) => ({ no: p.number, proto: p.protocol, src: `${p.srcIp}:${p.srcPort || ''}`, dst: `${p.dstIp}:${p.dstPort || ''}`, anomaly: p.anomaly, info: p.info })),
+        samplePackets: samplePkts.map((p) => ({ no: p.number, proto: p.protocol, src: `${p.srcIp}:${p.srcPort || ''}`, dst: `${p.dstIp}:${p.dstPort || ''}`, len: p.originalLen, info: p.info })),
+      },
+      null,
+      2
+    );
+    onAskAI('packet-capture', summary);
+  };
+
+  const hexLines = useMemo(() => (detail?.rawHex ? buildHexLines(detail.rawHex) : []), [detail?.rawHex]);
+  const isRunning = activeRecord?.status === 'running';
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {/* Capture Launch Bar */}
+      <div className="ops-card rounded-xl p-3.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={iface}
+            onChange={(e) => setIface(e.target.value)}
+            disabled={isRunning}
+            title={L('抓包网卡', 'Capture interface')}
+            className="ops-input w-28 rounded-lg px-2.5 py-1.5 font-mono text-[13px]"
+          >
+            {(toolsReport?.interfaces?.length ? toolsReport.interfaces : ['any', 'eth0', 'lo']).map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+
+          {toolsReport && toolsReport.containers.length > 0 && (
+            <select
+              value={containerName}
+              onChange={(e) => setContainerName(e.target.value)}
+              disabled={isRunning}
+              title={L('可选：进入容器网络命名空间抓包', 'Optional: capture inside container netns')}
+              className="ops-input max-w-[180px] rounded-lg px-2.5 py-1.5 text-[13px]"
+            >
+              <option value="">{L('宿主机网络', 'Host netns')}</option>
+              {toolsReport.containers.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.runtime}: {c.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <input
+            value={bpf}
+            onChange={(e) => setBpf(e.target.value)}
+            disabled={isRunning}
+            placeholder={L('BPF 过滤表达式（如：tcp and port 443）', 'BPF capture filter (e.g. tcp and port 443)')}
+            className="ops-input min-w-[220px] flex-1 rounded-lg px-3 py-1.5 font-mono text-[13px]"
+          />
+
+          <div className="flex items-center gap-1.5 text-[12.5px] text-[var(--text-secondary)]">
+            <span>{L('限时', 'Sec')}</span>
+            <input
+              type="number"
+              min={5}
+              max={600}
+              value={maxDuration}
+              disabled={isRunning}
+              onChange={(e) => setMaxDuration(Number(e.target.value) || 60)}
+              className="ops-input w-16 rounded-lg px-2 py-1 text-center font-mono text-[13px]"
+            />
+            <span>{L('包上限', 'Max')}</span>
+            <input
+              type="number"
+              min={50}
+              max={20000}
+              value={maxPackets}
+              disabled={isRunning}
+              onChange={(e) => setMaxPackets(Number(e.target.value) || 2000)}
+              className="ops-input w-20 rounded-lg px-2 py-1 text-center font-mono text-[13px]"
+            />
+          </div>
+
+          <label className="flex cursor-pointer items-center gap-1.5 text-[12.5px] text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={excludeSSH}
+              disabled={isRunning}
+              onChange={(e) => setExcludeSSH(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+            />
+            {L('排除自身 SSH', 'Exclude own SSH')}
+          </label>
+
+          {canEdit && (
+            isRunning ? (
+              <button
+                type="button"
+                onClick={() => void handleStopCapture()}
+                className="flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[13px] font-medium text-white hover:opacity-90"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+                {L('停止抓包', 'Stop')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={starting || !hostId}
+                onClick={() => void handleStartCapture()}
+                className="ops-btn-primary flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-50"
+              >
+                {starting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                {L('开始抓包', 'Start Capture')}
+              </button>
+            )
+          )}
+        </div>
+
+        {/* BPF quick templates + Wireshark import/export */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+            <span className="text-[var(--text-muted)]">{L('BPF 模板:', 'BPF presets:')}</span>
+            {BPF_PRESETS.map((p) => (
+              <button
+                key={p.labelEn}
+                type="button"
+                disabled={isRunning}
+                onClick={() => setBpf(p.bpf)}
+                className={`rounded-md px-2 py-0.5 font-mono transition-colors ${
+                  bpf === p.bpf
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]'
+                }`}
+              >
+                {L(p.labelZh, p.labelEn)}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={activeId}
+              onChange={(e) => {
+                const found = captures.find((c) => c.id === e.target.value);
+                if (found) void selectCapture(found);
+              }}
+              className="ops-input max-w-[260px] rounded-lg px-2.5 py-1 text-[12.5px]"
+            >
+              {captures.length === 0 && <option value="">{L('暂无抓包记录', 'No captures yet')}</option>}
+              {captures.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.packetCount} pkts · {c.engine})
+                </option>
+              ))}
+            </select>
+
+            {canEdit && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pcap,.pcapng,.cap"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleUploadFile(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-50"
+                >
+                  {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                  {L('导入 Wireshark 文件', 'Import .pcap/.pcapng')}
+                </button>
+              </>
+            )}
+
+            {activeRecord && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadPCAP(false)}
+                  title={L('下载标准 Wireshark .pcap 文件', 'Download standard Wireshark .pcap')}
+                  className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {L('导出 .pcap', 'Export .pcap')}
+                </button>
+                {appliedFilter.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadPCAP(true)}
+                    className="flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[12.5px] text-[var(--accent-text)]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {L('导出过滤子集', 'Export filtered')}
+                  </button>
+                )}
+                {canEdit && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteCapture(activeRecord)}
+                    title={L('删除此抓包', 'Delete capture')}
+                    className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Display Filter & View Mode Bar */}
+      {activeRecord && (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex min-w-[260px] flex-1 items-center">
+            <Filter className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <input
+              value={displayFilter}
+              onChange={(e) => setDisplayFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') applyFilter();
+              }}
+              placeholder={L(
+                'Display Filter（如：http || dns、ip == 10.0.0.1 && tcp.port == 443、tcp.retrans、tcp.rst、anomaly）',
+                'Display Filter (e.g. http || dns, ip == 10.0.0.1 && tcp.port == 443, tcp.retrans, tcp.rst)'
+              )}
+              className="ops-input w-full rounded-lg py-1.5 pl-8 pr-20 font-mono text-[13px]"
+            />
+            {displayFilter && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDisplayFilter('');
+                  setAppliedFilter('');
+                  if (activeId && !isRunning) void loadPackets(activeId, '');
+                }}
+                className="absolute right-14 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={applyFilter}
+              disabled={isRunning}
+              className="absolute right-1.5 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:opacity-90 disabled:opacity-40"
+            >
+              {L('过滤', 'Apply')}
+            </button>
+          </div>
+
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => setSubView('packets')}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                subView === 'packets' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              {L('数据包', 'Packets')} ({matchedTotal}/{allTotal})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSubView('stats');
+                if (activeId && !isRunning) void loadStats(activeId, appliedFilter);
+              }}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                subView === 'stats' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              {L('流量统计', 'Statistics')}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void triggerAIDiagnose()}
+            disabled={packets.length === 0}
+            className="flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-text)] hover:opacity-90 disabled:opacity-40"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {L('AI 诊断', 'AI Diagnose')}
+          </button>
+
+          {!isRunning && (
+            <button
+              type="button"
+              onClick={() => void loadPackets(activeId, appliedFilter)}
+              className="rounded-lg border border-[var(--border-subtle)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+              title={L('刷新', 'Refresh')}
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingPkts ? 'animate-spin' : ''}`} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Analyzer Content */}
+      {!activeRecord ? (
+        <div className="ops-card flex flex-1 flex-col items-center justify-center rounded-xl p-10 text-center">
+          <p className="text-[14px] font-medium text-[var(--text-primary)]">
+            {L('尚未选择或启动抓包会话', 'No active packet capture selected')}
+          </p>
+          <p className="mt-1 max-w-md text-[13px] text-[var(--text-muted)]">
+            {L(
+              `在上方点击「开始抓包」从 ${hostName || '目标主机'} 实时抓包（无 tcpdump 时自动启用 Python3 AF_PACKET 降级），或直接导入 Wireshark 的 .pcap / .pcapng 文件进行在线协议分析。`,
+              `Click Start Capture to sniff live traffic on ${hostName || 'the target host'} (auto-falls back to Python3 AF_PACKET when tcpdump is absent), or import a Wireshark .pcap/.pcapng file.`
+            )}
+          </p>
+        </div>
+      ) : subView === 'stats' ? (
+        <div className="ops-card flex-1 overflow-y-auto rounded-xl p-4">
+          {loadingStats ? (
+            <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-[var(--text-muted)]">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              {L('正在计算流量统计...', 'Computing capture statistics...')}
+            </div>
+          ) : stats ? (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('总包数', 'Packets')}</div>
+                  <div className="mt-1 font-mono text-[16px] font-semibold text-[var(--text-primary)]">{stats.totalPackets}</div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('总流量', 'Bytes')}</div>
+                  <div className="mt-1 font-mono text-[16px] font-semibold text-[var(--text-primary)]">{formatBytes(stats.totalBytes)}</div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('TCP 重传', 'Retrans')}</div>
+                  <div className={`mt-1 font-mono text-[16px] font-semibold ${stats.tcpAnomalies.retransmissions > 0 ? 'text-[var(--status-danger-text)]' : 'text-[var(--text-primary)]'}`}>
+                    {stats.tcpAnomalies.retransmissions}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('TCP RST', 'TCP RST')}</div>
+                  <div className={`mt-1 font-mono text-[16px] font-semibold ${stats.tcpAnomalies.rstCount > 0 ? 'text-[var(--status-danger-text)]' : 'text-[var(--text-primary)]'}`}>
+                    {stats.tcpAnomalies.rstCount}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('零窗口', 'Zero Win')}</div>
+                  <div className={`mt-1 font-mono text-[16px] font-semibold ${stats.tcpAnomalies.zeroWindow > 0 ? 'text-[var(--status-warn-text)]' : 'text-[var(--text-primary)]'}`}>
+                    {stats.tcpAnomalies.zeroWindow}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                  <div className="text-[12px] text-[var(--text-muted)]">{L('平均握手 RTT', 'Avg SYN RTT')}</div>
+                  <div className="mt-1 font-mono text-[16px] font-semibold text-[var(--accent-text)]">
+                    {stats.tcpAnomalies.handshakeCount > 0 ? `${stats.tcpAnomalies.avgHandshakeMs.toFixed(1)} ms` : '—'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <div>
+                  <h3 className="mb-2.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                    {L('协议分布', 'Protocol Breakdown')}
+                  </h3>
+                  <div className="space-y-2">
+                    {stats.protocols.map((p) => (
+                      <div key={p.protocol} className="space-y-1">
+                        <div className="flex items-center justify-between text-[12.5px]">
+                          <span className="font-mono font-medium text-[var(--text-primary)]">{p.protocol}</span>
+                          <span className="font-mono text-[var(--text-muted)]">
+                            {p.packets} ({p.percent.toFixed(1)}%) · {formatBytes(p.bytes)}
+                          </span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+                          <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${Math.max(2, p.percent)}%` }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="mb-2.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                    {L('Top 会话流量 (Talkers)', 'Top Talkers')}
+                  </h3>
+                  <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
+                    <table className="w-full text-left font-mono text-[12px]">
+                      <thead className="ops-table-head border-b">
+                        <tr>
+                          <th className="px-2.5 py-1.5">{L('源 IP', 'Src')}</th>
+                          <th className="px-2.5 py-1.5">{L('目的 IP', 'Dst')}</th>
+                          <th className="px-2.5 py-1.5">{L('协议', 'Proto')}</th>
+                          <th className="px-2.5 py-1.5 text-right">{L('流量', 'Bytes')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)]">
+                        {stats.topTalkers.map((t, i) => (
+                          <tr key={i} className="hover:bg-[var(--bg-surface-subtle)]">
+                            <td className="px-2.5 py-1.5 text-[var(--text-primary)]">{t.srcIp}</td>
+                            <td className="px-2.5 py-1.5 text-[var(--text-secondary)]">{t.dstIp}</td>
+                            <td className="px-2.5 py-1.5">{t.protocol}</td>
+                            <td className="px-2.5 py-1.5 text-right text-[var(--text-muted)]">
+                              {formatBytes(t.bytes)} ({t.packets})
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="py-12 text-center text-[13px] text-[var(--text-muted)]">
+              {L('停止抓包后即可查看完整统计报告', 'Stop capture to compute full statistics')}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* Classic Wireshark 3-Pane Split */
+        <div className="flex min-h-0 flex-1 flex-col gap-3">
+          {/* Pane 1: Packet List */}
+          <div className="ops-card flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
+              <div className="flex items-center gap-2 font-mono">
+                <span className="font-semibold text-[var(--text-primary)]">{activeRecord.name}</span>
+                <span>·</span>
+                <span>{activeRecord.engine}</span>
+                <span>·</span>
+                <span>{formatBytes(activeRecord.byteCount)}</span>
+                {activeRecord.status === 'running' && (
+                  <span className="rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--status-ok-text)]">
+                    CAPTURING
+                  </span>
+                )}
+                {activeRecord.error && (
+                  <span className="flex items-center gap-1 text-[var(--status-danger-text)]">
+                    <AlertTriangle className="h-3 w-3" /> {activeRecord.error}
+                  </span>
+                )}
+              </div>
+              <span className="font-mono">{formatTime(activeRecord.createdAt)}</span>
+            </div>
+
+            <div className="flex-1 overflow-auto">
+              <table className="w-full text-left font-mono text-[12px]">
+                <thead className="ops-table-head sticky top-0 z-10 border-b">
+                  <tr>
+                    <th className="w-12 px-2.5 py-1.5">No.</th>
+                    <th className="w-20 px-2.5 py-1.5">Time</th>
+                    <th className="px-2.5 py-1.5">Source</th>
+                    <th className="px-2.5 py-1.5">Destination</th>
+                    <th className="w-20 px-2.5 py-1.5">Protocol</th>
+                    <th className="w-14 px-2.5 py-1.5 text-right">Len</th>
+                    <th className="px-2.5 py-1.5">Info</th>
+                    <th className="w-24 px-2.5 py-1.5 text-right">Stream</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {packets.map((p) => {
+                    const active = selectedNum === p.number;
+                    return (
+                      <tr
+                        key={p.number}
+                        onClick={() => void handleSelectPacket(p)}
+                        className={`cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-[var(--accent-soft)]'
+                            : p.severity === 'error'
+                            ? 'bg-[var(--status-danger-soft)]/40 hover:bg-[var(--status-danger-soft)]/70'
+                            : 'hover:bg-[var(--bg-surface-subtle)]'
+                        }`}
+                      >
+                        <td className="px-2.5 py-1 text-[var(--text-muted)]">{p.number}</td>
+                        <td className="px-2.5 py-1 text-[var(--text-muted)]">{p.relativeSec.toFixed(4)}</td>
+                        <td className="px-2.5 py-1 text-[var(--text-primary)]">
+                          {p.srcIp}
+                          {p.srcPort ? `:${p.srcPort}` : ''}
+                        </td>
+                        <td className="px-2.5 py-1 text-[var(--text-secondary)]">
+                          {p.dstIp}
+                          {p.dstPort ? `:${p.dstPort}` : ''}
+                        </td>
+                        <td className="px-2.5 py-1">
+                          <span className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-semibold ${protoColorClass(p.protocol, p.severity)}`}>
+                            {p.protocol}
+                          </span>
+                        </td>
+                        <td className="px-2.5 py-1 text-right text-[var(--text-muted)]">{p.originalLen}</td>
+                        <td className="max-w-[420px] truncate px-2.5 py-1 text-[var(--text-secondary)]" title={p.info}>
+                          {p.info}
+                        </td>
+                        <td className="px-2.5 py-1 text-right">
+                          {p.streamId >= 0 && !isRunning && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleFollowStream(p.streamId);
+                              }}
+                              className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
+                            >
+                              #{p.streamId}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {packets.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center font-sans text-[13px] text-[var(--text-muted)]">
+                        {isRunning
+                          ? L('正在监听网卡流量，等待数据包到达...', 'Listening for packets...')
+                          : L('没有匹配当前过滤条件的数据包', 'No packets match the current filter')}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Pane 2 & 3: Protocol Details Tree + Hex/ASCII Dump */}
+          {selectedNum !== null && (
+            <div className="grid h-[270px] shrink-0 grid-cols-1 gap-3 lg:grid-cols-12">
+              {/* Protocol Tree */}
+              <div className="ops-card flex flex-col overflow-hidden rounded-xl lg:col-span-6">
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {L(`协议解析树 — Frame #${selectedNum}`, `Protocol Tree — Frame #${selectedNum}`)}
+                  </span>
+                  {detail && detail.streamId >= 0 && !isRunning && (
+                    <button
+                      type="button"
+                      onClick={() => void handleFollowStream(detail.streamId)}
+                      className="text-[var(--accent-text)] hover:underline"
+                    >
+                      {L(`追踪 TCP 流 #${detail.streamId}`, `Follow TCP Stream #${detail.streamId}`)}
+                    </button>
+                  )}
+                </div>
+                <div className="flex-1 overflow-auto p-2 text-[12px]">
+                  {loadingDetail ? (
+                    <div className="flex items-center justify-center gap-2 py-8 text-[var(--text-muted)]">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      {L('解析中...', 'Decoding...')}
+                    </div>
+                  ) : detail?.layers && detail.layers.length > 0 ? (
+                    <div className="space-y-1">
+                      {detail.layers.map((layer, idx) => {
+                        const open = expandedLayers[idx] !== false;
+                        return (
+                          <div key={idx} className="rounded border border-[var(--border-subtle)]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExpandedLayers((prev) => ({ ...prev, [idx]: !open }));
+                                setHighlightRange({ start: layer.offset, end: layer.offset + layer.length });
+                              }}
+                              className="flex w-full items-center gap-1.5 bg-[var(--bg-surface-subtle)] px-2 py-1 text-left font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
+                            >
+                              {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+                              <span>{layer.name}</span>
+                              <span className="truncate font-mono text-[11.5px] font-normal text-[var(--text-muted)]">
+                                {layer.summary}
+                              </span>
+                            </button>
+                            {open && (
+                              <div className="divide-y divide-[var(--border-subtle)]/60 bg-[var(--bg-surface)] px-3 py-1 font-mono text-[11.5px]">
+                                {layer.fields.map((f, fi) => (
+                                  <div
+                                    key={fi}
+                                    onClick={() => setHighlightRange({ start: f.offset, end: f.offset + f.length })}
+                                    className="flex cursor-pointer items-start justify-between gap-2 py-0.5 hover:bg-[var(--accent-soft)]/50"
+                                  >
+                                    <span className="shrink-0 text-[var(--text-muted)]">{f.name}:</span>
+                                    <span className="break-all text-right text-[var(--text-primary)]">{f.value}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="py-8 text-center text-[var(--text-muted)]">
+                      {L('实时抓包中点击暂不加载完整 Hex，停止后可查看全部层详情', 'Stop capture to inspect full packet bytes and protocol tree')}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Hex + ASCII Inspector */}
+              <div className="ops-card flex flex-col overflow-hidden rounded-xl lg:col-span-6">
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {L('十六进制 / ASCII 视图', 'Hex & ASCII Dump')}
+                  </span>
+                  {highlightRange && (
+                    <span className="font-mono text-[11.5px] text-[var(--accent-text)]">
+                      bytes [{highlightRange.start}..{highlightRange.end}) ({highlightRange.end - highlightRange.start} B)
+                    </span>
+                  )}
+                </div>
+                <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-2.5 font-mono text-[11.5px] leading-5">
+                  {hexLines.length > 0 ? (
+                    hexLines.map((ln) => (
+                      <div key={ln.offset} className="flex gap-3 whitespace-pre">
+                        <span className="select-none text-[var(--text-faint)]">
+                          {ln.offset.toString(16).padStart(4, '0')}
+                        </span>
+                        <span className="flex flex-wrap gap-1">
+                          {ln.bytes.map((b, bi) => {
+                            const abs = ln.offset + bi;
+                            const hl = highlightRange && abs >= highlightRange.start && abs < highlightRange.end;
+                            return (
+                              <span
+                                key={bi}
+                                className={
+                                  hl
+                                    ? 'rounded bg-[var(--accent)] px-0.5 text-white'
+                                    : 'text-[var(--text-secondary)]'
+                                }
+                              >
+                                {b}
+                              </span>
+                            );
+                          })}
+                        </span>
+                        <span className="ml-auto text-[var(--text-muted)]">{ln.ascii}</span>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="py-8 text-center font-sans text-[12.5px] text-[var(--text-muted)]">
+                      {L('暂无原始字节数据', 'No raw bytes loaded')}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Follow TCP Stream Modal */}
+      {(streamData || loadingStream) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]">
+          <div className="ops-card flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl">
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--text-primary)]">
+                <span>
+                  {L(`Follow TCP Stream #${streamData?.streamId ?? ''}`, `Follow TCP Stream #${streamData?.streamId ?? ''}`)}
+                </span>
+                {streamData && (
+                  <span className="font-mono text-[12px] font-normal text-[var(--text-muted)]">
+                    {streamData.clientAddr} ↔ {streamData.serverAddr} ({formatBytes(streamData.clientBytes)}↑ / {formatBytes(streamData.serverBytes)}↓)
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="flex rounded-lg border border-[var(--border-subtle)] p-0.5 text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() => setStreamMode('text')}
+                    className={`rounded px-2 py-0.5 ${streamMode === 'text' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'}`}
+                  >
+                    ASCII / UTF-8
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStreamMode('hex')}
+                    className={`rounded px-2 py-0.5 ${streamMode === 'hex' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'}`}
+                  >
+                    Hex
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStreamData(null)}
+                  className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 space-y-2 overflow-auto bg-[var(--bg-code)] p-4 font-mono text-[12px]">
+              {loadingStream ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {L('正在重组 TCP 流...', 'Reassembling TCP stream...')}
+                </div>
+              ) : streamData && streamData.segments.length > 0 ? (
+                streamData.segments.map((seg, i) => (
+                  <div
+                    key={i}
+                    className={`rounded-lg border p-2.5 ${
+                      seg.direction === 'client'
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]/40 text-[var(--text-primary)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                      <span>
+                        #{seg.packetNumber} · {seg.direction === 'client' ? 'C → S' : 'S → C'} ({seg.src} → {seg.dst})
+                      </span>
+                      <span>{seg.length} bytes</span>
+                    </div>
+                    <pre className="whitespace-pre-wrap break-all">{streamMode === 'hex' ? seg.hex : seg.text}</pre>
+                  </div>
+                ))
+              ) : (
+                <div className="py-12 text-center font-sans text-[var(--text-muted)]">
+                  {L('该 TCP 流不含应用层载荷数据（仅握手/控制包）', 'No application payload in this TCP stream')}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

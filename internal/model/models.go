@@ -854,5 +854,41 @@ type KafkaBenchResult struct {
 	RawSummary    string  `json:"rawSummary,omitempty"`
 }
 
+// ---- Network Debugging & Packet Capture ----
+
+type NetDebugCapture struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	HostID        string    `json:"hostId"`
+	HostName      string    `json:"hostName"`
+	Source        string    `json:"source"` // live, upload
+	Interface     string    `json:"interface"`
+	ContainerName string    `json:"containerName,omitempty"`
+	BPF           string    `json:"bpf"`
+	Engine        string    `json:"engine"` // tcpdump, dumpcap, tshark, python3_af_packet, upload
+	Status        string    `json:"status"` // running, completed, stopped, error
+	PacketCount   int       `json:"packetCount"`
+	ByteCount     int64     `json:"byteCount"`
+	DurationMs    int64     `json:"durationMs"`
+	FilePath      string    `json:"-"`
+	FileFormat    string    `json:"fileFormat"` // pcap, pcapng
+	LinkType      uint32    `json:"linkType"`
+	Error         string    `json:"error,omitempty"`
+	CreatedBy     string    `json:"createdBy"`
+	CreatedAt     time.Time `json:"createdAt"`
+	FinishedAt    time.Time `json:"finishedAt,omitempty"`
+}
+
+type NetDebugSavedProbe struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	Kind       string    `json:"kind"` // http, tls, dns, raw
+	HostID     string    `json:"hostId,omitempty"`
+	ConfigJSON string    `json:"configJson"`
+	CreatedBy  string    `json:"createdBy"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
 
 
