@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowDown,
@@ -19,6 +20,7 @@ import {
   Network as NetworkIcon,
   Play,
   Plus,
+  Radar,
   RefreshCw,
   RotateCcw,
   Save,
@@ -781,6 +783,13 @@ export const NetworkPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/netdebug"
+            className="flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent-text)] hover:opacity-90"
+          >
+            <Radar className="h-3.5 w-3.5" />
+            {L('抓包与网络调试', 'Network Debug')}
+          </Link>
           <button
             type="button"
             onClick={() => setUseSudoForSelectedHost(!useSudo)}

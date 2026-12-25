@@ -27,6 +27,7 @@ import (
 	"webops/internal/middleware"
 	"webops/internal/model"
 	"webops/internal/monitor"
+	"webops/internal/netdebug"
 	"webops/internal/sshmgr"
 )
 
@@ -94,6 +95,7 @@ type Server struct {
 	sshMgr       *sshmgr.Manager
 	fwMgr        *firewall.Manager
 	mwMgr        *middleware.Manager
+	netDebug     *netdebug.Manager
 	monitor      *monitor.Scheduler
 	aiEngine     *ai.Engine
 	taskHub      *sshmgr.TaskHub
@@ -122,6 +124,7 @@ func NewServer(
 		sshMgr:       sshMgr,
 		fwMgr:        firewall.NewManager(store, sshMgr),
 		mwMgr:        middleware.NewManager(store, vault, sshMgr),
+		netDebug:     netdebug.NewManager(store, sshMgr, cfg.DataDir),
 		monitor:      mon,
 		aiEngine:     ai.NewEngine(store, cfg.DataDir),
 		taskHub:      sshmgr.NewTaskHub(),
@@ -270,6 +273,9 @@ func (s *Server) StartBackgroundAI() {
 }
 
 func (s *Server) Close() {
+	if s.netDebug != nil {
+		s.netDebug.Close()
+	}
 	s.aiEngine.Close()
 }
 
@@ -439,6 +445,40 @@ func (s *Server) Router() *gin.Engine {
 			op.POST("/network/:hostId/firewall/versions/:versionId/switch", s.handleSwitchFirewallVersion)
 			op.DELETE("/network/:hostId/firewall/versions/:versionId", s.handleDeleteFirewallVersion)
 			op.POST("/network/connectivity-matrix", s.handleConnectivityMatrix)
+
+			// Network Debugging & Packet Analysis (NetDebug Studio)
+			authed.GET("/netdebug/:hostId/tools", s.handleNetDebugHostTools)
+			adminOnly.POST("/netdebug/:hostId/tools/install", s.handleNetDebugInstallTools)
+			authed.GET("/netdebug/captures", s.handleNetDebugListCaptures)
+			authed.GET("/netdebug/captures/:id/packets", s.handleNetDebugCapturePackets)
+			authed.GET("/netdebug/captures/:id/packets/:num", s.handleNetDebugPacketDetail)
+			authed.GET("/netdebug/captures/:id/streams/:streamId", s.handleNetDebugFollowStream)
+			authed.GET("/netdebug/captures/:id/stats", s.handleNetDebugCaptureStats)
+			authed.GET("/netdebug/captures/:id/download", s.handleNetDebugDownloadCapture)
+			authed.GET("/ws/netdebug/capture/:id", s.handleNetDebugCaptureWS)
+			op.POST("/netdebug/captures", s.handleNetDebugStartCapture)
+			op.POST("/netdebug/captures/:id/stop", s.handleNetDebugStopCapture)
+			op.POST("/netdebug/captures/upload", s.handleNetDebugUploadCapture)
+			op.DELETE("/netdebug/captures/:id", s.handleNetDebugDeleteCapture)
+
+			authed.GET("/netdebug/:hostId/sockets", s.handleNetDebugSockets)
+			op.POST("/netdebug/port-scan", s.handleNetDebugPortScan)
+			authed.GET("/netdebug/echo", s.handleNetDebugListEcho)
+			op.POST("/netdebug/echo", s.handleNetDebugStartEcho)
+			op.POST("/netdebug/echo/:id/stop", s.handleNetDebugStopEcho)
+
+			op.POST("/netdebug/probe/http", s.handleNetDebugProbeHTTP)
+			op.POST("/netdebug/probe/tls", s.handleNetDebugInspectTLS)
+			op.POST("/netdebug/probe/dns", s.handleNetDebugProbeDNS)
+			op.POST("/netdebug/probe/raw", s.handleNetDebugProbeRaw)
+			op.POST("/netdebug/diag/path", s.handleNetDebugPathDiag)
+			authed.GET("/netdebug/:hostId/kernel", s.handleNetDebugKernelNetstack)
+			op.POST("/netdebug/diag/bandwidth", s.handleNetDebugBandwidth)
+			op.POST("/netdebug/ai-diagnose", s.handleNetDebugAIDiagnose)
+
+			authed.GET("/netdebug/saved-probes", s.handleNetDebugListSavedProbes)
+			op.POST("/netdebug/saved-probes", s.handleNetDebugCreateSavedProbe)
+			op.DELETE("/netdebug/saved-probes/:id", s.handleNetDebugDeleteSavedProbe)
 
 			// Middleware & Database Studio (SSH-CLI Orchestration)
 			authed.GET("/mw/discover", s.handleMWDiscover)

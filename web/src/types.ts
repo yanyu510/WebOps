@@ -915,5 +915,347 @@ export interface KafkaBenchResult {
   rawSummary?: string;
 }
 
+// ---- Network Debugging & Packet Analysis (NetDebug Studio) ----
+
+export interface NetDebugToolItem {
+  name: string;
+  available: boolean;
+  path?: string;
+  category: 'capture' | 'socket' | 'protocol' | 'diag' | 'speed' | string;
+  installPkg?: string;
+}
+
+export interface NetDebugContainerTarget {
+  runtime: string;
+  id: string;
+  name: string;
+  image: string;
+  pid: number;
+}
+
+export interface NetDebugToolsReport {
+  hostId: string;
+  hostName: string;
+  packageManager: string;
+  isRoot: boolean;
+  canSudo: boolean;
+  captureEngine: string; // tcpdump | dumpcap | tshark | python3_af_packet | none
+  captureNote: string;
+  interfaces: string[];
+  containers: NetDebugContainerTarget[];
+  tools: NetDebugToolItem[];
+  checkedAt: string;
+}
+
+export interface NetDebugCaptureRecord {
+  id: string;
+  name: string;
+  hostId: string;
+  hostName: string;
+  source: 'live' | 'upload' | string;
+  interface: string;
+  containerName?: string;
+  bpf: string;
+  engine: string;
+  status: 'running' | 'completed' | 'stopped' | 'error' | string;
+  packetCount: number;
+  byteCount: number;
+  durationMs: number;
+  fileFormat: 'pcap' | 'pcapng' | string;
+  linkType: number;
+  error?: string;
+  createdBy: string;
+  createdAt: string;
+  finishedAt?: string;
+}
+
+export interface PacketField {
+  name: string;
+  value: string;
+  offset: number;
+  length: number;
+}
+
+export interface PacketLayer {
+  name: string;
+  summary: string;
+  offset: number;
+  length: number;
+  fields: PacketField[];
+}
+
+export interface DecodedPacket {
+  number: number;
+  timestamp: string;
+  relativeSec: number;
+  capturedLen: number;
+  originalLen: number;
+  linkType: number;
+  srcIp: string;
+  dstIp: string;
+  srcPort?: number;
+  dstPort?: number;
+  transport?: string;
+  protocol: string;
+  info: string;
+  tcpFlags?: string;
+  streamId: number;
+  anomaly?: string;
+  severity?: 'normal' | 'warn' | 'error' | string;
+  layers?: PacketLayer[];
+  rawHex?: string;
+  payloadText?: string;
+}
+
+export interface CaptureStats {
+  totalPackets: number;
+  totalBytes: number;
+  durationSec: number;
+  protocols: { protocol: string; packets: number; bytes: number; percent: number }[];
+  topTalkers: { srcIp: string; dstIp: string; protocol: string; packets: number; bytes: number }[];
+  tcpAnomalies: {
+    retransmissions: number;
+    outOfOrder: number;
+    rstCount: number;
+    zeroWindow: number;
+    avgHandshakeMs: number;
+    handshakeCount: number;
+  };
+}
+
+export interface TCPStreamResult {
+  streamId: number;
+  clientAddr: string;
+  serverAddr: string;
+  packetCount: number;
+  clientBytes: number;
+  serverBytes: number;
+  segments: {
+    packetNumber: number;
+    timestamp: string;
+    direction: 'client' | 'server' | string;
+    src: string;
+    dst: string;
+    length: number;
+    text: string;
+    hex: string;
+  }[];
+}
+
+export interface NetDebugSocketEntry {
+  protocol: string;
+  state: string;
+  localAddr: string;
+  localPort: number;
+  remoteAddr: string;
+  remotePort: number;
+  recvQ: number;
+  sendQ: number;
+  pid?: number;
+  process?: string;
+  rttMs?: number;
+  cwnd?: number;
+  retrans?: number;
+}
+
+export interface NetDebugSocketResult {
+  hostId: string;
+  hostName: string;
+  engine: string;
+  stateCounts: Record<string, number>;
+  total: number;
+  sockets: NetDebugSocketEntry[];
+  collectedAt: string;
+}
+
+export interface NetDebugPortScanResult {
+  hostId: string;
+  target: string;
+  protocol: string;
+  engine: string;
+  durationMs: number;
+  openCount: number;
+  results: {
+    port: number;
+    protocol: string;
+    open: boolean;
+    status: string;
+    latencyMs: number;
+    service?: string;
+    banner?: string;
+    error?: string;
+  }[];
+}
+
+export interface NetDebugEchoSession {
+  id: string;
+  hostId: string;
+  hostName: string;
+  protocol: string;
+  bindAddr: string;
+  port: number;
+  engine: string;
+  status: string;
+  hits: number;
+  logs: string[];
+  startedAt: string;
+  expiresAt: string;
+  error?: string;
+}
+
+export interface NetDebugHTTPResult {
+  engine: string;
+  statusCode: number;
+  statusText: string;
+  headers: Record<string, string>;
+  rawHeaders: string;
+  body: string;
+  bodyTruncated: boolean;
+  timing: {
+    dnsMs: number;
+    tcpMs: number;
+    tlsMs: number;
+    ttfbMs: number;
+    transferMs: number;
+    totalMs: number;
+    remoteIp?: string;
+    httpVersion?: string;
+    redirectNum?: number;
+    sizeDownload: number;
+  };
+  curlCommand: string;
+  error?: string;
+}
+
+export interface NetDebugTLSResult {
+  engine: string;
+  target: string;
+  port: number;
+  sni: string;
+  tlsVersion: string;
+  cipherSuite: string;
+  handshakeMs: number;
+  verified: boolean;
+  verifyError?: string;
+  certificates: {
+    subject: string;
+    issuer: string;
+    notBefore: string;
+    notAfter: string;
+    daysRemaining: number;
+    expired: boolean;
+    sans: string[];
+    serial?: string;
+  }[];
+  error?: string;
+}
+
+export interface NetDebugDNSResult {
+  engine: string;
+  domain: string;
+  type: string;
+  server: string;
+  status: string;
+  latencyMs: number;
+  records: { name: string; ttl: number; class: string; type: string; value: string }[];
+  rawOutput: string;
+  error?: string;
+}
+
+export interface NetDebugRawResult {
+  engine: string;
+  protocol: string;
+  connected: boolean;
+  connectMs: number;
+  totalMs: number;
+  bytesSent: number;
+  bytesRecv: number;
+  responseText: string;
+  responseHex: string;
+  error?: string;
+}
+
+export interface NetDebugPathResult {
+  engine: string;
+  mode: string;
+  target: string;
+  reachable: boolean;
+  lossPct: number;
+  avgMs: number;
+  minMs: number;
+  maxMs: number;
+  discoveredMtu?: number;
+  hops?: {
+    hop: number;
+    host: string;
+    lossPct: number;
+    sent: number;
+    lastMs: number;
+    avgMs: number;
+    bestMs: number;
+    worstMs: number;
+    stdevMs: number;
+  }[];
+  rawOutput: string;
+  error?: string;
+}
+
+export interface NetDebugKernelResult {
+  hostId: string;
+  hostName: string;
+  engine: string;
+  interfaces: {
+    name: string;
+    rxBytes: number;
+    rxPackets: number;
+    rxErrs: number;
+    rxDrop: number;
+    txBytes: number;
+    txPackets: number;
+    txErrs: number;
+    txDrop: number;
+  }[];
+  tcpStats: Record<string, number>;
+  udpStats: Record<string, number>;
+  conntrackCount: number;
+  conntrackMax: number;
+  conntrackPct: number;
+  sysctl: Record<string, string>;
+  alerts: {
+    severity: 'ok' | 'warn' | 'danger' | string;
+    category: string;
+    metric: string;
+    value: string;
+    message: string;
+  }[];
+  collectedAt: string;
+}
+
+export interface NetDebugBandwidthResult {
+  clientHostId: string;
+  clientHostName: string;
+  serverHostId: string;
+  serverHostName: string;
+  engine: string;
+  port: number;
+  durationSec: number;
+  bytesSent: number;
+  mbps: number;
+  retransmits?: number;
+  rawOutput?: string;
+  error?: string;
+}
+
+export interface NetDebugSavedProbe {
+  id: string;
+  name: string;
+  kind: 'http' | 'tls' | 'dns' | 'raw' | string;
+  hostId?: string;
+  configJson: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 
 
