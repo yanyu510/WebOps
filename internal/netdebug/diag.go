@@ -698,14 +698,14 @@ func (m *Manager) RunBandwidthTest(ctx context.Context, clientHost, serverHost *
 	sinkB64 := base64.StdEncoding.EncodeToString([]byte(pythonBWSinkScript))
 	cliB64 := base64.StdEncoding.EncodeToString([]byte(pythonBWClientScript))
 
-	srvCmd := fmt.Sprintf(`timeout %d python3 -u -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<bwsrv>', 'exec'))" %s %d %d`,
+	srvCmd := fmt.Sprintf(`timeout %d python3 -u -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<bwsrv>', 'exec'))" %s %d %d`,
 		dur+12, shellQuote(sinkB64), port, dur)
 	go func() {
 		_, _, _, _ = m.sshMgr.ExecOutputWithSudo(tctx, serverHost, srvCmd, false)
 	}()
 	time.Sleep(800 * time.Millisecond)
 
-	cliCmd := fmt.Sprintf(`python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<bwcli>', 'exec'))" %s %s %d %d %d`,
+	cliCmd := fmt.Sprintf(`python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<bwcli>', 'exec'))" %s %s %d %d %d`,
 		shellQuote(cliB64), shellQuote(serverHost.Host), port, dur, streams)
 	stdout, stderr, _, cerr := m.sshMgr.ExecOutputWithSudo(tctx, clientHost, cliCmd, false)
 	if cerr != nil && strings.TrimSpace(stdout) == "" {

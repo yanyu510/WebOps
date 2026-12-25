@@ -59,6 +59,7 @@ func (s toolSpec) pkgFor(pm string) string {
 }
 
 const toolsProbeScript = `
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 echo "===META==="
 echo "UID=$(id -u)"
 if [ "$(id -u)" -eq 0 ]; then

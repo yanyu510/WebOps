@@ -23,6 +23,7 @@ import (
 )
 
 const socketInspectScript = `
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 if command -v ss >/dev/null 2>&1; then
   echo "ENGINE=ss"
   ss -H -tunapoi 2>/dev/null | head -n 4000
@@ -484,9 +485,10 @@ func (m *Manager) ScanPorts(ctx context.Context, host *model.Host, req PortScanR
 
 	// Tier 1: python3 concurrent scanner; Tier 2: nc; Tier 3: /dev/tcp
 	script := fmt.Sprintf(`
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 if command -v python3 >/dev/null 2>&1; then
   echo "ENGINE=python3"
-  python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<scan>', 'exec'))" %s %s %s %s %d %s %d
+  python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<scan>', 'exec'))" %s %s %s %s %d %s %d
 elif command -v nc >/dev/null 2>&1; then
   echo "ENGINE=nc"
   for p in %s; do
@@ -700,8 +702,9 @@ func (m *Manager) StartEchoListener(ctx context.Context, host *model.Host, req E
 
 	b64 := base64.StdEncoding.EncodeToString([]byte(pythonEchoServerScript))
 	inner := fmt.Sprintf(`
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 if command -v python3 >/dev/null 2>&1; then
-  exec python3 -u -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<echo>', 'exec'))" %s %s %s %d %d
+  exec python3 -u -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<echo>', 'exec'))" %s %s %s %d %d
 elif command -v nc >/dev/null 2>&1; then
   echo "READY %s %s:%d (nc fallback)"
   timeout %d nc -l %s -k -v -p %d 2>&1 || timeout %d nc -l %s %d 2>&1

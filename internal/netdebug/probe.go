@@ -210,7 +210,7 @@ if command -v curl >/dev/null 2>&1; then
   wc -c < "$__d/body" 2>/dev/null || echo 0
 elif command -v python3 >/dev/null 2>&1; then
   echo "ENGINE=python3"
-  python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<http>', 'exec'))" %s
+  python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<http>', 'exec'))" %s
 else
   echo "ERROR: neither curl nor python3 found on host" >&2
   exit 127
@@ -453,7 +453,7 @@ if command -v openssl >/dev/null 2>&1; then
   printf '%%s\n' "$out" | openssl x509 -noout -subject -issuer -dates -serial -ext subjectAltName 2>/dev/null || true
 elif command -v python3 >/dev/null 2>&1; then
   echo "ENGINE=python3"
-  python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<tls>', 'exec'))" %s %s %d %s %d
+  python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<tls>', 'exec'))" %s %s %d %s %d
 else
   echo "ERROR: neither openssl nor python3 found on host" >&2
   exit 127
@@ -750,7 +750,7 @@ if command -v dig >/dev/null 2>&1; then
   %s 2>&1
 elif command -v python3 >/dev/null 2>&1; then
   echo "ENGINE=python3_dns"
-  python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<dns>', 'exec'))" %s %s %s %s %s
+  python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<dns>', 'exec'))" %s %s %s %s %s
 elif command -v getent >/dev/null 2>&1; then
   echo "ENGINE=getent"
   getent ahosts %s 2>&1
@@ -1080,7 +1080,7 @@ func (m *Manager) ProbeRawSocket(ctx context.Context, host *model.Host, req RawS
 	script := fmt.Sprintf(`
 if command -v python3 >/dev/null 2>&1; then
   echo "ENGINE=python3"
-  python3 -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<raw>', 'exec'))" %s
+  python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<raw>', 'exec'))" %s
 elif command -v nc >/dev/null 2>&1 && [ %s != "ws" ]; then
   echo "ENGINE=nc"
   printf '%%s' %s | base64 -d | nc %s -w %d %s %d | base64 -w 0 2>/dev/null || true

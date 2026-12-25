@@ -2,14 +2,24 @@ package netdebug
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func execCommand(name string, args ...string) *exec.Cmd {
+	return exec.Command(name, args...)
+}
+
+func base64Encode(s string) string {
+	return base64.StdEncoding.EncodeToString([]byte(s))
+}
 
 // Helper builders for synthetic Ethernet / SLL / IPv4 / TCP / UDP / DNS / HTTP / TLS frames.
 func buildEthIPv4TCP(srcIP, dstIP string, srcPort, dstPort uint16, seq, ack uint32, flags uint8, payload []byte) []byte {
@@ -342,5 +352,74 @@ net.core.somaxconn=4096
 	ports, err := ParsePortList("22,80,443,8000-8002", 64)
 	if err != nil || len(ports) != 6 {
 		t.Fatalf("ParsePortList failed: ports=%v err=%v", ports, err)
+	}
+}
+
+func TestPythonFallbackScriptsRuntime(t *testing.T) {
+	if _, err := os.Stat("/usr/bin/python3"); err != nil {
+		t.Skip("python3 not available in test environment")
+	}
+	// 1. Verify all embedded Python scripts compile cleanly via python3 -c "compile(...)"
+	scripts := map[string]string{
+		"af_packet":  pythonAFPacketScript,
+		"port_scan":  pythonPortScanScript,
+		"echo":       pythonEchoServerScript,
+		"http_probe": pythonHTTPProbeScript,
+		"tls":        pythonTLSInspectScript,
+		"dns":        pythonDNSProbeScript,
+		"raw":        pythonRawProbeScript,
+		"bw_sink":    pythonBWSinkScript,
+		"bw_client":  pythonBWClientScript,
+	}
+	for name, src := range scripts {
+		cmd := execCommand("python3", "-c", "import base64,sys; compile(base64.b64decode(sys.argv[1]), '<"+name+">', 'exec')", base64Encode(src))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("python script %s failed to compile: %v\n%s", name, err, string(out))
+		}
+	}
+
+	// 2. End-to-end test of pythonPortScanScript with the exact sys.argv.pop(1) wrapper against a real local listener
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			_, _ = conn.Write([]byte("SSH-2.0-WebOpsTest\r\n"))
+			_ = conn.Close()
+		}
+	}()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	scanCmd := execCommand(
+		"python3", "-c",
+		`import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<scan>', 'exec'))`,
+		base64Encode(pythonPortScanScript), "127.0.0.1", "tcp", portStr, "1500", "1", "4",
+	)
+	out, err := scanCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pythonPortScanScript runtime failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), `"open": true`) || !strings.Contains(string(out), "SSH-2.0-WebOpsTest") {
+		t.Fatalf("unexpected port scan output: %s", string(out))
+	}
+
+	// 3. Verify pythonAFPacketScript parses all 6 positional arguments without ValueError
+	// (In unprivileged test sandbox it should exit cleanly with Permission denied, NOT a ValueError!)
+	capScript := buildRemoteCaptureScript("python3_af_packet", "any", 0, 1600, 10, 1, true, "tcp and port 80")
+	if !strings.Contains(capScript, "sys.argv.pop(1)") {
+		t.Fatalf("expected sys.argv.pop(1) in buildRemoteCaptureScript")
+	}
+	capCmd := execCommand("sh", "-c", capScript)
+	capOut, _ := capCmd.CombinedOutput()
+	if strings.Contains(string(capOut), "ValueError") || strings.Contains(string(capOut), "Traceback") {
+		t.Fatalf("pythonAFPacketScript threw unexpected Python traceback:\n%s", string(capOut))
+	}
+
+	// 4. Verify tcpdump command wraps BPF in parens without '--'
+	tdScript := buildRemoteCaptureScript("tcpdump", "eth0", 0, 1600, 100, 30, true, "tcp and port 443")
+	if strings.Contains(tdScript, " -- ") || !strings.Contains(tdScript, `export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"`) {
+		t.Fatalf("unexpected tcpdump script:\n%s", tdScript)
 	}
 }

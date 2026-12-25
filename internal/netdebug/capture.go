@@ -152,9 +152,12 @@ bpf_raw = sys.argv[6].strip() if len(sys.argv) > 6 else ""
 
 ssh_c_ip, ssh_c_port, ssh_s_ip, ssh_s_port = "", 0, "", 0
 if exclude_ssh:
-    sc = os.environ.get("SSH_CONNECTION", "").split()
-    if len(sc) >= 4:
-        ssh_c_ip, ssh_c_port, ssh_s_ip, ssh_s_port = sc[0], int(sc[1]), sc[2], int(sc[3])
+    try:
+        sc = os.environ.get("SSH_CONNECTION", "").split()
+        if len(sc) >= 4:
+            ssh_c_ip, ssh_c_port, ssh_s_ip, ssh_s_port = sc[0], int(sc[1]), sc[2], int(sc[3])
+    except Exception:
+        pass
 
 # Parse common BPF clauses so fallback honors basic filters without wasting SSH bandwidth
 want_protos = set()
@@ -268,14 +271,25 @@ def allow_pkt(frame, is_sll):
         return False
     return True
 
+if not hasattr(socket, "AF_PACKET"):
+    sys.stderr.write("AF_PACKET raw socket capture is only supported on Linux; please install tcpdump.\n")
+    sys.exit(2)
+
 is_any = (iface == "any" or iface == "")
-if is_any:
-    sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(0x0003))
-    linktype = 113  # LINKTYPE_LINUX_SLL
-else:
-    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
-    sock.bind((iface, 0))
-    linktype = 1    # LINKTYPE_ETHERNET
+try:
+    if is_any:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(0x0003))
+        linktype = 113  # LINKTYPE_LINUX_SLL
+    else:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+        sock.bind((iface, 0))
+        linktype = 1    # LINKTYPE_ETHERNET
+except PermissionError:
+    sys.stderr.write("Permission denied: packet capture requires root or sudo (CAP_NET_RAW). Enable sudo and retry.\n")
+    sys.exit(1)
+except OSError as e:
+    sys.stderr.write(f"Failed to open capture interface {iface}: {e}\n")
+    sys.exit(1)
 
 sock.setblocking(False)
 out = sys.stdout.buffer
@@ -301,6 +315,8 @@ while running and count < max_pkts:
         continue
     try:
         raw, addr = sock.recvfrom(65535)
+    except BlockingIOError:
+        continue
     except OSError:
         break
     if is_any:
@@ -471,9 +487,10 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 
 func buildRemoteCaptureScript(engine, iface string, containerPID, snaplen, maxPackets, maxDur int, excludeSSH bool, bpf string) string {
 	var sb strings.Builder
-	// Preserve SSH_CONNECTION across sudo by exporting it if available before escalation,
-	// or reading it from /proc/$PPID/environ when running under sudo.
+	// Ensure sbin directories are on PATH (non-interactive SSH often omits /usr/sbin and /sbin)
+	// and preserve SSH_CONNECTION across sudo by reading /proc/$PPID/environ when needed.
 	sb.WriteString(`
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 __ssh_conn="${SSH_CONNECTION:-}"
 if [ -z "$__ssh_conn" ] && [ -r "/proc/$PPID/environ" ]; then
   __ssh_conn=$(tr '\0' '\n' < "/proc/$PPID/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p' | head -n 1)
@@ -506,23 +523,25 @@ fi
 		sb.WriteString(fmt.Sprintf("__user_bpf=%s\n", shellQuote(bpf)))
 		sb.WriteString(`
 if [ -n "$__excl" ] && [ -n "$__user_bpf" ]; then
-  __bpf="($__user_bpf) and $__excl"
+  __bpf="(($__user_bpf) and $__excl)"
 elif [ -n "$__user_bpf" ]; then
-  __bpf="$__user_bpf"
+  __bpf="($__user_bpf)"
+elif [ -n "$__excl" ]; then
+  __bpf="($__excl)"
 else
-  __bpf="$__excl"
+  __bpf=""
 fi
 `)
 		sb.WriteString(fmt.Sprintf(`
 if command -v timeout >/dev/null 2>&1; then
   if [ -n "$__bpf" ]; then
-    exec %s%stcpdump -U -n -s %d -c %d -i %s -w - -- "$__bpf"
+    exec %s%stcpdump -U -n -s %d -c %d -i %s -w - "$__bpf"
   else
     exec %s%stcpdump -U -n -s %d -c %d -i %s -w -
   fi
 else
   if [ -n "$__bpf" ]; then
-    exec %stcpdump -U -n -s %d -c %d -i %s -w - -- "$__bpf"
+    exec %stcpdump -U -n -s %d -c %d -i %s -w - "$__bpf"
   else
     exec %stcpdump -U -n -s %d -c %d -i %s -w -
   fi
@@ -562,7 +581,7 @@ fi
 		}
 		sb.WriteString(fmt.Sprintf(`
 __py_b64=%s
-exec %spython3 -u -c "import base64,sys; exec(compile(base64.b64decode(sys.argv[1]), '<webops-cap>', 'exec'))" "$__py_b64" %s %d %d %d %s %s
+exec %spython3 -u -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<webops-cap>', 'exec'))" "$__py_b64" %s %d %d %d %s %s
 `, shellQuote(b64), nsPrefix, shellQuote(iface), snaplen, maxPackets, maxDur, shellQuote(exFlag), shellQuote(bpf)))
 	}
 	return sb.String()
