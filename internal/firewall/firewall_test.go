@@ -579,3 +579,63 @@ func TestResolveUseSudoAndNonRootWarning(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinNetworkOverviewParsers(t *testing.T) {
+	rawAddr := `FORMAT=DARWIN_IFCONFIG
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+	inet6 ::1 prefixlen 128
+anpi0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether b6:bc:35:45:9f:45
+	status: inactive
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	ether aa:bb:cc:dd:ee:ff
+	inet 192.168.110.247 netmask 0xffffff00 broadcast 192.168.110.255
+	inet6 fe80::1234%en0 prefixlen 64 scopeid 0xe
+	status: active
+`
+	rawRoute := `FORMAT=DARWIN_NETSTAT_RN
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.110.1      UGScg                 en0
+192.168.110        link#14            UCS                   en0      !
+`
+	ifaces, routes := ParseInterfacesAndRoutes(rawAddr, rawRoute)
+	if len(ifaces) != 3 {
+		t.Fatalf("expected 3 darwin interfaces, got %d: %+v", len(ifaces), ifaces)
+	}
+	// en0 and lo0 have IPv4+IPv6+UP so they sort before inactive anpi0
+	var en0 *model.NetInterfaceInfo
+	for i := range ifaces {
+		if ifaces[i].Name == "en0" {
+			en0 = &ifaces[i]
+		}
+	}
+	if en0 == nil || en0.State != "UP" || en0.MAC != "aa:bb:cc:dd:ee:ff" || len(en0.IPv4) != 1 || en0.IPv4[0] != "192.168.110.247/24" || len(en0.IPv6) != 1 || en0.IPv6[0] != "fe80::1234/64" {
+		t.Fatalf("unexpected darwin en0 parse: %+v", en0)
+	}
+	if len(routes) != 2 || routes[0].Destination != "default" || routes[0].Gateway != "192.168.110.1" || routes[0].Device != "en0" {
+		t.Fatalf("unexpected darwin routes: %+v", routes)
+	}
+
+	rawListen := `FORMAT=DARWIN_NETSTAT_V
+Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs
+tcp4       0      0  *.8080                 *.*                    LISTEN                 0            0  131072  131072          webops:9912   00100 00000000 0000000000010000 00000000 00000000      1      0 000000
+tcp4       0      0  192.168.110.247.54049  106.38.140.161.80      ESTABLISHED          502          577  131584  131768     verge-mihomo:1408   00182 00000008 00000000000279b9 00000080 04000900      2      0 000000
+udp46      0      0  *.5353                 *.*                                           0            0  786896    9216 Google Chrome He:1775   00100 00000204 000000000000988a 00000000 00000800      1      0 000000
+`
+	rawEstab := `FORMAT=DARWIN_NETSTAT_V
+tcp4       0      0  192.168.110.247.54049  106.38.140.161.80      ESTABLISHED          502          577  131584  131768     verge-mihomo:1408   00182 00000008 00000000000279b9 00000080 04000900      2      0 000000
+tcp4       0      0  192.168.110.247.54050  106.38.140.161.443     ESTABLISHED          100          200  131584  131768     verge-mihomo:1408   00182 00000008 00000000000279ba 00000080 04000900      2      0 000000
+`
+	ports, peers := ParseListeningAndPeers(rawListen, rawEstab)
+	if len(ports) != 2 || ports[0].Port != 5353 || ports[0].Process != "Google Chrome He" || ports[1].Port != 8080 || ports[1].Process != "webops" || ports[1].PID != 9912 {
+		t.Fatalf("unexpected darwin listening ports: %+v", ports)
+	}
+	if len(peers) != 1 || peers[0].RemoteIP != "106.38.140.161" || peers[0].Count != 2 {
+		t.Fatalf("unexpected darwin active peers: %+v", peers)
+	}
+}

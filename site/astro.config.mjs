@@ -25,7 +25,7 @@ export default defineConfig({
         {
           label: '使用指南',
           translations: { en: 'User guides' },
-          items: ['guide/terminal', 'guide/ai-ops', 'guide/files', 'guide/monitoring', 'guide/network', 'guide/middleware'],
+          items: ['guide/terminal', 'guide/ai-ops', 'guide/files', 'guide/monitoring', 'guide/network', 'guide/netdebug', 'guide/middleware'],
         },
       ],
     }),

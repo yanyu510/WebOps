@@ -82,12 +82,16 @@ func (m *Manager) RunPathDiag(ctx context.Context, host *model.Host, req PathDia
 		script = fmt.Sprintf(`
 if command -v ping >/dev/null 2>&1; then
   echo "ENGINE=ping"
-  ping -c %d -W 2 %s %s 2>&1
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    ping -c %d -W 2000 %s %s 2>&1
+  else
+    ping -c %d -W 2 %s %s 2>&1
+  fi
 else
   echo "ERROR: ping not found" >&2
   exit 127
 fi
-`, count, numFlag, shellQuote(target))
+`, count, numFlag, shellQuote(target), count, numFlag, shellQuote(target))
 
 	case "mtr":
 		script = fmt.Sprintf(`
@@ -129,29 +133,37 @@ fi
 			maxHops, numFlag, shellQuote(target))
 
 	case "mtu":
-		// Binary search Path MTU using DF bit (ping -M do -s <payload>); payload + 28 = IPv4 MTU
+		// Binary search Path MTU using DF bit (Linux: ping -M do, macOS: ping -D -W 2000); payload + 28 = IPv4 MTU
 		script = fmt.Sprintf(`
 if command -v ping >/dev/null 2>&1; then
   echo "ENGINE=ping_df"
+  __is_mac=0
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then __is_mac=1; fi
+  probe_df() {
+    if [ "$__is_mac" = "1" ]; then
+      ping -c 1 -W 1500 -D -s "$1" %s >/dev/null 2>&1
+    else
+      ping -c 1 -W 2 -M do -s "$1" %s >/dev/null 2>&1
+    fi
+  }
   lo=548
   hi=1472
   best=0
-  if ! ping -c 1 -W 2 -M do -s "$lo" %s >/dev/null 2>&1; then
+  if ! probe_df "$lo"; then
     echo "MTU_RESULT=0"
-    ping -c 2 -W 2 %s 2>&1 || true
+    ping -c 2 %s 2>&1 || true
     exit 0
   fi
   best=$lo
-  # Also check jumbo if 1472 succeeds
-  if ping -c 1 -W 2 -M do -s 1472 %s >/dev/null 2>&1; then
+  if probe_df 1472; then
     best=1472
-    if ping -c 1 -W 2 -M do -s 8972 %s >/dev/null 2>&1; then
+    if probe_df 8972; then
       best=8972
     fi
   else
     while [ $((hi - lo)) -gt 4 ]; do
       mid=$(( (lo + hi) / 2 ))
-      if ping -c 1 -W 1 -M do -s "$mid" %s >/dev/null 2>&1; then
+      if probe_df "$mid"; then
         best=$mid
         lo=$mid
         echo "PROBE payload=${mid} (MTU=$((mid+28))): OK"
@@ -169,7 +181,7 @@ else
   echo "ERROR: ping not found for Path MTU discovery" >&2
   exit 127
 fi
-`, shellQuote(target), shellQuote(target), shellQuote(target), shellQuote(target), shellQuote(target), shellQuote(target))
+`, shellQuote(target), shellQuote(target), shellQuote(target), shellQuote(target))
 
 	default:
 		return nil, fmt.Errorf("unsupported mode: %s (expected ping, mtr, traceroute, mtu)", mode)
@@ -333,9 +345,37 @@ func parseTraceroute(raw string) []MTRHop {
 	return hops
 }
 
-// ---- 2. Linux Kernel Netstack & Drop Inspector (100% /proc zero-dependency!) ----
+// ---- 2. Kernel Netstack & Drop Inspector (Linux /proc + macOS netstat/sysctl zero-dependency!) ----
 
 const kernelNetstackScript = `
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  echo "===OS==="
+  echo "darwin"
+  echo "===DARWIN_IFACES==="
+  netstat -ibn 2>/dev/null || true
+  echo "===DARWIN_TCP_STATS==="
+  netstat -s -p tcp 2>/dev/null || true
+  echo "===DARWIN_UDP_STATS==="
+  netstat -s -p udp 2>/dev/null || true
+  echo "===SYSCTL==="
+  for k in \
+    kern.ipc.somaxconn \
+    net.inet.ip.forwarding \
+    net.inet.ip.portrange.first \
+    net.inet.ip.portrange.last \
+    net.inet.tcp.msl \
+    net.inet.tcp.delayed_ack \
+    net.inet.tcp.sendspace \
+    net.inet.tcp.recvspace \
+    kern.maxfiles; do
+    v=$(sysctl -n "$k" 2>/dev/null || true)
+    if [ -n "$v" ]; then
+      printf '%s=%s\n' "$k" "$v"
+    fi
+  done
+  exit 0
+fi
 echo "===PROC_DEV==="
 cat /proc/net/dev 2>/dev/null || true
 echo "===PROC_SNMP==="
@@ -370,6 +410,10 @@ func (m *Manager) InspectKernelNetstack(ctx context.Context, host *model.Host, l
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, kernelNetstackScript, useSudo)
+	if (err != nil || strings.TrimSpace(stdout) == "") && useSudo {
+		// Linux /proc/net/* and macOS netstat/sysctl do not require root; gracefully fall back when sudo fails
+		stdout, stderr, _, err = m.sshMgr.ExecOutputWithSudo(pctx, host, kernelNetstackScript, false)
+	}
 	if err != nil && strings.TrimSpace(stdout) == "" {
 		return nil, fmt.Errorf("inspect kernel netstack failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
@@ -380,7 +424,7 @@ func (m *Manager) InspectKernelNetstack(ctx context.Context, host *model.Host, l
 	return res, nil
 }
 
-// ParseKernelNetstack parses /proc/net/dev, /proc/net/snmp, /proc/net/netstat, conntrack, and sysctl values.
+// ParseKernelNetstack parses Linux (/proc/net/*, conntrack, sysctl) or macOS (netstat -ibn/-s, sysctl).
 func ParseKernelNetstack(raw string, lang string) *KernelNetstackResult {
 	sec := splitDebugSections(raw)
 	res := &KernelNetstackResult{
@@ -390,6 +434,12 @@ func ParseKernelNetstack(raw string, lang string) *KernelNetstackResult {
 		UDPStats:   make(map[string]int64),
 		Sysctl:     parseKVLines(sec["SYSCTL"]),
 		Alerts:     []KernelMetricAlert{},
+	}
+
+	if strings.EqualFold(strings.TrimSpace(sec["OS"]), "darwin") {
+		res.Engine = "darwin_netstat+sysctl"
+		parseDarwinKernelNetstack(sec, res, lang)
+		return res
 	}
 
 	// Parse /proc/net/dev
@@ -530,6 +580,140 @@ func ParseKernelNetstack(raw string, lang string) *KernelNetstackResult {
 		})
 	}
 	return res
+}
+
+func parseDarwinKernelNetstack(sec map[string]string, res *KernelNetstackResult, lang string) {
+	// 1. Parse `netstat -ibn` (<Link#N> rows give exact per-interface L2 byte/packet/error counters)
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(sec["DARWIN_IFACES"], "\n") {
+		f := strings.Fields(ln)
+		if len(f) < 10 || !strings.HasPrefix(f[2], "<Link#") {
+			continue
+		}
+		name := strings.TrimSuffix(f[0], "*")
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		n := len(f)
+		// Trailing columns: Ipkts(n-7), Ierrs(n-6), Ibytes(n-5), Opkts(n-4), Oerrs(n-3), Obytes(n-2), Coll(n-1)
+		rxP, _ := strconv.ParseUint(f[n-7], 10, 64)
+		rxE, _ := strconv.ParseUint(f[n-6], 10, 64)
+		rxB, _ := strconv.ParseUint(f[n-5], 10, 64)
+		txP, _ := strconv.ParseUint(f[n-4], 10, 64)
+		txE, _ := strconv.ParseUint(f[n-3], 10, 64)
+		txB, _ := strconv.ParseUint(f[n-2], 10, 64)
+		res.Interfaces = append(res.Interfaces, KernelInterfaceCounter{
+			Name:      name,
+			RxBytes:   rxB,
+			RxPackets: rxP,
+			RxErrs:    rxE,
+			TxBytes:   txB,
+			TxPackets: txP,
+			TxErrs:    txE,
+		})
+		if rxE > 0 || txE > 0 {
+			res.Alerts = append(res.Alerts, KernelMetricAlert{
+				Severity: "warn",
+				Category: "NIC",
+				Metric:   name + " errors",
+				Value:    fmt.Sprintf("RX:%d TX:%d", rxE, txE),
+				Message:  i18n.L(lang, "网卡存在收发错误计数，请检查网线/Wi-Fi 链路或驱动状态", "NIC has RX/TX error counters; check physical link or driver"),
+			})
+		}
+	}
+
+	// 2. Parse `netstat -s -p tcp`
+	for _, ln := range strings.Split(sec["DARWIN_TCP_STATS"], "\n") {
+		trim := strings.TrimSpace(ln)
+		f := strings.Fields(trim)
+		if len(f) < 2 {
+			continue
+		}
+		val, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		low := strings.ToLower(trim)
+		switch {
+		case strings.HasSuffix(low, "packets sent") || strings.HasSuffix(low, "packet sent"):
+			res.TCPStats["OutSegs"] = val
+		case strings.HasSuffix(low, "packets received") || strings.HasSuffix(low, "packet received"):
+			res.TCPStats["InSegs"] = val
+		case strings.Contains(low, "retransmitted"):
+			res.TCPStats["RetransSegs"] += val
+		case strings.Contains(low, "listen queue overflows"):
+			res.TCPStats["ListenOverflows"] = val
+		case strings.Contains(low, "dropped due to low memory"):
+			res.TCPStats["ListenDrops"] += val
+		case strings.Contains(low, "bad checksum"):
+			res.TCPStats["InCsumErrors"] += val
+		case strings.Contains(low, "connection requests"):
+			res.TCPStats["ActiveOpens"] = val
+		case strings.Contains(low, "connection accepts"):
+			res.TCPStats["PassiveOpens"] = val
+		case strings.Contains(low, "connections established"):
+			res.TCPStats["CurrEstab"] = val
+		}
+	}
+
+	// 3. Parse `netstat -s -p udp`
+	for _, ln := range strings.Split(sec["DARWIN_UDP_STATS"], "\n") {
+		trim := strings.TrimSpace(ln)
+		f := strings.Fields(trim)
+		if len(f) < 2 {
+			continue
+		}
+		val, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		low := strings.ToLower(trim)
+		switch {
+		case strings.HasSuffix(low, "datagrams received"):
+			res.UDPStats["InDatagrams"] = val
+		case strings.HasSuffix(low, "datagrams output"):
+			res.UDPStats["OutDatagrams"] = val
+		case strings.Contains(low, "dropped due to no socket"):
+			res.UDPStats["NoPorts"] = val
+		case strings.Contains(low, "dropped due to full socket buffers"):
+			res.UDPStats["RcvbufErrors"] = val
+		case strings.Contains(low, "with bad checksum"):
+			res.UDPStats["InErrors"] += val
+		}
+	}
+
+	// 4. Evaluate macOS kernel alerts
+	if ov := res.TCPStats["ListenOverflows"]; ov > 0 {
+		res.Alerts = append(res.Alerts, KernelMetricAlert{
+			Severity: "danger",
+			Category: "TCP",
+			Metric:   "ListenOverflows",
+			Value:    strconv.FormatInt(ov, 10),
+			Message:  i18n.L(lang, "检测到监听队列溢出，建议调大 kern.ipc.somaxconn 与应用 backlog", "TCP listen queue overflows detected; increase kern.ipc.somaxconn and app backlog"),
+		})
+	}
+	if re, outSeg := res.TCPStats["RetransSegs"], res.TCPStats["OutSegs"]; outSeg > 1000 && re > 0 {
+		pct := float64(re) * 100.0 / float64(outSeg)
+		if pct >= 2.0 {
+			res.Alerts = append(res.Alerts, KernelMetricAlert{
+				Severity: "warn",
+				Category: "TCP",
+				Metric:   "RetransRate",
+				Value:    fmt.Sprintf("%.2f%% (%d/%d)", pct, re, outSeg),
+				Message:  i18n.L(lang, "主机累计 TCP 重传率偏高，建议结合 MTR 和抓包排查链路丢包", "Cumulative TCP retransmission rate is elevated; verify link quality with MTR/capture"),
+			})
+		}
+	}
+	if uErr := res.UDPStats["RcvbufErrors"]; uErr > 0 {
+		res.Alerts = append(res.Alerts, KernelMetricAlert{
+			Severity: "warn",
+			Category: "UDP",
+			Metric:   "RcvbufErrors",
+			Value:    strconv.FormatInt(uErr, 10),
+			Message:  i18n.L(lang, "UDP 接收缓冲区溢出丢包，建议调大 net.inet.udp.recvspace", "UDP receive buffer overflows detected; consider increasing net.inet.udp.recvspace"),
+		})
+	}
 }
 
 // ---- 3. Node-to-Node Bandwidth Test (embedded Go TCP helper -> iperf3 fallback) ----

@@ -20,24 +20,25 @@ type toolSpec struct {
 	PkgApk   string
 	PkgZyp   string
 	PkgPac   string
+	PkgBrew  string
 }
 
 var trackedTools = []toolSpec{
-	{Name: "tcpdump", Category: "capture", PkgApt: "tcpdump", PkgDnf: "tcpdump", PkgApk: "tcpdump", PkgZyp: "tcpdump", PkgPac: "tcpdump"},
-	{Name: "dumpcap", Category: "capture", PkgApt: "wireshark-common", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli"},
-	{Name: "tshark", Category: "capture", PkgApt: "tshark", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli"},
-	{Name: "nsenter", Category: "capture", PkgApt: "util-linux", PkgDnf: "util-linux", PkgApk: "util-linux", PkgZyp: "util-linux", PkgPac: "util-linux"},
-	{Name: "ss", Category: "socket", PkgApt: "iproute2", PkgDnf: "iproute", PkgApk: "iproute2", PkgZyp: "iproute2", PkgPac: "iproute2"},
-	{Name: "netstat", Category: "socket", PkgApt: "net-tools", PkgDnf: "net-tools", PkgApk: "net-tools", PkgZyp: "net-tools", PkgPac: "net-tools"},
-	{Name: "curl", Category: "protocol", PkgApt: "curl", PkgDnf: "curl", PkgApk: "curl", PkgZyp: "curl", PkgPac: "curl"},
-	{Name: "openssl", Category: "protocol", PkgApt: "openssl", PkgDnf: "openssl", PkgApk: "openssl", PkgZyp: "openssl", PkgPac: "openssl"},
-	{Name: "dig", Category: "protocol", PkgApt: "dnsutils", PkgDnf: "bind-utils", PkgApk: "bind-tools", PkgZyp: "bind-utils", PkgPac: "bind"},
-	{Name: "mtr", Category: "diag", PkgApt: "mtr-tiny", PkgDnf: "mtr", PkgApk: "mtr", PkgZyp: "mtr", PkgPac: "mtr"},
-	{Name: "traceroute", Category: "diag", PkgApt: "traceroute", PkgDnf: "traceroute", PkgApk: "traceroute", PkgZyp: "traceroute", PkgPac: "traceroute"},
-	{Name: "ping", Category: "diag", PkgApt: "iputils-ping", PkgDnf: "iputils", PkgApk: "iputils", PkgZyp: "iputils", PkgPac: "iputils"},
-	{Name: "ethtool", Category: "diag", PkgApt: "ethtool", PkgDnf: "ethtool", PkgApk: "ethtool", PkgZyp: "ethtool", PkgPac: "ethtool"},
-	{Name: "conntrack", Category: "diag", PkgApt: "conntrack", PkgDnf: "conntrack-tools", PkgApk: "conntrack-tools", PkgZyp: "conntrack-tools", PkgPac: "conntrack-tools"},
-	{Name: "iperf3", Category: "speed", PkgApt: "iperf3", PkgDnf: "iperf3", PkgApk: "iperf3", PkgZyp: "iperf3", PkgPac: "iperf3"},
+	{Name: "tcpdump", Category: "capture", PkgApt: "tcpdump", PkgDnf: "tcpdump", PkgApk: "tcpdump", PkgZyp: "tcpdump", PkgPac: "tcpdump", PkgBrew: "tcpdump"},
+	{Name: "dumpcap", Category: "capture", PkgApt: "wireshark-common", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli", PkgBrew: "wireshark"},
+	{Name: "tshark", Category: "capture", PkgApt: "tshark", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli", PkgBrew: "wireshark"},
+	{Name: "nsenter", Category: "capture", PkgApt: "util-linux", PkgDnf: "util-linux", PkgApk: "util-linux", PkgZyp: "util-linux", PkgPac: "util-linux", PkgBrew: ""},
+	{Name: "ss", Category: "socket", PkgApt: "iproute2", PkgDnf: "iproute", PkgApk: "iproute2", PkgZyp: "iproute2", PkgPac: "iproute2", PkgBrew: ""},
+	{Name: "netstat", Category: "socket", PkgApt: "net-tools", PkgDnf: "net-tools", PkgApk: "net-tools", PkgZyp: "net-tools", PkgPac: "net-tools", PkgBrew: ""},
+	{Name: "curl", Category: "protocol", PkgApt: "curl", PkgDnf: "curl", PkgApk: "curl", PkgZyp: "curl", PkgPac: "curl", PkgBrew: "curl"},
+	{Name: "openssl", Category: "protocol", PkgApt: "openssl", PkgDnf: "openssl", PkgApk: "openssl", PkgZyp: "openssl", PkgPac: "openssl", PkgBrew: "openssl@3"},
+	{Name: "dig", Category: "protocol", PkgApt: "dnsutils", PkgDnf: "bind-utils", PkgApk: "bind-tools", PkgZyp: "bind-utils", PkgPac: "bind", PkgBrew: "bind"},
+	{Name: "mtr", Category: "diag", PkgApt: "mtr-tiny", PkgDnf: "mtr", PkgApk: "mtr", PkgZyp: "mtr", PkgPac: "mtr", PkgBrew: "mtr"},
+	{Name: "traceroute", Category: "diag", PkgApt: "traceroute", PkgDnf: "traceroute", PkgApk: "traceroute", PkgZyp: "traceroute", PkgPac: "traceroute", PkgBrew: ""},
+	{Name: "ping", Category: "diag", PkgApt: "iputils-ping", PkgDnf: "iputils", PkgApk: "iputils", PkgZyp: "iputils", PkgPac: "iputils", PkgBrew: ""},
+	{Name: "ethtool", Category: "diag", PkgApt: "ethtool", PkgDnf: "ethtool", PkgApk: "ethtool", PkgZyp: "ethtool", PkgPac: "ethtool", PkgBrew: ""},
+	{Name: "conntrack", Category: "diag", PkgApt: "conntrack", PkgDnf: "conntrack-tools", PkgApk: "conntrack-tools", PkgZyp: "conntrack-tools", PkgPac: "conntrack-tools", PkgBrew: ""},
+	{Name: "iperf3", Category: "speed", PkgApt: "iperf3", PkgDnf: "iperf3", PkgApk: "iperf3", PkgZyp: "iperf3", PkgPac: "iperf3", PkgBrew: "iperf3"},
 }
 
 func (s toolSpec) pkgFor(pm string) string {
@@ -52,13 +53,15 @@ func (s toolSpec) pkgFor(pm string) string {
 		return s.PkgZyp
 	case "pacman":
 		return s.PkgPac
+	case "brew":
+		return s.PkgBrew
 	default:
 		return s.PkgApt
 	}
 }
 
 const toolsProbeScript = `
-export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+export PATH="$PATH:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
 echo "===META==="
 echo "OS=$(uname -s 2>/dev/null || echo linux)"
 echo "ARCH=$(uname -m 2>/dev/null || true)"
@@ -71,7 +74,7 @@ else
   echo "CAN_SUDO=0"
 fi
 PM=""
-for p in apt-get dnf yum apk zypper pacman; do
+for p in apt-get dnf yum apk zypper pacman brew; do
   if command -v "$p" >/dev/null 2>&1; then
     case "$p" in
       apt-get) PM="apt" ;;
@@ -93,6 +96,8 @@ if [ -d /sys/class/net ]; then
   ls -1 /sys/class/net 2>/dev/null
 elif command -v ip >/dev/null 2>&1; then
   ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d@ -f1
+elif command -v ifconfig >/dev/null 2>&1; then
+  ifconfig -l 2>/dev/null | tr ' ' '\n'
 fi
 
 echo "===CONTAINERS==="
@@ -166,7 +171,7 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 	}
 
 	// Determine effective capture engine tier:
-	// tcpdump -> dumpcap -> tshark -> embedded pure-Go AF_PACKET helper
+	// tcpdump -> dumpcap -> tshark -> embedded pure-Go AF_PACKET (Linux) / BSD BPF (macOS) helper
 	engine := "none"
 	var note string
 	switch {
@@ -179,6 +184,9 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 	case toolPaths["tshark"] != "":
 		engine = "tshark"
 		note = i18n.L(lang, "未检测到 tcpdump，自动切换为 tshark 引擎抓包", "tcpdump not found; falling back to tshark engine")
+	case goHelperAvail && hostOS == "darwin":
+		engine = "go_bpf"
+		note = i18n.L(lang, "未安装 tcpdump，自动启用内嵌纯 Go macOS BSD BPF (/dev/bpf) 抓包引擎（零宿主机工具依赖，兼容 Wireshark .pcap）", "tcpdump not installed; auto-using embedded pure-Go macOS BSD BPF (/dev/bpf) capture (zero host-tool dependency, Wireshark .pcap compatible)")
 	case goHelperAvail:
 		engine = "go_af_packet"
 		note = i18n.L(lang, "未安装 tcpdump，自动启用内嵌纯 Go AF_PACKET 内核抓包引擎（零宿主机工具依赖，支持免 nsenter 容器抓包，兼容 Wireshark .pcap）", "tcpdump not installed; auto-using embedded pure-Go AF_PACKET raw socket capture (zero host-tool dependency, native container netns, Wireshark .pcap compatible)")
@@ -227,6 +235,7 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 	return &HostToolsReport{
 		HostID:            host.ID,
 		HostName:          host.Name,
+		OS:                hostOS,
 		Arch:              hostArch,
 		GoHelperAvailable: goHelperAvail,
 		PackageManager:    pm,
@@ -253,7 +262,7 @@ func (m *Manager) InstallTools(ctx context.Context, host *model.Host, tools []st
 	}
 	pm := report.PackageManager
 	if pm == "" {
-		return "", fmt.Errorf("%s", i18n.L(lang, "未检测到受支持的包管理器（apt/dnf/yum/apk/zypper/pacman）", "No supported package manager detected (apt/dnf/yum/apk/zypper/pacman)"))
+		return "", fmt.Errorf("%s", i18n.L(lang, "未检测到受支持的包管理器（apt/dnf/yum/apk/zypper/pacman/brew）", "No supported package manager detected (apt/dnf/yum/apk/zypper/pacman/brew)"))
 	}
 
 	specMap := make(map[string]toolSpec, len(trackedTools))
@@ -298,6 +307,10 @@ func (m *Manager) InstallTools(ctx context.Context, host *model.Host, tools []st
 		cmd = fmt.Sprintf("zypper --non-interactive install %s", pkgArgs)
 	case "pacman":
 		cmd = fmt.Sprintf("pacman -Sy --noconfirm --needed %s", pkgArgs)
+	case "brew":
+		// Homebrew refuses to run as root on macOS
+		useSudo = false
+		cmd = fmt.Sprintf(`export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; HOMEBREW_NO_AUTO_UPDATE=1 brew install %s`, pkgArgs)
 	default:
 		return "", fmt.Errorf("unsupported package manager: %s", pm)
 	}

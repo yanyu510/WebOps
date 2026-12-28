@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowRight,
@@ -34,6 +35,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { HostMultiSelect } from '../components/HostMultiSelect';
+import { DockerConntrackPanel } from '../components/network/DockerConntrackPanel';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
 import { confirmDialog, toast as globalToast } from '../stores/feedbackStore';
@@ -48,7 +50,7 @@ import type {
 } from '../types';
 import { formatBytes, formatTime } from '../utils/format';
 
-type MainTab = 'overview' | 'rules' | 'docker' | 'versions' | 'diagnostics';
+type MainTab = 'overview' | 'rules' | 'docker' | 'conntrack' | 'versions' | 'diagnostics';
 type RulesSubTab = 'firewalld' | 'nftables' | 'iptables' | 'raw';
 
 const NETWORK_SUDO_STORAGE_KEY = 'webops_network_use_sudo_by_host';
@@ -105,6 +107,8 @@ export const NetworkPage: React.FC = () => {
   const [selectedHostId, setSelectedHostId] = useState<string>('');
   const [tab, setTab] = useState<MainTab>('overview');
   const [rulesSubTab, setRulesSubTab] = useState<RulesSubTab>('firewalld');
+  const [conntrackZombieCount, setConntrackZombieCount] = useState(0);
+  const [conntrackInitialFilter, setConntrackInitialFilter] = useState('');
 
   const [overview, setOverview] = useState<NetworkOverview | null>(null);
   const [versions, setVersions] = useState<FirewallSnapshot[]>([]);
@@ -312,6 +316,7 @@ export const NetworkPage: React.FC = () => {
     if (selectedHostId) {
       setDiffResult(null);
       setSimResult(null);
+      setConntrackZombieCount(0);
     }
   }, [selectedHostId]);
 
@@ -921,6 +926,13 @@ export const NetworkPage: React.FC = () => {
                 label: L('Docker', 'Docker'),
                 badge: fw?.dockerPorts?.length ? `${fw.dockerPorts.length}` : undefined,
                 badgeTone: 'sky',
+              },
+              {
+                id: 'conntrack',
+                icon: Activity,
+                label: L('Conntrack 链路', 'Conntrack'),
+                badge: conntrackZombieCount > 0 ? `${conntrackZombieCount}` : undefined,
+                badgeTone: 'rose',
               },
               {
                 id: 'versions',
@@ -2627,28 +2639,38 @@ export const NetworkPage: React.FC = () => {
                       </p>
                     </div>
                   </div>
-                  {canEdit && (
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <button
-                      disabled={busy}
-                      onClick={() =>
-                        void applyFirewall(
-                          { plane: 'docker_user', action: 'install_docker_persist' },
-                          L('已安装 DOCKER-USER 开机持久化 systemd 服务', 'Installed DOCKER-USER systemd persistence unit'),
-                          false
-                        )
-                      }
-                      className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                        fw.dockerPersistUnit
-                          ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                          : 'bg-blue-600 text-white hover:bg-blue-500'
-                      }`}
+                      type="button"
+                      onClick={() => setTab('conntrack')}
+                      className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
                     >
-                      <Save className="h-3.5 w-3.5" />
-                      {fw.dockerPersistUnit
-                        ? L('已启用重启自动恢复 (更新保存)', 'Boot Persistence ON (Update)')
-                        : L('启用重启自动持久化 (systemd)', 'Enable Boot Persistence (systemd)')}
+                      <Activity className="h-3.5 w-3.5" />
+                      {L('排查 Conntrack 链路', 'Inspect Conntrack')}
                     </button>
-                  )}
+                    {canEdit && (
+                      <button
+                        disabled={busy}
+                        onClick={() =>
+                          void applyFirewall(
+                            { plane: 'docker_user', action: 'install_docker_persist' },
+                            L('已安装 DOCKER-USER 开机持久化 systemd 服务', 'Installed DOCKER-USER systemd persistence unit'),
+                            false
+                          )
+                        }
+                        className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                          fw.dockerPersistUnit
+                            ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : 'bg-blue-600 text-white hover:bg-blue-500'
+                        }`}
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {fw.dockerPersistUnit
+                          ? L('已启用重启自动恢复 (更新保存)', 'Boot Persistence ON (Update)')
+                          : L('启用重启自动持久化 (systemd)', 'Enable Boot Persistence (systemd)')}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* One-Click Restrict Panel */}
@@ -2777,9 +2799,19 @@ export const NetworkPage: React.FC = () => {
                               )}
                             </td>
                             <td className="px-4 py-2.5 text-right">
-                              {canEdit && (
-                                <div className="flex flex-wrap justify-end gap-1.5">
-                                  {ctr.ports.map((p, idx) => (
+                              <div className="flex flex-wrap justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConntrackInitialFilter(ctr.containerName);
+                                    setTab('conntrack');
+                                  }}
+                                  className="rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+                                >
+                                  {L('查 Conntrack', 'Conntrack')}
+                                </button>
+                                {canEdit &&
+                                  ctr.ports.map((p, idx) => (
                                     <button
                                       key={`${p.hostPort}-${p.containerPort}-${p.protocol}-${idx}`}
                                       onClick={() =>
@@ -2797,8 +2829,7 @@ export const NetworkPage: React.FC = () => {
                                         : L(`限制 :${p.hostPort}/${p.protocol}`, `Restrict :${p.hostPort}/${p.protocol}`)}
                                     </button>
                                   ))}
-                                </div>
-                              )}
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -2974,7 +3005,19 @@ export const NetworkPage: React.FC = () => {
               </div>
             )}
 
-            {/* TAB 4: RULE VERSIONING, DIFF & SWITCH */}
+            {/* TAB 4: DOCKER CONNTRACK LINK TRACER & ZOMBIE CLEANUP */}
+            {tab === 'conntrack' && selectedHostId && (
+              <DockerConntrackPanel
+                hostId={selectedHostId}
+                useSudo={useSudo}
+                canEdit={canEdit}
+                initialFilter={conntrackInitialFilter}
+                onConsumeInitialFilter={() => setConntrackInitialFilter('')}
+                onZombieCountChange={setConntrackZombieCount}
+              />
+            )}
+
+            {/* TAB 5: RULE VERSIONING, DIFF & SWITCH */}
             {tab === 'versions' && (
               <div className="space-y-4">
                 {canEdit && (

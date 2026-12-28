@@ -112,3 +112,70 @@ func TestSIPDigestAuthAndUDPExchange(t *testing.T) {
 	}
 	<-done
 }
+
+func TestProtoServersUnitLogic(t *testing.T) {
+	// 1. SIP Server: GB28181 ServerID auto-realm + 401 Digest challenge -> valid 200 OK -> wrong password 403 Forbidden -> OPTIONS 200 OK with Contact
+	rt := newSIPServerRuntime(sipServerCfg{
+		Transport:    "udp",
+		ServerID:     "34020000002000000001",
+		ServerHeader: "WebOps-SIP-Test/1.0",
+		RequireAuth:  true,
+		Username:     "34020000001320000001",
+		Password:     "secret123",
+		ResponseCode: 200,
+	})
+	if rt.cfg.Realm != "3402000000" {
+		t.Fatalf("expected auto-derived 10-digit GB28181 realm 3402000000, got %q", rt.cfg.Realm)
+	}
+	reqURI := "sip:34020000002000000001@127.0.0.1:5060"
+	cfg := &sipProbeCfg{FromUser: "34020000001320000001", ToUser: "34020000002000000001", Expires: 3600}
+
+	reg1 := buildSIPRequest(cfg, "udp", "REGISTER", reqURI, "3402000000", "127.0.0.1", "5060", "cid-1", "t1", 1, "", "")
+	resp1, ev1 := rt.handleIncoming(reg1, "10.0.0.5:5060", "udp")
+	if ev1.StatusCode != 401 || ev1.AuthStatus != "challenged" || !strings.Contains(resp1, "WWW-Authenticate: Digest") {
+		t.Fatalf("expected 401 challenge, got ev=%+v resp=%s", ev1, resp1)
+	}
+	p1 := parseSIPResponse(resp1)
+	goodAuth := buildSIPDigestHeader(p1.headerCI("WWW-Authenticate"), "34020000001320000001", "secret123", "REGISTER", reqURI)
+	reg2 := buildSIPRequest(cfg, "udp", "REGISTER", reqURI, "3402000000", "127.0.0.1", "5060", "cid-1", "t1", 2, "Authorization", goodAuth)
+	resp2, ev2 := rt.handleIncoming(reg2, "10.0.0.5:5060", "udp")
+	if ev2.StatusCode != 200 || ev2.AuthStatus != "authenticated" || !strings.Contains(resp2, "Server: WebOps-SIP-Test/1.0") {
+		t.Fatalf("expected 200 OK authenticated, got ev=%+v resp=%s", ev2, resp2)
+	}
+	badAuth := buildSIPDigestHeader(p1.headerCI("WWW-Authenticate"), "34020000001320000001", "wrongpw", "REGISTER", reqURI)
+	reg3 := buildSIPRequest(cfg, "udp", "REGISTER", reqURI, "3402000000", "127.0.0.1", "5060", "cid-1", "t1", 3, "Authorization", badAuth)
+	_, ev3 := rt.handleIncoming(reg3, "10.0.0.5:5060", "udp")
+	if ev3.StatusCode != 403 || ev3.AuthStatus != "failed" {
+		t.Fatalf("expected 403 failed auth, got ev=%+v", ev3)
+	}
+
+	optReq := buildSIPRequest(cfg, "udp", "OPTIONS", reqURI, "3402000000", "127.0.0.1", "5060", "cid-2", "t2", 1, "", "")
+	optResp, optEv := rt.handleIncoming(optReq, "10.0.0.5:5060", "udp")
+	if optEv.StatusCode != 200 || !strings.Contains(optResp, "Allow: INVITE") || !strings.Contains(optResp, "Contact: <sip:34020000002000000001@0.0.0.0:5060>") {
+		t.Fatalf("expected 200 OK with GB28181 Contact for OPTIONS, got ev=%+v resp=%s", optEv, optResp)
+	}
+
+	// 2. DNS Server wire response builder (A record + NXDOMAIN)
+	qPkt := buildDNSQuery(0x1234, "api.webops.local", 1)
+	respPkt, qname, qtype, rcode, summary, ok := buildDNSServerResponse(qPkt, protoServerCfg{
+		DNSAnswerIP: "10.20.30.40",
+		DNSRCode:    "NOERROR",
+		DNSTTL:      120,
+	})
+	if !ok || qname != "api.webops.local" || qtype != "A" || rcode != "NOERROR" || !strings.Contains(summary, "10.20.30.40") || len(respPkt) <= len(qPkt) {
+		t.Fatalf("unexpected DNS server response: ok=%v qname=%s qtype=%s rcode=%s summary=%s", ok, qname, qtype, rcode, summary)
+	}
+	_, _, _, rcodeNX, _, okNX := buildDNSServerResponse(qPkt, protoServerCfg{DNSRCode: "NXDOMAIN"})
+	if !okNX || rcodeNX != "NXDOMAIN" {
+		t.Fatalf("expected NXDOMAIN, got ok=%v rcode=%s", okNX, rcodeNX)
+	}
+
+	// 3. TLS self-signed cert generation & RFC 6455 WebSocket accept hash
+	cert, err := generateSelfSignedCert("demo.webops.local")
+	if err != nil || len(cert.Certificate) == 0 {
+		t.Fatalf("generateSelfSignedCert failed: %v", err)
+	}
+	if got := computeWSAccept("dGhlIHNhbXBsZSBub25jZQ=="); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("unexpected RFC 6455 WS accept key: %q", got)
+	}
+}

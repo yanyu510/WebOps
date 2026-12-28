@@ -589,6 +589,119 @@ export interface ConnectivityMatrixResult {
   cells: ConnectivityCell[];
 }
 
+export interface DockerConntrackContainer {
+  id: string;
+  name: string;
+  image?: string;
+  network?: string;
+  ips: string[];
+  state?: string;
+}
+
+export interface DockerConntrackNetwork {
+  name: string;
+  driver?: string;
+  subnet: string;
+  gateway?: string;
+}
+
+export interface ConntrackEntry {
+  id: string;
+  ctId?: string;
+  family: 'ipv4' | 'ipv6' | string;
+  protocol: string;
+  protoNum?: number;
+  timeout: number;
+  state?: string;
+  origSrc: string;
+  origDst: string;
+  origSport?: number;
+  origDport?: number;
+  replySrc: string;
+  replyDst: string;
+  replySport?: number;
+  replyDport?: number;
+  icmpType?: number;
+  icmpCode?: number;
+  icmpId?: number;
+  hasIcmp?: boolean;
+  packetsOrig?: number;
+  bytesOrig?: number;
+  packetsReply?: number;
+  bytesReply?: number;
+  flags?: string[];
+  mark?: string;
+  zone?: number;
+  use?: number;
+  rawLine: string;
+  isDocker: boolean;
+  natType: 'NONE' | 'DNAT' | 'SNAT' | 'DNAT+SNAT' | string;
+  containerId?: string;
+  containerName?: string;
+  dockerNetwork?: string;
+  linkSummary?: string;
+  isZombie: boolean;
+  zombieLevel?: 'critical' | 'warn' | string;
+  zombieReasons?: string[];
+  deadIps?: string[];
+}
+
+export interface ConntrackSummary {
+  totalTableCount: number;
+  tableMax: number;
+  returnedCount: number;
+  dockerCount: number;
+  zombieCount: number;
+  deadIpCount: number;
+  unrepliedCount: number;
+  staleTcpCount: number;
+  natCount: number;
+  truncated: boolean;
+}
+
+export interface ConntrackListResult {
+  hostId: string;
+  os: string;
+  source: 'conntrack' | 'netlink_helper' | 'proc_nf_conntrack' | 'unsupported' | 'unavailable' | string;
+  toolAvailable: boolean;
+  dockerRunning: boolean;
+  dockerOnly: boolean;
+  summary: ConntrackSummary;
+  networks: DockerConntrackNetwork[];
+  containers: DockerConntrackContainer[];
+  entries: ConntrackEntry[];
+  warnings: string[];
+  collectedAt: string;
+}
+
+export interface ConntrackTuple {
+  family?: string;
+  protocol: string;
+  origSrc: string;
+  origDst: string;
+  origSport?: number;
+  origDport?: number;
+  replySrc?: string;
+  replyDst?: string;
+  replySport?: number;
+  replyDport?: number;
+  icmpType?: number;
+  icmpCode?: number;
+  icmpId?: number;
+  hasIcmp?: boolean;
+  zone?: number;
+}
+
+export interface ConntrackActionResult {
+  ok: boolean;
+  deleted?: number;
+  updated?: number;
+  failed?: number;
+  command?: string;
+  output?: string;
+  errors?: string[];
+}
+
 // ---------- Middleware & Database Studio ----------
 
 export type MWCategory = 'database' | 'redis' | 'kafka';
@@ -936,13 +1049,14 @@ export interface NetDebugContainerTarget {
 export interface NetDebugToolsReport {
   hostId: string;
   hostName: string;
+  os?: string;
   arch?: string;
   goHelperAvailable?: boolean;
   packageManager: string;
   isRoot: boolean;
   canSudo: boolean;
   sudoError?: string;
-  captureEngine: string; // tcpdump | dumpcap | tshark | go_af_packet | python3_af_packet | none
+  captureEngine: string; // tcpdump | dumpcap | tshark | go_af_packet | go_bpf | none
   captureNote: string;
   interfaces: string[];
   containers: NetDebugContainerTarget[];
@@ -1320,6 +1434,46 @@ export interface NetDebugSavedProbe {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface NetDebugProtoServerMessage {
+  seq: number;
+  timestamp: string;
+  remoteAddr: string;
+  protocol: 'http' | 'tls' | 'dns' | 'sip' | 'raw' | string;
+  transport: string;
+  method?: string;
+  target?: string;
+  summary?: string;
+  statusCode?: number;
+  statusText?: string;
+  authStatus?: 'none' | 'challenged' | 'authenticated' | 'failed' | string;
+  meta?: Record<string, string>;
+  requestRaw?: string;
+  responseRaw?: string;
+  error?: string;
+}
+
+export interface NetDebugProtoServerSession {
+  id: string;
+  hostId: string;
+  hostName: string;
+  protocol: 'http' | 'tls' | 'dns' | 'sip' | 'raw' | string;
+  transport: string;
+  bindAddr: string;
+  port: number;
+  listenAddr: string;
+  engine: string;
+  status: 'running' | 'stopped' | 'completed' | 'error' | string;
+  hits: number;
+  messages: NetDebugProtoServerMessage[];
+  error?: string;
+  startedAt: string;
+  expiresAt: string;
+  serverId?: string;
+  realm?: string;
+  requireAuth?: boolean;
+  responseCode?: number;
 }
 
 

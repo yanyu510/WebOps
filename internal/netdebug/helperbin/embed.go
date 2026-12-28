@@ -37,9 +37,13 @@ func NormalizeArch(unameM string) string {
 	}
 }
 
+func isSupportedOS(goos string) bool {
+	return goos == "linux" || goos == "darwin"
+}
+
 // Available reports whether an embedded static Go helper exists for the given OS and arch.
 func Available(goos, goarch string) bool {
-	if goos != "linux" || goarch == "" {
+	if !isSupportedOS(goos) || goarch == "" {
 		return false
 	}
 	name := fmt.Sprintf("assets/webops-nethelper-%s-%s.gz", goos, goarch)
@@ -47,9 +51,9 @@ func Available(goos, goarch string) bool {
 	return err == nil && len(data) > 32
 }
 
-// Get returns the decompressed ELF binary bytes and its 12-char content SHA256 prefix.
+// Get returns the decompressed binary bytes (Linux ELF or macOS Mach-O) and its 12-char content SHA256 prefix.
 func Get(goos, goarch string) (raw []byte, hash12 string, ok bool) {
-	if goos != "linux" || goarch == "" {
+	if !isSupportedOS(goos) || goarch == "" {
 		return nil, "", false
 	}
 	key := goos + "/" + goarch

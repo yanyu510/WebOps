@@ -165,14 +165,58 @@ type frameMeta struct {
 }
 
 func parseFrameMeta(frame []byte, isSLL bool) (frameMeta, bool) {
-	off := 14
 	if isSLL {
+		return parseFrameMetaLinkType(frame, 113)
+	}
+	return parseFrameMetaLinkType(frame, 1)
+}
+
+func parseFrameMetaLinkType(frame []byte, linkType uint32) (frameMeta, bool) {
+	var off int
+	var et uint16
+
+	switch linkType {
+	case 0: // DLT_NULL (BSD loopback / utun on macOS: 4-byte host-endian address family)
+		if len(frame) < 4 {
+			return frameMeta{}, false
+		}
+		fam := binary.LittleEndian.Uint32(frame[0:4])
+		off = 4
+		switch fam {
+		case 2: // AF_INET
+			et = 0x0800
+		case 10, 24, 28, 30: // AF_INET6 (macOS=30, FreeBSD=28, OpenBSD=24, Linux=10)
+			et = 0x86dd
+		default:
+			return frameMeta{proto: "other"}, true
+		}
+	case 12, 101: // DLT_RAW (raw IPv4/IPv6 without L2 header)
+		if len(frame) < 1 {
+			return frameMeta{}, false
+		}
+		off = 0
+		switch frame[0] >> 4 {
+		case 4:
+			et = 0x0800
+		case 6:
+			et = 0x86dd
+		default:
+			return frameMeta{proto: "other"}, true
+		}
+	case 113: // DLT_LINUX_SLL
 		off = 16
+		if len(frame) < off {
+			return frameMeta{}, false
+		}
+		et = binary.BigEndian.Uint16(frame[off-2 : off])
+	default: // DLT_EN10MB (Ethernet)
+		off = 14
+		if len(frame) < off {
+			return frameMeta{}, false
+		}
+		et = binary.BigEndian.Uint16(frame[off-2 : off])
 	}
-	if len(frame) < off {
-		return frameMeta{}, false
-	}
-	et := binary.BigEndian.Uint16(frame[off-2 : off])
+
 	for (et == 0x8100 || et == 0x88a8) && len(frame) >= off+4 {
 		et = binary.BigEndian.Uint16(frame[off+2 : off+4])
 		off += 4
@@ -242,7 +286,14 @@ func parseFrameMeta(frame []byte, isSLL bool) (frameMeta, bool) {
 }
 
 func (f *captureFilter) allow(frame []byte, isSLL bool) bool {
-	m, ok := parseFrameMeta(frame, isSLL)
+	if isSLL {
+		return f.allowLinkType(frame, 113)
+	}
+	return f.allowLinkType(frame, 1)
+}
+
+func (f *captureFilter) allowLinkType(frame []byte, linkType uint32) bool {
+	m, ok := parseFrameMetaLinkType(frame, linkType)
 	if !ok {
 		return true
 	}

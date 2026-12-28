@@ -221,13 +221,14 @@ type ContainerNetTarget struct {
 type HostToolsReport struct {
 	HostID            string               `json:"hostId"`
 	HostName          string               `json:"hostName"`
+	OS                string               `json:"os,omitempty"`   // linux | darwin
 	Arch              string               `json:"arch,omitempty"`
 	GoHelperAvailable bool                 `json:"goHelperAvailable"`
-	PackageManager    string               `json:"packageManager"` // apt, dnf, yum, apk, zypper, pacman, ""
+	PackageManager    string               `json:"packageManager"` // apt, dnf, yum, apk, zypper, pacman, brew, ""
 	IsRoot            bool                 `json:"isRoot"`
 	CanSudo           bool                 `json:"canSudo"`
 	SudoError         string               `json:"sudoError,omitempty"`
-	CaptureEngine     string               `json:"captureEngine"` // tcpdump | dumpcap | tshark | go_af_packet | python3_af_packet | none
+	CaptureEngine     string               `json:"captureEngine"` // tcpdump | dumpcap | tshark | go_af_packet | go_bpf | none
 	CaptureNote       string               `json:"captureNote"`
 	Interfaces        []string             `json:"interfaces"`
 	Containers        []ContainerNetTarget `json:"containers"`
@@ -597,10 +598,84 @@ type BandwidthTestResult struct {
 type SavedProbe struct {
 	ID         string    `json:"id"`
 	Name       string    `json:"name"`
-	Kind       string    `json:"kind"` // http | tls | dns | raw
+	Kind       string    `json:"kind"` // http | tls | dns | sip | raw
 	HostID     string    `json:"hostId,omitempty"`
 	ConfigJSON string    `json:"configJson"`
 	CreatedBy  string    `json:"createdBy"`
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// ---- Unified Protocol Mock Server (HTTP/HTTPS, TLS, DNS, SIP, TCP/UDP/WS) ----
+
+type ProtoServerRequest struct {
+	HostID       string            `json:"hostId" binding:"required"`
+	Protocol     string            `json:"protocol" binding:"required"` // http | tls | dns | sip | raw
+	Transport    string            `json:"transport,omitempty"`         // http|https, tls, udp|tcp, udp|tcp, tcp|udp|ws
+	BindAddr     string            `json:"bindAddr,omitempty"`          // default 0.0.0.0
+	Port         int               `json:"port,omitempty"`
+	DurationSec  int               `json:"durationSec,omitempty"` // default 120, max 600
+	UseSudo      *bool             `json:"useSudo,omitempty"`
+	ResponseCode int               `json:"responseCode,omitempty"`
+	ContentType  string            `json:"contentType,omitempty"`
+	ResponseBody string            `json:"responseBody,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	// TLS
+	ServerName    string `json:"serverName,omitempty"`
+	MinTLSVersion string `json:"minTlsVersion,omitempty"`
+	// DNS
+	DNSAnswerIP   string `json:"dnsAnswerIp,omitempty"`
+	DNSAnswerIPv6 string `json:"dnsAnswerIpv6,omitempty"`
+	DNSAnswerText string `json:"dnsAnswerText,omitempty"`
+	DNSRCode      string `json:"dnsRcode,omitempty"`
+	DNSTTL        int    `json:"dnsTtl,omitempty"`
+	// SIP
+	ServerID     string `json:"serverId,omitempty"`
+	Realm        string `json:"realm,omitempty"`
+	ServerHeader string `json:"serverHeader,omitempty"`
+	RequireAuth  bool   `json:"requireAuth,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	// Raw / WS
+	ReplyMode string `json:"replyMode,omitempty"` // echo | fixed | none
+}
+
+type ProtoServerMessage struct {
+	Seq         int64             `json:"seq"`
+	Timestamp   string            `json:"timestamp"`
+	RemoteAddr  string            `json:"remoteAddr"`
+	Protocol    string            `json:"protocol"`
+	Transport   string            `json:"transport"`
+	Method      string            `json:"method,omitempty"`
+	Target      string            `json:"target,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	StatusCode  int               `json:"statusCode,omitempty"`
+	StatusText  string            `json:"statusText,omitempty"`
+	AuthStatus  string            `json:"authStatus,omitempty"`
+	Meta        map[string]string `json:"meta,omitempty"`
+	RequestRaw  string            `json:"requestRaw,omitempty"`
+	ResponseRaw string            `json:"responseRaw,omitempty"`
+	Error       string            `json:"error,omitempty"`
+}
+
+type ProtoServerSession struct {
+	ID           string               `json:"id"`
+	HostID       string               `json:"hostId"`
+	HostName     string               `json:"hostName"`
+	Protocol     string               `json:"protocol"`
+	Transport    string               `json:"transport"`
+	BindAddr     string               `json:"bindAddr"`
+	Port         int                  `json:"port"`
+	ListenAddr   string               `json:"listenAddr"`
+	Engine       string               `json:"engine"`
+	Status       string               `json:"status"` // running | stopped | completed | error
+	Hits         int                  `json:"hits"`
+	Messages     []ProtoServerMessage `json:"messages"`
+	Error        string               `json:"error,omitempty"`
+	StartedAt    time.Time            `json:"startedAt"`
+	ExpiresAt    time.Time            `json:"expiresAt"`
+	ServerID     string               `json:"serverId,omitempty"`
+	Realm        string               `json:"realm,omitempty"`
+	RequireAuth  bool                 `json:"requireAuth,omitempty"`
+	ResponseCode int                  `json:"responseCode,omitempty"`
 }

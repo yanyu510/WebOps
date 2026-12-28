@@ -22,8 +22,11 @@ import (
 )
 
 const socketInspectScript = `
-export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
-if command -v ss >/dev/null 2>&1; then
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  echo "ENGINE=darwin_netstat"
+  (netstat -anv -p tcp 2>/dev/null; netstat -anv -p udp 2>/dev/null) | head -n 4000
+elif command -v ss >/dev/null 2>&1; then
   echo "ENGINE=ss"
   ss -H -tunapoi 2>/dev/null | head -n 4000
 elif command -v netstat >/dev/null 2>&1; then
@@ -54,7 +57,11 @@ func (m *Manager) InspectSockets(ctx context.Context, host *model.Host, useSudo 
 	pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	if stdout, used, herr := m.execHelperJSONWithSudo(pctx, host, "sockets", nil, useSudo); used && herr == nil && strings.TrimSpace(stdout) != "" {
+	stdout, used, herr := m.execHelperJSONWithSudo(pctx, host, "sockets", nil, useSudo)
+	if used && (herr != nil || strings.TrimSpace(stdout) == "") && useSudo {
+		stdout, used, herr = m.execHelperJSONWithSudo(pctx, host, "sockets", nil, false)
+	}
+	if used && herr == nil && strings.TrimSpace(stdout) != "" {
 		var res SocketInspectResult
 		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res); err == nil {
 			res.HostID = host.ID
@@ -108,6 +115,8 @@ func ParseSocketsOutput(raw string) *SocketInspectResult {
 	switch res.Engine {
 	case "ss":
 		res.Sockets = parseSSOutput(body)
+	case "darwin_netstat":
+		res.Sockets = parseDarwinNetstatOutput(body)
 	case "netstat":
 		res.Sockets = parseNetstatOutput(body)
 	default:
@@ -180,6 +189,87 @@ func parseSSOutput(body string) []SocketEntry {
 		cur = &out[len(out)-1]
 	}
 	return out
+}
+
+var darwinProcPIDRe = regexp.MustCompile(`(.+):(\d+)$`)
+
+func parseDarwinNetstatOutput(body string) []SocketEntry {
+	var out []SocketEntry
+	for _, line := range strings.Split(body, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		proto := strings.ToLower(f[0])
+		isTCP := strings.HasPrefix(proto, "tcp")
+		isUDP := strings.HasPrefix(proto, "udp")
+		if !isTCP && !isUDP {
+			continue
+		}
+		recvQ, _ := strconv.Atoi(f[1])
+		sendQ, _ := strconv.Atoi(f[2])
+		lAddr, lPort := splitDarwinHostPort(f[3])
+		rAddr, rPort := splitDarwinHostPort(f[4])
+
+		state := "UNCONN"
+		procStart := 9
+		if isTCP {
+			if len(f) >= 6 {
+				state = normalizeSocketState(f[5])
+			}
+			procStart = 10
+		}
+
+		var pid int
+		var proc string
+		if len(f) >= procStart+9 {
+			procToken := strings.Join(f[procStart:len(f)-8], " ")
+			if m := darwinProcPIDRe.FindStringSubmatch(procToken); len(m) == 3 {
+				proc = strings.TrimSpace(m[1])
+				pid, _ = strconv.Atoi(m[2])
+			}
+		}
+
+		normProto := "tcp"
+		if strings.HasPrefix(proto, "tcp6") {
+			normProto = "tcp6"
+		} else if strings.HasPrefix(proto, "udp6") {
+			normProto = "udp6"
+		} else if isUDP {
+			normProto = "udp"
+		}
+		out = append(out, SocketEntry{
+			Protocol:   normProto,
+			State:      state,
+			LocalAddr:  lAddr,
+			LocalPort:  lPort,
+			RemoteAddr: rAddr,
+			RemotePort: rPort,
+			RecvQ:      recvQ,
+			SendQ:      sendQ,
+			PID:        pid,
+			Process:    proc,
+		})
+	}
+	return out
+}
+
+func splitDarwinHostPort(tok string) (string, int) {
+	tok = strings.TrimSpace(tok)
+	if tok == "*.*" || tok == "*" {
+		return "*", 0
+	}
+	idx := strings.LastIndexByte(tok, '.')
+	if idx < 0 {
+		return tok, 0
+	}
+	host := tok[:idx]
+	portStr := tok[idx+1:]
+	if portStr == "*" {
+		return host, 0
+	}
+	p, _ := strconv.Atoi(portStr)
+	return host, p
 }
 
 func parseNetstatOutput(body string) []SocketEntry {

@@ -41,11 +41,17 @@ type pendingConfirmJob struct {
 	ExpiresAt        time.Time
 }
 
+// HelperRunner executes embedded zero-dependency webops-nethelper subcommands on managed hosts.
+type HelperRunner interface {
+	ExecHelperJSONWithSudo(ctx context.Context, host *model.Host, subcmd string, cfg any, useSudo bool) (string, bool, error)
+}
+
 // Manager orchestrates agentless SSH firewall inspection, visual edits,
 // commit-confirm anti-lockout safety, versioning, and cluster connectivity probes.
 type Manager struct {
-	store  *db.Store
-	sshMgr *sshmgr.Manager
+	store        *db.Store
+	sshMgr       *sshmgr.Manager
+	helperRunner HelperRunner
 
 	mu      sync.Mutex
 	pending map[string]*pendingConfirmJob // hostID -> active unconfirmed change
@@ -57,6 +63,11 @@ func NewManager(store *db.Store, sshMgr *sshmgr.Manager) *Manager {
 		sshMgr:  sshMgr,
 		pending: make(map[string]*pendingConfirmJob),
 	}
+}
+
+// SetHelperRunner attaches the embedded nethelper runner used as a zero-dependency ctnetlink fallback.
+func (m *Manager) SetHelperRunner(r HelperRunner) {
+	m.helperRunner = r
 }
 
 // ApplyRequest describes a structured visual firewall mutation.
@@ -226,15 +237,19 @@ func (m *Manager) getPending(hostID string) *model.PendingConfirmState {
 }
 
 const firewallProbeScript = `
+export PATH="$PATH:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
 run_t() {
   if command -v timeout >/dev/null 2>&1; then
     timeout 5 "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout 5 "$@"
   else
     "$@"
   fi
 }
 
 echo "===WEBOPS_FW_META==="
+echo "OS=$(uname -s 2>/dev/null || echo Linux)"
 FWD_ON=0
 if command -v firewall-cmd >/dev/null 2>&1 && run_t systemctl is-active --quiet firewalld 2>/dev/null; then
   FWD_ON=1
@@ -295,18 +310,35 @@ if [ "$DK_ON" = "1" ]; then run_t docker ps --format '{{.ID}}	{{.Names}}	{{.Imag
 `
 
 const netOverviewExtraScript = `
-echo "===WEBOPS_NET_ADDR==="
-run_t ip -o link show 2>/dev/null || true
-run_t ip -o addr show 2>/dev/null || true
-echo "===WEBOPS_NET_ROUTE==="
-run_t ip route show 2>/dev/null || true
-echo "===WEBOPS_NET_LISTEN==="
-run_t ss -H -tulnp 2>/dev/null || run_t netstat -tulnp 2>/dev/null | tail -n +3 || true
-echo "===WEBOPS_NET_ESTAB==="
-if command -v ss >/dev/null 2>&1; then
-  (run_t ss -H -ntu state established 2>/dev/null || run_t ss -ntu state established 2>/dev/null | tail -n +2) | head -n 2000 || true
-elif command -v netstat >/dev/null 2>&1; then
-  run_t netstat -ntu 2>/dev/null | awk '$6 == "ESTABLISHED"' | head -n 2000 || true
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+  echo "===WEBOPS_NET_ADDR==="
+  echo "FORMAT=DARWIN_IFCONFIG"
+  run_t ifconfig -a 2>/dev/null || true
+  echo "===WEBOPS_NET_ROUTE==="
+  echo "FORMAT=DARWIN_NETSTAT_RN"
+  run_t netstat -rn -f inet 2>/dev/null || true
+  run_t netstat -rn -f inet6 2>/dev/null | head -n 120 || true
+  echo "===WEBOPS_NET_LISTEN==="
+  echo "FORMAT=DARWIN_NETSTAT_V"
+  run_t netstat -anv -p tcp 2>/dev/null || run_t netstat -an -p tcp 2>/dev/null || true
+  run_t netstat -anv -p udp 2>/dev/null || run_t netstat -an -p udp 2>/dev/null || true
+  echo "===WEBOPS_NET_ESTAB==="
+  echo "FORMAT=DARWIN_NETSTAT_V"
+  (run_t netstat -anv -p tcp 2>/dev/null || run_t netstat -an -p tcp 2>/dev/null) | grep ESTABLISHED | head -n 2000 || true
+else
+  echo "===WEBOPS_NET_ADDR==="
+  run_t ip -o link show 2>/dev/null || true
+  run_t ip -o addr show 2>/dev/null || true
+  echo "===WEBOPS_NET_ROUTE==="
+  run_t ip route show 2>/dev/null || true
+  echo "===WEBOPS_NET_LISTEN==="
+  run_t ss -H -tulnp 2>/dev/null || run_t netstat -tulnp 2>/dev/null | tail -n +3 || true
+  echo "===WEBOPS_NET_ESTAB==="
+  if command -v ss >/dev/null 2>&1; then
+    (run_t ss -H -ntu state established 2>/dev/null || run_t ss -ntu state established 2>/dev/null | tail -n +2) | head -n 2000 || true
+  elif command -v netstat >/dev/null 2>&1; then
+    run_t netstat -ntu 2>/dev/null | awk '$6 == "ESTABLISHED"' | head -n 2000 || true
+  fi
 fi
 `
 
@@ -484,6 +516,12 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 
 	if sec["WEBOPS_DOCKER_PS"] != "" {
 		fw.DockerPorts = ParseDockerPorts(sec["WEBOPS_DOCKER_PS"])
+	}
+
+	if strings.EqualFold(meta["OS"], "Darwin") {
+		fw.Warnings = append(fw.Warnings, i18n.L(lang,
+			"当前主机为 macOS：已完整采集网卡、路由、监听端口与活跃连接；防火墙规则可视化编排（firewalld / nftables / iptables）仅适用于 Linux 主机。",
+			"This host runs macOS: interfaces, routes, listening ports, and active peers are collected natively; visual firewall rule editing (firewalld / nftables / iptables) applies to Linux hosts only."))
 	}
 
 	if fw.UFWActive {

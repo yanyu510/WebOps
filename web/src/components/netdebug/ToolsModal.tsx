@@ -3,37 +3,74 @@ import { CheckCircle2, Download, Loader2, RefreshCw, Wrench, X, AlertTriangle } 
 import { api } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { confirmDialog, toast } from '../../stores/feedbackStore';
-import type { NetDebugToolsReport } from '../../types';
+import type { Host, NetDebugToolsReport } from '../../types';
 
 interface Props {
   open: boolean;
   onClose: () => void;
   hostId: string;
+  host: Host | null;
   useSudo: boolean;
+  canEdit: boolean;
   isAdmin: boolean;
   report: NetDebugToolsReport | null;
   error?: string;
   loading: boolean;
   onRefresh: () => void;
   onReportUpdated: (next: NetDebugToolsReport) => void;
+  onSudoPasswordSaved?: () => Promise<void> | void;
 }
 
 export const ToolsModal: React.FC<Props> = ({
   open,
   onClose,
   hostId,
+  host,
   useSudo,
+  canEdit,
   isAdmin,
   report,
   error,
   loading,
   onRefresh,
   onReportUpdated,
+  onSudoPasswordSaved,
 }) => {
   const { L } = useI18n();
   const [selected, setSelected] = useState<string[]>([]);
   const [installing, setInstalling] = useState(false);
   const [installOutput, setInstallOutput] = useState('');
+  const [sudoPassword, setSudoPassword] = useState('');
+  const [savingSudoPw, setSavingSudoPw] = useState(false);
+
+  const handleSaveSudoPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!host || !sudoPassword.trim()) return;
+    setSavingSudoPw(true);
+    try {
+      await api.put(`/api/hosts/${host.id}`, {
+        clusterId: host.clusterId || '',
+        name: host.name,
+        host: host.host,
+        port: host.port || 22,
+        username: host.username,
+        authType: host.authType || 'key',
+        sshKeyId: host.sshKeyId || '',
+        tags: host.tags || [],
+        password: sudoPassword,
+      });
+      setSudoPassword('');
+      toast.success(L('已加密保存 sudo 密码并自动开启 sudo', 'sudo password saved securely; sudo enabled'));
+      if (onSudoPasswordSaved) {
+        await onSudoPasswordSaved();
+      }
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err?.message || L('保存 sudo 密码失败', 'Failed to save sudo password'));
+    } finally {
+      setSavingSudoPw(false);
+    }
+  };
 
   const missingTools = useMemo(
     () => (report?.tools || []).filter((t) => !t.available && t.installPkg),
@@ -142,23 +179,44 @@ export const ToolsModal: React.FC<Props> = ({
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">{report.captureNote}</p>
                 <p className="mt-1.5 text-[12px] text-[var(--text-muted)]">
                   {L(
-                    '纯 Go 零依赖引擎：抓包优先 tcpdump，缺失或无 nsenter 时自动切换内嵌纯 Go AF_PACKET（支持原生容器 SYS_SETNS）；Socket+进程、Ping/MTR/Traceroute/MTU、HTTP/TLS/DNS(+trace)/SIP/TCP·UDP·WS、端口扫描、Echo 与节点测速均由内嵌 Go 助手原生执行，不依赖任何宿主机工具或 Python。',
-                    'Pure-Go zero-dependency engine: packet capture prefers tcpdump and auto-uses embedded pure-Go AF_PACKET (with native container SYS_SETNS); Sockets+PID, Ping/MTR/Traceroute/MTU, HTTP/TLS/DNS(+trace)/SIP/TCP·UDP·WS, Port Scan, Echo, and Bandwidth run natively via the embedded Go helper with zero host-tool or Python dependencies.'
+                    '纯 Go 零依赖引擎（支持 Linux & macOS）：抓包优先 tcpdump，缺失或无 nsenter 时自动切换内嵌纯 Go AF_PACKET（Linux 原生容器 SYS_SETNS）/ BSD BPF（macOS /dev/bpf）；Socket+进程、Ping/MTR/Traceroute/MTU、HTTP/TLS/DNS(+trace)/SIP/TCP·UDP·WS、端口扫描、Echo 与节点测速均由内嵌 Go 助手原生执行，不依赖任何宿主机工具或 Python。',
+                    'Pure-Go zero-dependency engine (Linux & macOS): packet capture prefers tcpdump and auto-uses embedded pure-Go AF_PACKET (Linux native container SYS_SETNS) or BSD BPF (macOS /dev/bpf); Sockets+PID, Ping/MTR/Traceroute/MTU, HTTP/TLS/DNS(+trace)/SIP/TCP·UDP·WS, Port Scan, Echo, and Bandwidth run natively via the embedded Go helper with zero host-tool or Python dependencies.'
                   )}
                 </p>
                 {(report.sudoError || (!report.isRoot && !report.canSudo)) && (
-                  <div className="mt-2.5 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-3 py-2 text-[12px] text-[var(--status-warn-text)]">
+                  <div className="mt-2.5 rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-3 py-2.5 text-[12px] text-[var(--status-warn-text)]">
                     <div className="font-medium">
                       {report.sudoError
                         ? L(`sudo 提权失败：${report.sudoError}`, `sudo escalation failed: ${report.sudoError}`)
-                        : L('当前 SSH 用户非 root 且未开启免密 sudo，内核抓包（AF_PACKET / tcpdump）需要 root 或 CAP_NET_RAW 权限。', 'Current SSH user is non-root without passwordless sudo; packet capture requires root or CAP_NET_RAW.')}
+                        : report.os === 'darwin'
+                          ? L('当前 macOS SSH 用户非 root 且未开启免密 sudo，抓包（/dev/bpf / tcpdump）需要 sudo 提权或 /dev/bpf 读取权限。', 'Current macOS SSH user is non-root without passwordless sudo; packet capture (/dev/bpf / tcpdump) requires sudo or /dev/bpf read access.')
+                          : L('当前 SSH 用户非 root 且未开启免密 sudo，内核抓包（AF_PACKET / tcpdump）需要 root 或 CAP_NET_RAW 权限。', 'Current SSH user is non-root without passwordless sudo; packet capture requires root or CAP_NET_RAW.')}
                     </div>
                     <div className="mt-1 text-[11.5px] opacity-90">
                       {L(
-                        '解决方式：① 在「主机管理」中为该主机保存登录/sudo 密码并勾选 sudo；② 在目标机为该用户配置免密 sudo（NOPASSWD）；③ 或直接用 root 账号连接。',
-                        'Fix: (1) store the user password on the host in Hosts and check sudo; (2) configure NOPASSWD sudo on the target host; or (3) connect as root.'
+                        '解决方式：① 直接在下方保存该主机的 sudo 密码（AES-256-GCM 加密存储，通过 stdin 自动注入）；② 在目标机配置免密 sudo（NOPASSWD）；③ 或使用 root 账号连接。',
+                        'Fix: (1) save this host’s sudo password below (AES-256-GCM encrypted, injected via stdin); (2) configure NOPASSWD sudo on target; or (3) connect as root.'
                       )}
                     </div>
+                    {canEdit && host && (
+                      <form onSubmit={handleSaveSudoPassword} className="mt-2 flex flex-wrap items-center gap-2">
+                        <input
+                          type="password"
+                          value={sudoPassword}
+                          onChange={(e) => setSudoPassword(e.target.value)}
+                          placeholder={L('输入该主机的 sudo 密码...', 'Enter sudo password for this host...')}
+                          className="ops-input min-w-[200px] flex-1 rounded-md px-2.5 py-1 text-[12px]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingSudoPw || !sudoPassword.trim()}
+                          className="ops-btn-primary inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-[12px] font-medium disabled:opacity-50"
+                        >
+                          {savingSudoPw && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          {L('保存并启用 sudo', 'Save & Enable sudo')}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 )}
               </div>

@@ -61,11 +61,11 @@ func (m *Manager) EnsureRemoteHelper(ctx context.Context, host *model.Host) (str
 	if len(lines) >= 3 {
 		homeDir = strings.TrimSpace(lines[2])
 	}
-	if osName != "linux" || arch == "" {
+	if (osName != "linux" && osName != "darwin") || arch == "" {
 		return "", arch, ErrHelperUnavailable
 	}
 
-	binBytes, hash12, ok := helperbin.Get("linux", arch)
+	binBytes, hash12, ok := helperbin.Get(osName, arch)
 	if !ok {
 		return "", arch, ErrHelperUnavailable
 	}
@@ -75,7 +75,10 @@ func (m *Manager) EnsureRemoteHelper(ctx context.Context, host *model.Host) (str
 	if homeDir != "" && homeDir != "/" && strings.HasPrefix(homeDir, "/") {
 		candidateDirs = append(candidateDirs, path.Join(homeDir, ".cache", "webops"))
 	}
-	candidateDirs = append(candidateDirs, "/var/tmp/.webops-bin", "/tmp/.webops-bin", "/dev/shm/.webops-bin")
+	candidateDirs = append(candidateDirs, "/var/tmp/.webops-bin", "/tmp/.webops-bin")
+	if osName == "linux" {
+		candidateDirs = append(candidateDirs, "/dev/shm/.webops-bin")
+	}
 
 	// 2. Fast-path check if already deployed & executable in any candidate directory
 	var checkScript strings.Builder
@@ -183,6 +186,12 @@ func (m *Manager) EnsureRemoteHelper(ctx context.Context, host *model.Host) (str
 // Returns (stdout, usedHelper, err). If the Go helper is unavailable for this host, usedHelper is false.
 func (m *Manager) execHelperJSON(ctx context.Context, host *model.Host, subcmd string, cfg any) (string, bool, error) {
 	return m.execHelperJSONWithSudo(ctx, host, subcmd, cfg, false)
+}
+
+// ExecHelperJSONWithSudo runs an embedded webops-nethelper subcommand with a JSON config passed
+// strictly over stdin (optionally elevated via SUDO_ASKPASS), exported for sibling packages such as firewall.
+func (m *Manager) ExecHelperJSONWithSudo(ctx context.Context, host *model.Host, subcmd string, cfg any, useSudo bool) (string, bool, error) {
+	return m.execHelperJSONWithSudo(ctx, host, subcmd, cfg, useSudo)
 }
 
 func (m *Manager) execHelperJSONWithSudo(ctx context.Context, host *model.Host, subcmd string, cfg any, useSudo bool) (string, bool, error) {

@@ -388,8 +388,12 @@ const comparisons = english
         after: 'Visual exposure audit + dedicated DOCKER-USER rules + 60s anti-lockout rollback',
       },
       {
+        before: 'Install tcpdump / mtr / iperf3 on servers and scp .pcap files back to Wireshark',
+        after: 'Live browser packet capture (Linux AF_PACKET & macOS BPF), protocol probes & netstack audit',
+      },
+      {
         before: 'Install Navicat, RDM, and deploy Kafka-UI with extra open ports',
-        after: 'Unified SQL / Redis / Kafka studio driven by remote server CLIs over SSH',
+        after: 'Unified SQL / Redis / Kafka studio driven by remote CLIs + built-in Pure-Go SQLite',
       },
       {
         before: 'Copy-paste terminal errors into a separate AI chat window',
@@ -414,8 +418,12 @@ const comparisons = english
         after: '可视化流量路径与暴露面体检，独立管理 DOCKER-USER 且自带 60 秒防锁死',
       },
       {
+        before: '排障要在服务器装 tcpdump/mtr/iperf3，再把 .pcap 拷回本地 Wireshark 分析',
+        after: '浏览器直接实时抓包（Linux AF_PACKET & macOS BPF）、协议拨测与内核协议栈体检',
+      },
+      {
         before: '既要装本地数据库客户端，又要在内网额外部署 Kafka-UI 等管理服务',
-        after: '直接调用服务器/容器自带 CLI 经 SSH 交互，零额外组件、零多余开放端口',
+        after: '直调远端/容器 CLI 交互并内置纯 Go SQLite，支持行内编辑、零额外组件',
       },
       {
         before: '终端报错后手动截屏或复制大段日志切到外部聊天框问 AI',
@@ -425,6 +433,11 @@ const comparisons = english
 
 const extras = english
   ? [
+      {
+        title: 'Network diagnostics & packet capture (Linux & macOS)',
+        text: 'Live browser packet capture via tcpdump or embedded Go AF_PACKET / macOS BPF, offline .pcap/.pcapng analysis, HTTP/TLS/DNS/SIP probes, sockets, MTR/PMTU, and kernel netstack checks.',
+        path: 'netdebug',
+      },
       {
         title: 'Agentless Linux & NVIDIA GPU monitoring',
         text: 'Track CPU, memory, disks, network RX/TX, top processes, and auto-detected NVIDIA GPU telemetry over SSH.',
@@ -436,12 +449,17 @@ const extras = english
         path: 'hosts',
       },
       {
-        title: 'Encrypted vault, RBAC, 2FA/Passkey & audit trail',
-        text: 'Protect secrets with AES-256-GCM at rest, enforce role-based access, and keep a complete operation audit log.',
+        title: 'Encrypted vault, 2FA/Passkey, subpath proxy & audit',
+        text: 'Protect secrets with AES-256-GCM at rest, enforce RBAC, TOTP/Passkey sign-in, Nginx subpath compatibility, and complete audit logging.',
         path: '',
       },
     ]
   : [
+      {
+        title: '网络诊断与实时抓包（支持 Linux & macOS）',
+        text: '浏览器内实时抓包（tcpdump / 内嵌纯 Go AF_PACKET & macOS BPF）与离线 .pcap/.pcapng 解析，内置 HTTP/TLS/DNS/SIP 拨测、Socket/端口扫描、MTR/MTU 与内核协议栈体检。',
+        path: 'netdebug',
+      },
       {
         title: '零 Agent 主机与 NVIDIA GPU 监控',
         text: '仅通过 SSH 轻量采集 CPU、内存、磁盘、网络吞吐、热点进程，并自动识别 NVIDIA GPU 显存与利用率。',
@@ -453,8 +471,8 @@ const extras = english
         path: 'hosts',
       },
       {
-        title: '加密凭据库、多因素认证与全量审计',
-        text: '所有密码与私钥经 AES-256-GCM 加密落盘，支持角色权限、TOTP / Passkey 登录以及完整操作审计追溯。',
+        title: '加密凭据库、2FA/Passkey、反代友好与审计',
+        text: '凭据经 AES-256-GCM 加密落盘，支持 RBAC、TOTP / Passkey 登录、Nginx 子路径反代兼容与全量审计追溯。',
         path: '',
       },
     ];

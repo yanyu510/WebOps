@@ -11,7 +11,7 @@ const helperVersion = "1.0.0"
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: webops-nethelper <version|capture|http|tls|dns|sip|raw|scan|echo|sockets|path|bwsrv|bwcli> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: webops-nethelper <version|capture|conntrack|http|tls|dns|sip|sipsrv|protosrv|raw|scan|echo|sockets|path|bwsrv|bwcli> [args...]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
@@ -24,6 +24,8 @@ func main() {
 		return
 	case "capture":
 		err = runCapture(args)
+	case "conntrack":
+		err = runConntrack()
 	case "http":
 		err = runHTTPProbe()
 	case "tls":
@@ -32,6 +34,10 @@ func main() {
 		err = runDNSProbe()
 	case "sip":
 		err = runSIPProbe()
+	case "sipsrv":
+		err = runSIPServer()
+	case "protosrv":
+		err = runProtoServer()
 	case "raw":
 		err = runRawProbe()
 	case "scan":

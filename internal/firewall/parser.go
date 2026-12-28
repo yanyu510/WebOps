@@ -772,132 +772,379 @@ func ParseDockerPorts(raw string) []model.DockerPortMapping {
 	return out
 }
 
-// ParseInterfacesAndRoutes parses `ip -o addr show` and `ip route show`.
+// ParseInterfacesAndRoutes parses Linux (`ip -o addr show` / `ip route show`) or macOS (`ifconfig -a` / `netstat -rn`).
 func ParseInterfacesAndRoutes(rawAddr, rawRoute string) ([]model.NetInterfaceInfo, []model.NetRouteInfo) {
-	ifaceMap := make(map[string]*model.NetInterfaceInfo)
-	order := make([]string, 0)
-	getIface := func(name string) *model.NetInterfaceInfo {
-		if v, ok := ifaceMap[name]; ok {
+	var ifaces []model.NetInterfaceInfo
+	if strings.Contains(rawAddr, "FORMAT=DARWIN_IFCONFIG") {
+		ifaces = parseDarwinIfconfig(rawAddr)
+	} else {
+		ifaceMap := make(map[string]*model.NetInterfaceInfo)
+		order := make([]string, 0)
+		getIface := func(name string) *model.NetInterfaceInfo {
+			if v, ok := ifaceMap[name]; ok {
+				return v
+			}
+			v := &model.NetInterfaceInfo{
+				Name:  name,
+				State: "UNKNOWN",
+				IPv4:  []string{},
+				IPv6:  []string{},
+			}
+			ifaceMap[name] = v
+			order = append(order, name)
 			return v
 		}
-		v := &model.NetInterfaceInfo{
-			Name:  name,
-			State: "UNKNOWN",
-			IPv4:  []string{},
-			IPv6:  []string{},
-		}
-		ifaceMap[name] = v
-		order = append(order, name)
-		return v
-	}
 
-	for _, line := range strings.Split(rawAddr, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
-		}
-		// format: 2: eth0    inet 10.0.0.5/24 ...
-		name := strings.TrimSuffix(fields[1], ":")
-		if idx := strings.IndexByte(name, '@'); idx > 0 {
-			name = name[:idx]
-		}
-		ifc := getIface(name)
-		family := fields[2]
-		switch family {
-		case "inet":
-			ifc.IPv4 = append(ifc.IPv4, fields[3])
-			ifc.State = "UP"
-		case "inet6":
-			ifc.IPv6 = append(ifc.IPv6, fields[3])
-		default:
-			// Also handle `ip -o link show` lines if included
-			for i := 0; i < len(fields)-1; i++ {
-				switch fields[i] {
-				case "mtu":
-					ifc.MTU, _ = strconv.Atoi(fields[i+1])
-				case "state":
-					ifc.State = fields[i+1]
-				case "link/ether":
-					ifc.MAC = fields[i+1]
+		for _, line := range strings.Split(rawAddr, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			// format: 2: eth0    inet 10.0.0.5/24 ...
+			name := strings.TrimSuffix(fields[1], ":")
+			if idx := strings.IndexByte(name, '@'); idx > 0 {
+				name = name[:idx]
+			}
+			ifc := getIface(name)
+			family := fields[2]
+			switch family {
+			case "inet":
+				ifc.IPv4 = append(ifc.IPv4, fields[3])
+				ifc.State = "UP"
+			case "inet6":
+				ifc.IPv6 = append(ifc.IPv6, fields[3])
+			default:
+				// Also handle `ip -o link show` lines if included
+				for i := 0; i < len(fields)-1; i++ {
+					switch fields[i] {
+					case "mtu":
+						ifc.MTU, _ = strconv.Atoi(fields[i+1])
+					case "state":
+						ifc.State = fields[i+1]
+					case "link/ether":
+						ifc.MAC = fields[i+1]
+					}
 				}
 			}
 		}
-	}
 
-	ifaces := make([]model.NetInterfaceInfo, 0, len(order))
-	for _, name := range order {
-		ifaces = append(ifaces, *ifaceMap[name])
-	}
-
-	routes := make([]model.NetRouteInfo, 0)
-	for _, line := range strings.Split(rawRoute, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
+		ifaces = make([]model.NetInterfaceInfo, 0, len(order))
+		for _, name := range order {
+			ifaces = append(ifaces, *ifaceMap[name])
 		}
-		rt := model.NetRouteInfo{Destination: fields[0]}
-		for i := 1; i < len(fields)-1; i++ {
-			switch fields[i] {
-			case "via":
-				rt.Gateway = fields[i+1]
-			case "dev":
-				rt.Device = fields[i+1]
-			case "proto":
-				rt.Protocol = fields[i+1]
-			case "metric":
-				rt.Metric, _ = strconv.Atoi(fields[i+1])
+	}
+
+	var routes []model.NetRouteInfo
+	if strings.Contains(rawRoute, "FORMAT=DARWIN_NETSTAT_RN") {
+		routes = parseDarwinRoutes(rawRoute)
+	} else {
+		routes = make([]model.NetRouteInfo, 0)
+		for _, line := range strings.Split(rawRoute, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
 			}
+			rt := model.NetRouteInfo{Destination: fields[0]}
+			for i := 1; i < len(fields)-1; i++ {
+				switch fields[i] {
+				case "via":
+					rt.Gateway = fields[i+1]
+				case "dev":
+					rt.Device = fields[i+1]
+				case "proto":
+					rt.Protocol = fields[i+1]
+				case "metric":
+					rt.Metric, _ = strconv.Atoi(fields[i+1])
+				}
+			}
+			routes = append(routes, rt)
 		}
-		routes = append(routes, rt)
 	}
 	return ifaces, routes
 }
 
-// ParseListeningAndPeers parses `ss -H -tulnp` and `ss -H -ntu state established`.
+func hexNetmaskToPrefix(maskHex string) int {
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(maskHex)), "0x")
+	v, err := strconv.ParseUint(clean, 16, 32)
+	if err != nil {
+		return 0
+	}
+	ones := 0
+	for i := 31; i >= 0; i-- {
+		if (v & (1 << uint(i))) != 0 {
+			ones++
+		} else {
+			break
+		}
+	}
+	return ones
+}
+
+func parseDarwinIfconfig(raw string) []model.NetInterfaceInfo {
+	var list []model.NetInterfaceInfo
+	var cur *model.NetInterfaceInfo
+	flush := func() {
+		if cur != nil {
+			list = append(list, *cur)
+			cur = nil
+		}
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "FORMAT=") {
+			continue
+		}
+		if !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") {
+			colon := strings.IndexByte(rawLine, ':')
+			if colon <= 0 {
+				continue
+			}
+			flush()
+			name := strings.TrimSpace(rawLine[:colon])
+			rest := rawLine[colon+1:]
+			state := "DOWN"
+			if strings.Contains(rest, "<UP,") || strings.Contains(rest, ",UP,") || strings.Contains(rest, ",UP>") || strings.Contains(rest, "<UP>") {
+				state = "UP"
+			}
+			mtu := 0
+			fields := strings.Fields(rest)
+			for i := 0; i < len(fields)-1; i++ {
+				if fields[i] == "mtu" {
+					mtu, _ = strconv.Atoi(fields[i+1])
+				}
+			}
+			cur = &model.NetInterfaceInfo{
+				Name:  name,
+				State: state,
+				MTU:   mtu,
+				IPv4:  []string{},
+				IPv6:  []string{},
+			}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "ether":
+			cur.MAC = fields[1]
+		case "status:":
+			if strings.EqualFold(fields[1], "active") {
+				cur.State = "UP"
+			} else if strings.EqualFold(fields[1], "inactive") && len(cur.IPv4) == 0 && len(cur.IPv6) == 0 {
+				cur.State = "DOWN"
+			}
+		case "inet":
+			ip := fields[1]
+			prefix := 0
+			for i := 2; i < len(fields)-1; i++ {
+				if fields[i] == "netmask" {
+					prefix = hexNetmaskToPrefix(fields[i+1])
+					break
+				}
+			}
+			if prefix > 0 {
+				cur.IPv4 = append(cur.IPv4, fmt.Sprintf("%s/%d", ip, prefix))
+			} else {
+				cur.IPv4 = append(cur.IPv4, ip)
+			}
+		case "inet6":
+			ip6 := fields[1]
+			if pct := strings.IndexByte(ip6, '%'); pct >= 0 {
+				ip6 = ip6[:pct]
+			}
+			prefix := ""
+			for i := 2; i < len(fields)-1; i++ {
+				if fields[i] == "prefixlen" {
+					prefix = fields[i+1]
+					break
+				}
+			}
+			if prefix != "" {
+				cur.IPv6 = append(cur.IPv6, ip6+"/"+prefix)
+			} else {
+				cur.IPv6 = append(cur.IPv6, ip6)
+			}
+		}
+	}
+	flush()
+
+	// Sort interfaces with IPv4/IPv6 addresses and UP state first so en0/lo0/utun appear at top
+	sort.SliceStable(list, func(i, j int) bool {
+		score := func(x model.NetInterfaceInfo) int {
+			s := 0
+			if len(x.IPv4) > 0 {
+				s += 4
+			}
+			if len(x.IPv6) > 0 {
+				s += 2
+			}
+			if x.State == "UP" {
+				s += 1
+			}
+			return s
+		}
+		return score(list[i]) > score(list[j])
+	})
+	return list
+}
+
+func parseDarwinRoutes(raw string) []model.NetRouteInfo {
+	routes := make([]model.NetRouteInfo, 0)
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "FORMAT=") ||
+			strings.HasPrefix(trim, "Routing tables") ||
+			strings.HasPrefix(trim, "Internet") ||
+			strings.HasPrefix(trim, "Destination") {
+			continue
+		}
+		f := strings.Fields(trim)
+		if len(f) < 4 {
+			continue
+		}
+		routes = append(routes, model.NetRouteInfo{
+			Destination: f[0],
+			Gateway:     f[1],
+			Protocol:    f[2], // BSD route flags (UGScg, UH, etc.)
+			Device:      f[3],
+		})
+		if len(routes) >= 200 {
+			break
+		}
+	}
+	return routes
+}
+
+var darwinProcPIDRe = regexp.MustCompile(`(.+):(\d+)$`)
+
+func splitDarwinAddrPort(tok string) (string, int) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" || tok == "*.*" || tok == "*" {
+		return "0.0.0.0", 0
+	}
+	idx := strings.LastIndexByte(tok, '.')
+	if idx < 0 {
+		return tok, 0
+	}
+	host := tok[:idx]
+	portStr := tok[idx+1:]
+	if pct := strings.IndexByte(host, '%'); pct >= 0 {
+		host = host[:pct]
+	}
+	if host == "*" {
+		host = "0.0.0.0"
+	}
+	if portStr == "*" {
+		return host, 0
+	}
+	p, _ := strconv.Atoi(portStr)
+	return host, p
+}
+
+// ParseListeningAndPeers parses Linux (`ss`/`netstat`) or macOS (`netstat -anv`) sockets.
 func ParseListeningAndPeers(rawListen, rawEstab string) ([]model.ListeningPortInfo, []model.TopConnectionPeer) {
 	ports := make([]model.ListeningPortInfo, 0)
 	seen := make(map[string]bool)
 
-	for _, line := range strings.Split(rawListen, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-		proto := strings.ToLower(fields[0])
-		if strings.HasPrefix(proto, "tcp") {
-			proto = "tcp"
-		} else if strings.HasPrefix(proto, "udp") {
-			proto = "udp"
-		} else {
-			continue
-		}
-		local := fields[4]
-		bindAddr, port := splitHostPortLoose(local)
-		if port <= 0 {
-			continue
-		}
-		key := fmt.Sprintf("%s:%s:%d", proto, bindAddr, port)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-
-		procName := ""
-		pid := 0
-		if len(fields) >= 7 {
-			procCol := strings.Join(fields[6:], " ")
-			if m := ssPidRe.FindStringSubmatch(procCol); len(m) == 3 {
-				procName = m[1]
-				pid, _ = strconv.Atoi(m[2])
+	if strings.Contains(rawListen, "FORMAT=DARWIN_NETSTAT_V") {
+		for _, line := range strings.Split(strings.ReplaceAll(rawListen, "\r\n", "\n"), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 5 {
+				continue
 			}
+			p0 := strings.ToLower(f[0])
+			isTCP := strings.HasPrefix(p0, "tcp")
+			isUDP := strings.HasPrefix(p0, "udp")
+			if !isTCP && !isUDP {
+				continue
+			}
+			proto := "tcp"
+			if isUDP {
+				proto = "udp"
+			}
+			if isTCP {
+				if len(f) < 6 || !strings.EqualFold(f[5], "LISTEN") {
+					continue
+				}
+			}
+			bindAddr, port := splitDarwinAddrPort(f[3])
+			if port <= 0 {
+				continue
+			}
+			key := fmt.Sprintf("%s:%s:%d", proto, bindAddr, port)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+
+			procStart := 9
+			if isTCP {
+				procStart = 10
+			}
+			procName := ""
+			pid := 0
+			if len(f) >= procStart+9 {
+				procTok := strings.Join(f[procStart:len(f)-8], " ")
+				if m := darwinProcPIDRe.FindStringSubmatch(procTok); len(m) == 3 {
+					procName = strings.TrimSpace(m[1])
+					pid, _ = strconv.Atoi(m[2])
+				}
+			}
+			ports = append(ports, model.ListeningPortInfo{
+				Protocol: proto,
+				BindAddr: bindAddr,
+				Port:     port,
+				Process:  procName,
+				PID:      pid,
+			})
 		}
-		ports = append(ports, model.ListeningPortInfo{
-			Protocol: proto,
-			BindAddr: bindAddr,
-			Port:     port,
-			Process:  procName,
-			PID:      pid,
-		})
+	} else {
+		for _, line := range strings.Split(rawListen, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 5 {
+				continue
+			}
+			proto := strings.ToLower(fields[0])
+			if strings.HasPrefix(proto, "tcp") {
+				proto = "tcp"
+			} else if strings.HasPrefix(proto, "udp") {
+				proto = "udp"
+			} else {
+				continue
+			}
+			local := fields[4]
+			bindAddr, port := splitHostPortLoose(local)
+			if port <= 0 {
+				continue
+			}
+			key := fmt.Sprintf("%s:%s:%d", proto, bindAddr, port)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+
+			procName := ""
+			pid := 0
+			if len(fields) >= 7 {
+				procCol := strings.Join(fields[6:], " ")
+				if m := ssPidRe.FindStringSubmatch(procCol); len(m) == 3 {
+					procName = m[1]
+					pid, _ = strconv.Atoi(m[2])
+				}
+			}
+			ports = append(ports, model.ListeningPortInfo{
+				Protocol: proto,
+				BindAddr: bindAddr,
+				Port:     port,
+				Process:  procName,
+				PID:      pid,
+			})
+		}
 	}
 
 	sort.Slice(ports, func(i, j int) bool {
@@ -910,41 +1157,62 @@ func ParseListeningAndPeers(rawListen, rawEstab string) ([]model.ListeningPortIn
 	// Aggregate top remote connection peers
 	peerCount := make(map[string]int)
 	peerPorts := make(map[string]map[int]bool)
-	for _, line := range strings.Split(rawEstab, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
+	if strings.Contains(rawEstab, "FORMAT=DARWIN_NETSTAT_V") {
+		for _, line := range strings.Split(strings.ReplaceAll(rawEstab, "\r\n", "\n"), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 6 || !strings.HasPrefix(strings.ToLower(f[0]), "tcp") {
+				continue
+			}
+			_, localPort := splitDarwinAddrPort(f[3])
+			remoteIP, _ := splitDarwinAddrPort(f[4])
+			if remoteIP == "" || remoteIP == "127.0.0.1" || remoteIP == "::1" || remoteIP == "*" || remoteIP == "0.0.0.0" {
+				continue
+			}
+			peerCount[remoteIP]++
+			if peerPorts[remoteIP] == nil {
+				peerPorts[remoteIP] = make(map[int]bool)
+			}
+			if localPort > 0 {
+				peerPorts[remoteIP][localPort] = true
+			}
 		}
-		// Supported formats:
-		// 1) ss -H -nt state established (4 cols):   Recv-Q Send-Q Local:Port Peer:Port
-		// 2) ss -H -ntu state established (5 cols):  tcp Recv-Q Send-Q Local:Port Peer:Port
-		// 3) ss -H -ntu (6 cols):                    tcp ESTAB Recv-Q Send-Q Local:Port Peer:Port
-		// 4) netstat -ntu (6 cols):                  tcp Recv-Q Send-Q Local:Port Peer:Port ESTABLISHED
-		var localIdx, peerIdx int
-		switch {
-		case len(fields) == 4:
-			localIdx, peerIdx = 2, 3
-		case len(fields) >= 6 && (fields[1] == "ESTAB" || fields[1] == "UNCONN"):
-			localIdx, peerIdx = 4, 5
-		case len(fields) >= 6 && strings.EqualFold(fields[5], "ESTABLISHED"):
-			localIdx, peerIdx = 3, 4
-		default:
-			localIdx, peerIdx = 3, 4
-		}
-		if peerIdx >= len(fields) {
-			continue
-		}
-		_, localPort := splitHostPortLoose(fields[localIdx])
-		remoteIP, _ := splitHostPortLoose(fields[peerIdx])
-		if remoteIP == "" || remoteIP == "127.0.0.1" || remoteIP == "::1" || remoteIP == "*" {
-			continue
-		}
-		peerCount[remoteIP]++
-		if peerPorts[remoteIP] == nil {
-			peerPorts[remoteIP] = make(map[int]bool)
-		}
-		if localPort > 0 {
-			peerPorts[remoteIP][localPort] = true
+	} else {
+		for _, line := range strings.Split(rawEstab, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			// Supported formats:
+			// 1) ss -H -nt state established (4 cols):   Recv-Q Send-Q Local:Port Peer:Port
+			// 2) ss -H -ntu state established (5 cols):  tcp Recv-Q Send-Q Local:Port Peer:Port
+			// 3) ss -H -ntu (6 cols):                    tcp ESTAB Recv-Q Send-Q Local:Port Peer:Port
+			// 4) netstat -ntu (6 cols):                  tcp Recv-Q Send-Q Local:Port Peer:Port ESTABLISHED
+			var localIdx, peerIdx int
+			switch {
+			case len(fields) == 4:
+				localIdx, peerIdx = 2, 3
+			case len(fields) >= 6 && (fields[1] == "ESTAB" || fields[1] == "UNCONN"):
+				localIdx, peerIdx = 4, 5
+			case len(fields) >= 6 && strings.EqualFold(fields[5], "ESTABLISHED"):
+				localIdx, peerIdx = 3, 4
+			default:
+				localIdx, peerIdx = 3, 4
+			}
+			if peerIdx >= len(fields) {
+				continue
+			}
+			_, localPort := splitHostPortLoose(fields[localIdx])
+			remoteIP, _ := splitHostPortLoose(fields[peerIdx])
+			if remoteIP == "" || remoteIP == "127.0.0.1" || remoteIP == "::1" || remoteIP == "*" {
+				continue
+			}
+			peerCount[remoteIP]++
+			if peerPorts[remoteIP] == nil {
+				peerPorts[remoteIP] = make(map[int]bool)
+			}
+			if localPort > 0 {
+				peerPorts[remoteIP][localPort] = true
+			}
 		}
 	}
 

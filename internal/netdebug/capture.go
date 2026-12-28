@@ -193,9 +193,15 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 		return nil, fmt.Errorf("check host capture capabilities: %w", err)
 	}
 	if useSudo && !toolsReport.IsRoot && toolsReport.SudoError != "" {
+		if toolsReport.OS == "darwin" {
+			return nil, fmt.Errorf("%s", i18n.L(lang,
+				fmt.Sprintf("sudo 提权失败（%s）。请在右上角「工具链状态」或「主机管理」中为该 macOS 主机填写 sudo 密码，或配置免密 sudo（NOPASSWD），或取消勾选 sudo（若已授权 /dev/bpf 读取权限）。", toolsReport.SudoError),
+				fmt.Sprintf("sudo escalation failed (%s). Save the sudo password in Host Tools or Hosts, configure NOPASSWD sudo, or uncheck sudo if /dev/bpf is readable.", toolsReport.SudoError),
+			))
+		}
 		return nil, fmt.Errorf("%s", i18n.L(lang,
-			fmt.Sprintf("sudo 提权失败（%s）。请在「主机管理」中为该主机填写登录/sudo 密码，或配置免密 sudo（NOPASSWD），或使用 root 登录。", toolsReport.SudoError),
-			fmt.Sprintf("sudo escalation failed (%s). Add a password for this host in Hosts, configure NOPASSWD sudo, or connect as root.", toolsReport.SudoError),
+			fmt.Sprintf("sudo 提权失败（%s）。请在右上角「工具链状态」或「主机管理」中为该主机填写登录/sudo 密码，或配置免密 sudo（NOPASSWD），或使用 root 登录。", toolsReport.SudoError),
+			fmt.Sprintf("sudo escalation failed (%s). Save a sudo password in Host Tools or Hosts, configure NOPASSWD sudo, or connect as root.", toolsReport.SudoError),
 		))
 	}
 	// Resolve container PID if capturing inside a Docker/Podman container netns
@@ -214,8 +220,12 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 
 	engine := toolsReport.CaptureEngine
 	if req.Engine == "go_helper" {
-		engine = "go_af_packet"
-	} else if containerPID > 0 && engine != "go_af_packet" {
+		if toolsReport.OS == "darwin" {
+			engine = "go_bpf"
+		} else {
+			engine = "go_af_packet"
+		}
+	} else if containerPID > 0 && engine != "go_af_packet" && engine != "go_bpf" {
 		// If capturing inside a container netns and host lacks `nsenter`, transparently switch to
 		// embedded pure-Go capture which enters /proc/<pid>/ns/net directly via SYS_SETNS!
 		hasNsenter := false
@@ -225,13 +235,13 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 				break
 			}
 		}
-		if !hasNsenter && toolsReport.GoHelperAvailable {
+		if !hasNsenter && toolsReport.GoHelperAvailable && toolsReport.OS == "linux" {
 			engine = "go_af_packet"
 		}
 	}
 
 	helperPath := ""
-	if engine == "go_af_packet" {
+	if engine == "go_af_packet" || engine == "go_bpf" {
 		hp, _, herr := m.EnsureRemoteHelper(ctx, host)
 		if herr != nil || hp == "" {
 			return nil, fmt.Errorf("Go capture helper unavailable on %s: %v", host.Name, herr)
@@ -294,9 +304,9 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 
 func buildRemoteCaptureScript(engine, helperPath, iface string, containerPID, snaplen, maxPackets, maxDur int, excludeSSH bool, bpf string) string {
 	var sb strings.Builder
-	// Ensure sbin directories are in PATH for non-login SSH shells and preserve SSH_CONNECTION across sudo.
+	// Ensure Homebrew/sbin directories are in PATH for non-login SSH shells and preserve SSH_CONNECTION across sudo.
 	sb.WriteString(`
-export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+export PATH="$PATH:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
 __ssh_conn="${SSH_CONNECTION:-}"
 if [ -z "$__ssh_conn" ] && [ -r "/proc/$PPID/environ" ]; then
   __ssh_conn=$(tr '\0' '\n' < "/proc/$PPID/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p' | head -n 1)
@@ -326,8 +336,17 @@ fi
 
 	switch engine {
 	case "tcpdump":
-		sb.WriteString(fmt.Sprintf("__user_bpf=%s\n", shellQuote(bpf)))
+		sb.WriteString(fmt.Sprintf("__user_bpf=%s\n__iface=%s\n", shellQuote(bpf), shellQuote(iface)))
 		sb.WriteString(`
+# macOS tcpdump does not support "-i any"; resolve the primary active interface (e.g. en0)
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && [ "$__iface" = "any" ]; then
+  __def=$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  if [ -n "$__def" ]; then
+    __iface="$__def"
+  else
+    __iface="en0"
+  fi
+fi
 if [ -n "$__excl" ] && [ -n "$__user_bpf" ]; then
   __bpf="(($__user_bpf) and $__excl)"
 elif [ -n "$__user_bpf" ]; then
@@ -341,21 +360,31 @@ fi
 		sb.WriteString(fmt.Sprintf(`
 if command -v timeout >/dev/null 2>&1; then
   if [ -n "$__bpf" ]; then
-    exec %s%stcpdump -U -n -s %d -c %d -i %s -w - "$__bpf"
+    exec %s%stcpdump -U -n -s %d -c %d -i "$__iface" -w - "$__bpf"
   else
-    exec %s%stcpdump -U -n -s %d -c %d -i %s -w -
+    exec %s%stcpdump -U -n -s %d -c %d -i "$__iface" -w -
+  fi
+elif command -v gtimeout >/dev/null 2>&1; then
+  if [ -n "$__bpf" ]; then
+    exec %sgtimeout %d tcpdump -U -n -s %d -c %d -i "$__iface" -w - "$__bpf"
+  else
+    exec %sgtimeout %d tcpdump -U -n -s %d -c %d -i "$__iface" -w -
   fi
 else
+  (sleep %d; kill -TERM $$ 2>/dev/null || true) >/dev/null 2>&1 &
   if [ -n "$__bpf" ]; then
-    exec %stcpdump -U -n -s %d -c %d -i %s -w - "$__bpf"
+    exec %stcpdump -U -n -s %d -c %d -i "$__iface" -w - "$__bpf"
   else
-    exec %stcpdump -U -n -s %d -c %d -i %s -w -
+    exec %stcpdump -U -n -s %d -c %d -i "$__iface" -w -
   fi
 fi
-`, nsPrefix, timeoutPrefix, snaplen, maxPackets, shellQuote(iface),
-			nsPrefix, timeoutPrefix, snaplen, maxPackets, shellQuote(iface),
-			nsPrefix, snaplen, maxPackets, shellQuote(iface),
-			nsPrefix, snaplen, maxPackets, shellQuote(iface)))
+`, nsPrefix, timeoutPrefix, snaplen, maxPackets,
+			nsPrefix, timeoutPrefix, snaplen, maxPackets,
+			nsPrefix, maxDur, snaplen, maxPackets,
+			nsPrefix, maxDur, snaplen, maxPackets,
+			maxDur,
+			nsPrefix, snaplen, maxPackets,
+			nsPrefix, snaplen, maxPackets))
 
 	case "dumpcap", "tshark":
 		bin := engine
@@ -363,8 +392,12 @@ fi
 		if bin == "tshark" {
 			extraFmt = "-F pcap"
 		}
-		sb.WriteString(fmt.Sprintf("__user_bpf=%s\n", shellQuote(bpf)))
+		sb.WriteString(fmt.Sprintf("__user_bpf=%s\n__iface=%s\n", shellQuote(bpf), shellQuote(iface)))
 		sb.WriteString(`
+if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && [ "$__iface" = "any" ]; then
+  __def=$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')
+  __iface="${__def:-en0}"
+fi
 if [ -n "$__excl" ] && [ -n "$__user_bpf" ]; then
   __bpf="($__user_bpf) and $__excl"
 elif [ -n "$__user_bpf" ]; then
@@ -373,13 +406,13 @@ else
   __bpf="$__excl"
 fi
 if [ -n "$__bpf" ]; then
-  exec ` + nsPrefix + bin + fmt.Sprintf(" -i %s %s -s %d -c %d -a duration:%d -f \"$__bpf\" -w -", shellQuote(iface), extraFmt, snaplen, maxPackets, maxDur) + `
+  exec ` + nsPrefix + bin + fmt.Sprintf(` -i "$__iface" %s -s %d -c %d -a duration:%d -f "$__bpf" -w -`, extraFmt, snaplen, maxPackets, maxDur) + `
 else
-  exec ` + nsPrefix + bin + fmt.Sprintf(" -i %s %s -s %d -c %d -a duration:%d -w -", shellQuote(iface), extraFmt, snaplen, maxPackets, maxDur) + `
+  exec ` + nsPrefix + bin + fmt.Sprintf(` -i "$__iface" %s -s %d -c %d -a duration:%d -w -`, extraFmt, snaplen, maxPackets, maxDur) + `
 fi
 `)
 
-	default: // go_af_packet (uses native SYS_SETNS when containerPID > 0, zero nsenter/python3 dependency)
+	default: // go_af_packet (Linux) / go_bpf (macOS)
 		exFlag := "0"
 		if excludeSSH {
 			exFlag = "1"

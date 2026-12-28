@@ -61,7 +61,10 @@ jobs:
           cache: true
 
       - name: Run Go tests
-        run: go test ./internal/...
+        run: go test ./internal/... ./cmd/webops-nethelper
+
+      - name: Build embedded webops-nethelper binaries
+        run: make build-helper
 
       - name: Cross-compile static binaries
         env:

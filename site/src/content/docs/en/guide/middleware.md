@@ -5,14 +5,19 @@ description: Add database connections and work with SQL, Redis, and Kafka.
 
 ## Add a connection
 
-Open **Data & Middleware Studio**, choose an engine, and enter the target address and credentials. Select the managed host, container, or local execution mode based on where the native client is installed. Test the connection before saving and enable read-only mode if you only need to inspect data.
+Open **Data & Middleware Studio** and select an engine (**MySQL, StarRocks, PostgreSQL, SQLite, ClickHouse, Redis/Valkey, or Apache Kafka**). Run one-click auto-discovery or fill in the target address, credentials, and host/container/local execution mode.
+
+- **`sudo` & user switching**: enable `sudo` or specify an OS/container user (such as `postgres` for local `sudo -u postgres psql` peer auth, or `docker exec -u`).
+- **CLI arguments configurator**: probe `--help` options directly from the target binary and fine-tune custom flags in a validated editor.
+- **Built-in Pure-Go SQLite**: operates local and remote SQLite files via embedded `modernc.org/sqlite` even when `sqlite3` is not installed on the target host.
+- The sidebar displays each connection's host badge with a host filter dropdown, and read-only mode can be enabled whenever inspection-only access is needed.
 
 ## Choose a workspace
 
 | Type | Common tasks |
 | --- | --- |
-| SQL | Browse table schemas, run queries, and inspect or export results. |
-| Redis / Valkey | Scan keys and inspect their values, types, and expiry. |
-| Kafka | Inspect topics and consumer groups and browse messages. |
+| SQL | Drag-and-drop schema explorer, syntax highlight/autocomplete, **Execute Selection**, **inline row & Row View editing**, and CSV / dialect-aware SQL / JSON / JSONL export & import. |
+| Redis / Valkey | Single-RTT paginated `SCAN`, visual & inline editors for all 6 data types, TTL management, quick console, and export/import. |
+| Kafka | Topic & consumer group management, 2-step safe offset reset (`--dry-run` → `--execute`), message search, WebSocket Live Tail, and official perf benchmarks. |
 
-WebOps uses the native client in the selected environment. If a connection fails, check the client path and credentials, and verify that the target is reachable from that environment.
+Click **Open CLI** at any time to jump straight into an authenticated interactive client session inside WebOps Terminal.

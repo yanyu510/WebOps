@@ -20,6 +20,10 @@ build-helper:
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64 ./cmd/webops-nethelper
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-arm64 ./cmd/webops-nethelper
+	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-darwin-arm64
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-amd64 ./cmd/webops-nethelper
+	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-darwin-amd64
 
 build-go: build-helper
 	mkdir -p bin

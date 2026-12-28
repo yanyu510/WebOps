@@ -20,21 +20,26 @@ import { toast } from '../../stores/feedbackStore';
 import type {
   NetDebugDNSResult,
   NetDebugHTTPResult,
+  NetDebugProtoServerSession,
   NetDebugRawResult,
   NetDebugSIPResult,
   NetDebugSavedProbe,
   NetDebugTLSResult,
 } from '../../types';
+import { ProtoServerPanel } from './ProtoServerPanel';
 
 interface Props {
   hostId: string;
+  useSudo: boolean;
   canEdit: boolean;
   onAskAI: (kind: string, summary: string) => void;
 }
 
-export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI }) => {
+export const ProtocolTesterTab: React.FC<Props> = ({ hostId, useSudo, canEdit, onAskAI }) => {
   const { L } = useI18n();
   const [protoTab, setProtoTab] = useState<'http' | 'tls' | 'dns' | 'sip' | 'raw'>('http');
+  const [roleMode, setRoleMode] = useState<'client' | 'server'>('client');
+  const [runningServerCount, setRunningServerCount] = useState(0);
   const [savedProbes, setSavedProbes] = useState<NetDebugSavedProbe[]>([]);
   const [saveName, setSaveName] = useState('');
 
@@ -360,36 +365,119 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
 
   const totalTiming = Math.max(0.1, httpRes?.timing.totalMs || 0.1);
 
+  const handleTestServerFromClient = (
+    sess: NetDebugProtoServerSession,
+    extra?: { password?: string; username?: string }
+  ) => {
+    const p = sess.protocol as 'http' | 'tls' | 'dns' | 'sip' | 'raw';
+    setProtoTab(p);
+    if (p === 'http') {
+      const scheme = sess.transport === 'https' ? 'https' : 'http';
+      setHttpUrl(`${scheme}://127.0.0.1:${sess.port}/health`);
+      setHttpInsecure(true);
+    } else if (p === 'tls') {
+      setTlsTarget('127.0.0.1');
+      setTlsPort(String(sess.port));
+    } else if (p === 'dns') {
+      setDnsDomain('test.webops.local');
+      setDnsServer(`127.0.0.1:${sess.port}`);
+      setDnsTcp(sess.transport === 'tcp');
+      setDnsTrace(false);
+    } else if (p === 'sip') {
+      setSipTransport(sess.transport === 'tcp' ? 'tcp' : 'udp');
+      setSipTarget('127.0.0.1');
+      setSipPort(String(sess.port));
+      if (sess.serverId) setSipToUser(sess.serverId);
+      if (sess.realm) setSipDomain(sess.realm);
+      if (sess.requireAuth) {
+        setSipMethod('REGISTER');
+        if (extra?.username) setSipUsername(extra.username);
+        if (extra?.password) setSipPassword(extra.password);
+      } else {
+        setSipMethod('OPTIONS');
+      }
+    } else if (p === 'raw') {
+      setRawProto(sess.transport === 'udp' ? 'udp' : sess.transport === 'ws' ? 'ws' : 'tcp');
+      setRawTarget('127.0.0.1');
+      setRawPort(String(sess.port));
+      setRawPayload('PING');
+      setRawTls(false);
+    }
+    setRoleMode('client');
+    toast.info(
+      L(
+        `已自动填入本地测试目标 127.0.0.1:${sess.port}，点击发送即可验证`,
+        `Prefilled client target 127.0.0.1:${sess.port}; click Send to verify`
+      )
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {/* Sub-mode Switch & Saved Presets */}
+      {/* Sub-mode Switch, Client/Server Toggle & Saved Presets */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[13px]">
-          {[
-            { id: 'http', icon: Globe, label: 'HTTP / HTTPS' },
-            { id: 'tls', icon: Lock, label: 'TLS / SSL' },
-            { id: 'dns', icon: Search, label: 'DNS' },
-            { id: 'sip', icon: PhoneCall, label: 'SIP' },
-            { id: 'raw', icon: Terminal, label: 'TCP / UDP / WS' },
-          ].map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setProtoTab(item.id as any)}
-                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
-                  protoTab === item.id ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {item.label}
-              </button>
-            );
-          })}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[13px]">
+            {[
+              { id: 'http', icon: Globe, label: 'HTTP / HTTPS' },
+              { id: 'tls', icon: Lock, label: 'TLS / SSL' },
+              { id: 'dns', icon: Search, label: 'DNS' },
+              { id: 'sip', icon: PhoneCall, label: 'SIP' },
+              { id: 'raw', icon: Terminal, label: 'TCP / UDP / WS' },
+            ].map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setProtoTab(item.id as any)}
+                  className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                    protoTab === item.id ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Client / Server Role Switch (applies to all 5 protocols) */}
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => setRoleMode('client')}
+              className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
+                roleMode === 'client'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {L('客户端 (发送)', 'Client (Send)')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setRoleMode('server')}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                roleMode === 'server'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {runningServerCount > 0 && (
+                <span className="h-2 w-2 animate-pulse rounded-full bg-[var(--status-ok)]" />
+              )}
+              <span>{L('服务端 (监听)', 'Server (Listen)')}</span>
+              {runningServerCount > 0 && (
+                <span className="rounded bg-[var(--status-ok-soft)] px-1 font-mono text-[10.5px] text-[var(--status-ok-text)]">
+                  {runningServerCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
-        {canEdit && (
+        {canEdit && roleMode === 'client' && (
           <div className="flex items-center gap-1.5">
             <input
               value={saveName}
@@ -409,8 +497,8 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
         )}
       </div>
 
-      {/* Saved presets strip */}
-      {savedProbes.length > 0 && (
+      {/* Saved presets strip (Client mode) */}
+      {roleMode === 'client' && savedProbes.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
           <span className="text-[var(--text-muted)]">{L('已存预设:', 'Presets:')}</span>
           {savedProbes.map((p) => (
@@ -440,8 +528,21 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
         </div>
       )}
 
+      {/* Unified Server Mode (HTTP/HTTPS, TLS, DNS, SIP, TCP/UDP/WS) */}
+      {roleMode === 'server' && (
+        <ProtoServerPanel
+          hostId={hostId}
+          protocol={protoTab}
+          useSudo={useSudo}
+          canEdit={canEdit}
+          onSessionsChange={setRunningServerCount}
+          onTestFromClient={handleTestServerFromClient}
+          onAskAI={onAskAI}
+        />
+      )}
+
       {/* 1. HTTP / HTTPS Tester with Timing Waterfall */}
-      {protoTab === 'http' && (
+      {roleMode === 'client' && protoTab === 'http' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runHTTP} className="ops-card space-y-2.5 rounded-xl p-3.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -623,7 +724,7 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
       )}
 
       {/* 2. TLS / SSL Inspector */}
-      {protoTab === 'tls' && (
+      {roleMode === 'client' && protoTab === 'tls' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runTLS} className="ops-card flex flex-wrap items-center gap-2.5 rounded-xl p-3.5">
             <input
@@ -721,7 +822,7 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
       )}
 
       {/* 3. DNS Diagnostics */}
-      {protoTab === 'dns' && (
+      {roleMode === 'client' && protoTab === 'dns' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runDNS} className="ops-card flex flex-wrap items-center gap-2.5 rounded-xl p-3.5">
             <input
@@ -816,7 +917,7 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
       )}
 
       {/* 4. SIP Signaling Tester (UDP / TCP / TLS, Digest MD5, GB28181) */}
-      {protoTab === 'sip' && (
+      {roleMode === 'client' && protoTab === 'sip' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runSIP} className="ops-card space-y-2.5 rounded-xl p-3.5">
             <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
@@ -1158,7 +1259,7 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
       )}
 
       {/* 5. Raw TCP / UDP / WebSocket Tester */}
-      {protoTab === 'raw' && (
+      {roleMode === 'client' && protoTab === 'raw' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runRaw} className="ops-card space-y-2.5 rounded-xl p-3.5">
             <div className="flex flex-wrap items-center gap-2">

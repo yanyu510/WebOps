@@ -53,7 +53,7 @@ chmod 700 "$__webops_sd/ap"
 export SUDO_ASKPASS="$__webops_sd/ap"
 sudo() {
   for __a in "$@"; do
-    case "$__a" in -S|--stdin|-A|--askpass) command sudo "$@"; return $?;; esac
+    case "$__a" in -S|--stdin|-A|--askpass|-n|--non-interactive) command sudo "$@"; return $?;; esac
   done
   command sudo -A "$@"
 }

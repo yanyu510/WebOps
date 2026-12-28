@@ -34,6 +34,7 @@ type Manager struct {
 	mu            sync.RWMutex
 	activeCaps    map[string]*liveCapture
 	echoListeners map[string]*echoControl
+	protoServers  map[string]*protoServerControl
 
 	helperMu    sync.Mutex
 	helperCache map[string]cachedRemoteHelper
@@ -48,6 +49,7 @@ func NewManager(store *db.Store, sshMgr *sshmgr.Manager, dataDir string) *Manage
 		captureDir:    capDir,
 		activeCaps:    make(map[string]*liveCapture),
 		echoListeners: make(map[string]*echoControl),
+		protoServers:  make(map[string]*protoServerControl),
 		helperCache:   make(map[string]cachedRemoteHelper),
 	}
 }
@@ -66,12 +68,19 @@ func (m *Manager) Close() {
 	for _, e := range m.echoListeners {
 		echos = append(echos, e)
 	}
+	pSrvs := make([]*protoServerControl, 0, len(m.protoServers))
+	for _, ps := range m.protoServers {
+		pSrvs = append(pSrvs, ps)
+	}
 	m.mu.Unlock()
 	for _, c := range caps {
 		c.Stop()
 	}
 	for _, e := range echos {
 		e.Stop()
+	}
+	for _, ps := range pSrvs {
+		ps.Stop()
 	}
 }
 

@@ -1233,8 +1233,8 @@ export const CaptureWorkbench: React.FC<Props> = ({
           </p>
           <p className="mt-1 max-w-md text-[13px] text-[var(--text-muted)]">
             {L(
-              `在上方点击「开始抓包」从 ${hostName || '目标主机'} 实时抓包（无 tcpdump 时自动启用内嵌纯 Go AF_PACKET 引擎），或切换「多主机/多容器分屏抓包」进行多节点联调，或直接导入 Wireshark .pcap / .pcapng 文件分析。`,
-              `Click Start Capture to sniff live traffic on ${hostName || 'the target host'} (auto-uses embedded pure-Go AF_PACKET when tcpdump is absent), switch to Multi-Host / Container Split mode, or import a Wireshark .pcap/.pcapng file.`
+              `在上方点击「开始抓包」从 ${hostName || '目标主机'} 实时抓包（无 tcpdump 时自动启用内嵌纯 Go AF_PACKET / macOS BSD BPF 引擎），或切换「多主机/多容器分屏抓包」进行多节点联调，或直接导入 Wireshark .pcap / .pcapng 文件分析。`,
+              `Click Start Capture to sniff live traffic on ${hostName || 'the target host'} (auto-uses embedded pure-Go AF_PACKET on Linux or BSD BPF on macOS when tcpdump is absent), switch to Multi-Host / Container Split mode, or import a Wireshark .pcap/.pcapng file.`
             )}
           </p>
         </div>

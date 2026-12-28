@@ -136,6 +136,7 @@ func NewServer(
 		mfaState:     newMFAStateStore(),
 		webauthn:     newWebAuthnStateStore(),
 	}
+	s.fwMgr.SetHelperRunner(s.netDebug)
 	s.upgrader = websocket.Upgrader{
 		ReadBufferSize:  8192,
 		WriteBufferSize: 8192,
@@ -438,6 +439,9 @@ func (s *Server) Router() *gin.Engine {
 			authed.GET("/network/:hostId/firewall/versions", s.handleListFirewallVersions)
 			authed.GET("/network/:hostId/firewall/diff", s.handleDiffFirewallVersions)
 			authed.POST("/network/:hostId/firewall/simulate", s.handleSimulatePacket)
+			authed.GET("/network/:hostId/conntrack", s.handleListConntrack)
+			op.POST("/network/:hostId/conntrack/delete", s.handleDeleteConntrack)
+			op.POST("/network/:hostId/conntrack/update", s.handleUpdateConntrack)
 			op.POST("/network/:hostId/firewall/apply", s.handleApplyFirewall)
 			op.POST("/network/:hostId/firewall/confirm", s.handleConfirmFirewall)
 			op.POST("/network/:hostId/firewall/rollback", s.handleRollbackFirewall)
@@ -475,6 +479,11 @@ func (s *Server) Router() *gin.Engine {
 			op.POST("/netdebug/probe/dns", s.handleNetDebugProbeDNS)
 			op.POST("/netdebug/probe/sip", s.handleNetDebugProbeSIP)
 			op.POST("/netdebug/probe/raw", s.handleNetDebugProbeRaw)
+			authed.GET("/netdebug/proto-servers", s.handleNetDebugListProtoServers)
+			authed.GET("/netdebug/proto-servers/:id", s.handleNetDebugGetProtoServer)
+			op.POST("/netdebug/proto-servers", s.handleNetDebugStartProtoServer)
+			op.POST("/netdebug/proto-servers/:id/stop", s.handleNetDebugStopProtoServer)
+			op.POST("/netdebug/proto-servers/:id/clear", s.handleNetDebugClearProtoServer)
 			op.POST("/netdebug/diag/path", s.handleNetDebugPathDiag)
 			authed.GET("/netdebug/:hostId/kernel", s.handleNetDebugKernelNetstack)
 			op.POST("/netdebug/diag/bandwidth", s.handleNetDebugBandwidth)

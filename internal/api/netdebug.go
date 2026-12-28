@@ -609,6 +609,61 @@ func (s *Server) handleNetDebugProbeSIP(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+// ---- Unified Protocol Mock Servers (HTTP/HTTPS, TLS, DNS, SIP, TCP/UDP/WS) ----
+
+func (s *Server) handleNetDebugListProtoServers(c *gin.Context) {
+	hostID := strings.TrimSpace(c.Query("hostId"))
+	protocol := strings.TrimSpace(c.Query("protocol"))
+	c.JSON(http.StatusOK, s.netDebug.ListProtoServers(hostID, protocol))
+}
+
+func (s *Server) handleNetDebugStartProtoServer(c *gin.Context) {
+	var req netdebug.ProtoServerRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	host, err := s.store.GetHost(req.HostID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	sess, err := s.netDebug.StartProtoServer(c.Request.Context(), host, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, "netdebug.proto_server.start", "host", host.Name, gin.H{
+		"protocol":  sess.Protocol,
+		"transport": sess.Transport,
+		"port":      sess.Port,
+	}, "success")
+	c.JSON(http.StatusCreated, sess)
+}
+
+func (s *Server) handleNetDebugGetProtoServer(c *gin.Context) {
+	sess, ok := s.netDebug.GetProtoServer(c.Param("id"))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "protocol server session not found"})
+		return
+	}
+	c.JSON(http.StatusOK, sess)
+}
+
+func (s *Server) handleNetDebugStopProtoServer(c *gin.Context) {
+	id := c.Param("id")
+	stopped := s.netDebug.StopProtoServer(id)
+	sess, _ := s.netDebug.GetProtoServer(id)
+	c.JSON(http.StatusOK, gin.H{"stopped": stopped, "session": sess})
+}
+
+func (s *Server) handleNetDebugClearProtoServer(c *gin.Context) {
+	id := c.Param("id")
+	cleared := s.netDebug.ClearProtoServerMessages(id)
+	sess, _ := s.netDebug.GetProtoServer(id)
+	c.JSON(http.StatusOK, gin.H{"cleared": cleared, "session": sess})
+}
+
 // ---- Path, Kernel Netstack & Node-to-Node Bandwidth ----
 
 func (s *Server) handleNetDebugPathDiag(c *gin.Context) {
@@ -718,35 +773,50 @@ func (s *Server) handleNetDebugDeleteSavedProbe(c *gin.Context) {
 
 func (s *Server) handleNetDebugAIDiagnose(c *gin.Context) {
 	var req struct {
-		Kind     string `json:"kind" binding:"required"` // capture | http | tls | dns | path | kernel | sockets
-		HostName string `json:"hostName"`
-		Summary  string `json:"summary" binding:"required"`
-		Question string `json:"question"`
+		Kind     string           `json:"kind" binding:"required"` // capture | multi-host-capture | http | tls | dns | sip | path | kernel
+		HostName string           `json:"hostName"`
+		Summary  string           `json:"summary"`
+		Question string           `json:"question"`
+		Messages []ai.ChatMessage `json:"messages"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	lang := reqLang(c)
-	summary := req.Summary
-	if len(summary) > 8000 {
-		summary = summary[:8000] + "\n...(truncated)"
+	summary := strings.TrimSpace(req.Summary)
+	if len(summary) > 16000 {
+		summary = summary[:16000] + "\n...(truncated)"
 	}
-	q := strings.TrimSpace(req.Question)
-	if q == "" {
-		q = i18n.L(lang,
+
+	var msgs []ai.ChatMessage
+	for _, m := range req.Messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		content := strings.TrimSpace(m.Content)
+		if (role != "user" && role != "assistant") || content == "" {
+			continue
+		}
+		msgs = append(msgs, ai.ChatMessage{Role: role, Content: content})
+	}
+	if len(msgs) > 20 {
+		msgs = msgs[len(msgs)-20:]
+	}
+	if q := strings.TrimSpace(req.Question); q != "" {
+		msgs = append(msgs, ai.ChatMessage{Role: "user", Content: q})
+	}
+	if len(msgs) == 0 {
+		defaultQ := i18n.L(lang,
 			fmt.Sprintf("请根据以下 %s 网络调试诊断数据，分析可能存在的根因、瓶颈或异常，并给出可执行的排查与修复建议（包含具体 Linux 命令或 sysctl/防火墙建议）。", req.Kind),
 			fmt.Sprintf("Analyze the following %s network diagnostic telemetry, identify likely root causes, bottlenecks, or anomalies, and provide actionable troubleshooting and remediation commands.", req.Kind),
 		)
+		msgs = append(msgs, ai.ChatMessage{Role: "user", Content: defaultQ})
 	}
 
 	resp, err := s.aiEngine.Chat(c.Request.Context(), ai.ChatRequest{
 		HostName:        req.HostName,
 		TerminalContext: summary,
 		Lang:            lang,
-		Messages: []ai.ChatMessage{
-			{Role: "user", Content: q},
-		},
+		Messages:        msgs,
 	})
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

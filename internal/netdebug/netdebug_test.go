@@ -421,3 +421,114 @@ func TestSIPAndSDPDissectAndFilter(t *testing.T) {
 		t.Fatalf("expected 401 to match 'sip' but not 'sdp'")
 	}
 }
+
+func TestDarwinNetDebugSupport(t *testing.T) {
+	// 1. Darwin sockets fallback parser
+	darwinSockOut := "ENGINE=darwin_netstat\n" +
+		"Active Internet connections (including servers)\n" +
+		"Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state  options           gencnt    flags   flags1 usecnt rtncnt fltrs\n" +
+		"tcp4       0      0  192.168.1.5.54001      1.1.1.1.443            ESTABLISHED          500          600  131072  131072 Google Chrome He:2048   00182 00000008 00000000000279b9 00000080 04000900      2      0 000000\n" +
+		"udp46      0      0  *.5353                 *.*                                           0            0  786896    9216     mDNSResponder:210   00100 00000204 000000000000988a 00000000 00000800      1      0 000000\n"
+	sres := ParseSocketsOutput(darwinSockOut)
+	if sres.Engine != "darwin_netstat" || sres.Total != 2 {
+		t.Fatalf("unexpected darwin sockets result: %+v", sres)
+	}
+	if sres.Sockets[0].Process != "Google Chrome He" || sres.Sockets[0].PID != 2048 || sres.Sockets[0].RemotePort != 443 {
+		t.Fatalf("unexpected darwin tcp socket: %+v", sres.Sockets[0])
+	}
+	if sres.Sockets[1].Protocol != "udp" || sres.Sockets[1].LocalPort != 5353 || sres.Sockets[1].PID != 210 {
+		t.Fatalf("unexpected darwin udp socket: %+v", sres.Sockets[1])
+	}
+
+	// 2. Darwin kernel netstack parser (`netstat -ibn`, `netstat -s`, `sysctl`)
+	darwinKern := `===OS===
+darwin
+===DARWIN_IFACES===
+Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+lo0        16384 <Link#1>                         10968     0    8256690    10968     0    8256690     0
+en0        1500  <Link#4>    aa:bb:cc:dd:ee:ff     5000     3    4000000     4500     0    3200000     0
+en0        1500  192.168.1     192.168.1.5         5000     -    4000000     4500     -    3200000     -
+===DARWIN_TCP_STATS===
+tcp:
+	5000 packets sent
+		150 data packets (15000 bytes) retransmitted
+	4800 packets received
+	2 listen queue overflows
+===DARWIN_UDP_STATS===
+udp:
+	1200 datagrams received
+		4 dropped due to full socket buffers
+	900 datagrams output
+===SYSCTL===
+kern.ipc.somaxconn=128
+net.inet.ip.forwarding=0
+`
+	kres := ParseKernelNetstack(darwinKern, "en")
+	if kres.Engine != "darwin_netstat+sysctl" || len(kres.Interfaces) != 2 {
+		t.Fatalf("unexpected darwin kernel interfaces: engine=%s ifaces=%+v", kres.Engine, kres.Interfaces)
+	}
+	if kres.Interfaces[1].Name != "en0" || kres.Interfaces[1].RxErrs != 3 || kres.Interfaces[1].RxBytes != 4000000 {
+		t.Fatalf("unexpected darwin en0 counters: %+v", kres.Interfaces[1])
+	}
+	if kres.TCPStats["OutSegs"] != 5000 || kres.TCPStats["RetransSegs"] != 150 || kres.TCPStats["ListenOverflows"] != 2 {
+		t.Fatalf("unexpected darwin tcp stats: %+v", kres.TCPStats)
+	}
+	if kres.UDPStats["RcvbufErrors"] != 4 || kres.Sysctl["kern.ipc.somaxconn"] != "128" {
+		t.Fatalf("unexpected darwin udp/sysctl: udp=%+v sysctl=%+v", kres.UDPStats, kres.Sysctl)
+	}
+	if len(kres.Alerts) < 4 {
+		t.Fatalf("expected >=4 darwin kernel alerts (NIC errs, ListenOverflows, RetransRate, UDP RcvbufErrors), got %d: %+v", len(kres.Alerts), kres.Alerts)
+	}
+
+	// 3. Darwin capture script handles `go_bpf` and macOS `tcpdump -i any` auto-resolution
+	bpfScript := buildRemoteCaptureScript("go_bpf", "/Users/ops/.cache/webops/webops-nethelper-abc123", "any", 0, 1600, 300, 30, true, "port 443")
+	if !strings.Contains(bpfScript, `exec '/Users/ops/.cache/webops/webops-nethelper-abc123' capture 'any' 1600 300 30 '1' 'port 443'`) {
+		t.Fatalf("unexpected go_bpf script:\n%s", bpfScript)
+	}
+	tcpdumpScript := buildRemoteCaptureScript("tcpdump", "", "any", 0, 1600, 300, 30, true, "")
+	if !strings.Contains(tcpdumpScript, `route -n get default`) || !strings.Contains(tcpdumpScript, `gtimeout`) {
+		t.Fatalf("expected Darwin tcpdump any-interface fallback & gtimeout support:\n%s", tcpdumpScript)
+	}
+}
+
+func TestNormalizeProtoServerConfig(t *testing.T) {
+	// Valid defaults across all 5 protocols
+	cases := []struct {
+		req       ProtoServerRequest
+		wantProto string
+		wantTrans string
+		wantPort  int
+	}{
+		{ProtoServerRequest{Protocol: "http"}, "http", "http", 18080},
+		{ProtoServerRequest{Protocol: "http", Transport: "https"}, "http", "https", 18443},
+		{ProtoServerRequest{Protocol: "tls"}, "tls", "tls", 18443},
+		{ProtoServerRequest{Protocol: "dns"}, "dns", "udp", 15353},
+		{ProtoServerRequest{Protocol: "dns", Transport: "tcp"}, "dns", "tcp", 15353},
+		{ProtoServerRequest{Protocol: "sip"}, "sip", "udp", 5060},
+		{ProtoServerRequest{Protocol: "sip", Transport: "tcp", Port: 5070}, "sip", "tcp", 5070},
+		{ProtoServerRequest{Protocol: "raw", Transport: "ws"}, "raw", "ws", 19090},
+	}
+	for _, tc := range cases {
+		_, p, tr, _, port, _, err := normalizeProtoServerConfig(tc.req)
+		if err != nil {
+			t.Fatalf("normalizeProtoServerConfig(%+v) failed: %v", tc.req, err)
+		}
+		if p != tc.wantProto || tr != tc.wantTrans || port != tc.wantPort {
+			t.Fatalf("got (%s,%s,%d) want (%s,%s,%d)", p, tr, port, tc.wantProto, tc.wantTrans, tc.wantPort)
+		}
+	}
+
+	// Reject unsupported protocol, invalid port, and CRLF header injection
+	if _, _, _, _, _, _, err := normalizeProtoServerConfig(ProtoServerRequest{Protocol: "ftp"}); err == nil {
+		t.Fatal("expected unsupported protocol to fail")
+	}
+	if _, _, _, _, _, _, err := normalizeProtoServerConfig(ProtoServerRequest{Protocol: "http", Port: 70000}); err == nil {
+		t.Fatal("expected out-of-range port to fail")
+	}
+	if _, _, _, _, _, _, err := normalizeProtoServerConfig(ProtoServerRequest{
+		Protocol: "http",
+		Headers:  map[string]string{"X-Test": "ok\r\nInjected: bad"},
+	}); err == nil {
+		t.Fatal("expected CRLF header injection to fail")
+	}
+}

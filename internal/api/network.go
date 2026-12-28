@@ -267,3 +267,82 @@ func (s *Server) handleConnectivityMatrix(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, res)
 }
+
+// ---- Docker Conntrack Link & Zombie Management ----
+
+func (s *Server) handleListConntrack(c *gin.Context) {
+	host, err := s.store.GetHost(c.Param("hostId"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	dockerOnly := true
+	rawDockerOnly := strings.ToLower(strings.TrimSpace(c.Query("dockerOnly")))
+	if rawDockerOnly == "false" || rawDockerOnly == "0" || rawDockerOnly == "no" {
+		dockerOnly = false
+	}
+	res, err := s.fwMgr.InspectDockerConntrack(c.Request.Context(), host, dockerOnly, reqLang(c), parseUseSudoQuery(c, true))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteConntrack(c *gin.Context) {
+	host, err := s.store.GetHost(c.Param("hostId"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	var req model.ConntrackDeleteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	useSudo := resolveUseSudoFlag(req.UseSudo, c, true)
+	res, err := s.fwMgr.DeleteConntrackEntries(c.Request.Context(), host, req, reqLang(c), useSudo)
+	if err != nil {
+		s.recordAudit(c, "conntrack.delete", "host", host.Name, gin.H{"count": len(req.Entries), "error": err.Error()}, "failed")
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "result": res})
+		return
+	}
+	s.recordAudit(c, "conntrack.delete", "host", host.Name, gin.H{
+		"requested": len(req.Entries),
+		"deleted":   res.Deleted,
+		"failed":    res.Failed,
+	}, "success")
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateConntrack(c *gin.Context) {
+	host, err := s.store.GetHost(c.Param("hostId"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	var req model.ConntrackUpdateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	useSudo := resolveUseSudoFlag(req.UseSudo, c, true)
+	res, err := s.fwMgr.UpdateConntrackEntry(c.Request.Context(), host, req, reqLang(c), useSudo)
+	action := "conntrack.update"
+	if strings.EqualFold(strings.TrimSpace(req.Mode), "replace") {
+		action = "conntrack.replace"
+	}
+	if err != nil {
+		s.recordAudit(c, action, "host", host.Name, gin.H{"protocol": req.Target.Protocol, "origSrc": req.Target.OrigSrc, "origDst": req.Target.OrigDst, "error": err.Error()}, "failed")
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, action, "host", host.Name, gin.H{
+		"mode":     req.Mode,
+		"protocol": req.Target.Protocol,
+		"origSrc":  req.Target.OrigSrc,
+		"origDst":  req.Target.OrigDst,
+		"command":  res.Command,
+	}, "success")
+	c.JSON(http.StatusOK, res)
+}

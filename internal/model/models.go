@@ -537,6 +537,142 @@ type ConnectivityMatrixResult struct {
 	Cells []ConnectivityCell `json:"cells"`
 }
 
+// ---------- Docker Conntrack Link & Zombie Diagnostics ----------
+
+type DockerConntrackContainer struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Image   string   `json:"image,omitempty"`
+	Network string   `json:"network,omitempty"`
+	IPs     []string `json:"ips"`
+	State   string   `json:"state,omitempty"`
+}
+
+type DockerConntrackNetwork struct {
+	Name    string `json:"name"`
+	Driver  string `json:"driver,omitempty"`
+	Subnet  string `json:"subnet"`
+	Gateway string `json:"gateway,omitempty"`
+}
+
+type ConntrackEntry struct {
+	ID            string   `json:"id"`
+	CTID          string   `json:"ctId,omitempty"`
+	Family        string   `json:"family"` // ipv4 | ipv6
+	Protocol      string   `json:"protocol"`
+	ProtoNum      int      `json:"protoNum,omitempty"`
+	Timeout       int      `json:"timeout"`
+	State         string   `json:"state,omitempty"`
+	OrigSrc       string   `json:"origSrc"`
+	OrigDst       string   `json:"origDst"`
+	OrigSport     int      `json:"origSport,omitempty"`
+	OrigDport     int      `json:"origDport,omitempty"`
+	ReplySrc      string   `json:"replySrc"`
+	ReplyDst      string   `json:"replyDst"`
+	ReplySport    int      `json:"replySport,omitempty"`
+	ReplyDport    int      `json:"replyDport,omitempty"`
+	ICMPType      int      `json:"icmpType,omitempty"`
+	ICMPCode      int      `json:"icmpCode,omitempty"`
+	ICMPID        int      `json:"icmpId,omitempty"`
+	HasICMP       bool     `json:"hasIcmp,omitempty"`
+	PacketsOrig   uint64   `json:"packetsOrig,omitempty"`
+	BytesOrig     uint64   `json:"bytesOrig,omitempty"`
+	PacketsReply  uint64   `json:"packetsReply,omitempty"`
+	BytesReply    uint64   `json:"bytesReply,omitempty"`
+	Flags         []string `json:"flags,omitempty"`
+	Mark          string   `json:"mark,omitempty"`
+	Zone          int      `json:"zone,omitempty"`
+	Use           int      `json:"use,omitempty"`
+	RawLine       string   `json:"rawLine"`
+	IsDocker      bool     `json:"isDocker"`
+	NATType       string   `json:"natType"` // NONE, DNAT, SNAT, DNAT+SNAT
+	ContainerID   string   `json:"containerId,omitempty"`
+	ContainerName string   `json:"containerName,omitempty"`
+	DockerNetwork string   `json:"dockerNetwork,omitempty"`
+	LinkSummary   string   `json:"linkSummary,omitempty"`
+	IsZombie      bool     `json:"isZombie"`
+	ZombieLevel   string   `json:"zombieLevel,omitempty"`   // critical, warn
+	ZombieReasons []string `json:"zombieReasons,omitempty"` // dead_container_ip, unreplied, stale_tcp
+	DeadIPs       []string `json:"deadIps,omitempty"`
+}
+
+type ConntrackSummary struct {
+	TotalTableCount int  `json:"totalTableCount"`
+	TableMax        int  `json:"tableMax"`
+	ReturnedCount   int  `json:"returnedCount"`
+	DockerCount     int  `json:"dockerCount"`
+	ZombieCount     int  `json:"zombieCount"`
+	DeadIPCount     int  `json:"deadIpCount"`
+	UnrepliedCount  int  `json:"unrepliedCount"`
+	StaleTCPCount   int  `json:"staleTcpCount"`
+	NATCount        int  `json:"natCount"`
+	Truncated       bool `json:"truncated"`
+}
+
+type ConntrackListResult struct {
+	HostID        string                     `json:"hostId"`
+	OS            string                     `json:"os"`
+	Source        string                     `json:"source"` // conntrack | proc_nf_conntrack | unsupported | unavailable
+	ToolAvailable bool                       `json:"toolAvailable"`
+	DockerRunning bool                       `json:"dockerRunning"`
+	DockerOnly    bool                       `json:"dockerOnly"`
+	Summary       ConntrackSummary           `json:"summary"`
+	Networks      []DockerConntrackNetwork   `json:"networks"`
+	Containers    []DockerConntrackContainer `json:"containers"`
+	Entries       []ConntrackEntry           `json:"entries"`
+	Warnings      []string                   `json:"warnings"`
+	CollectedAt   time.Time                  `json:"collectedAt"`
+}
+
+type ConntrackTuple struct {
+	Family     string `json:"family,omitempty"` // ipv4 | ipv6
+	Protocol   string `json:"protocol" binding:"required"`
+	OrigSrc    string `json:"origSrc" binding:"required"`
+	OrigDst    string `json:"origDst" binding:"required"`
+	OrigSport  int    `json:"origSport,omitempty"`
+	OrigDport  int    `json:"origDport,omitempty"`
+	ReplySrc   string `json:"replySrc,omitempty"`
+	ReplyDst   string `json:"replyDst,omitempty"`
+	ReplySport int    `json:"replySport,omitempty"`
+	ReplyDport int    `json:"replyDport,omitempty"`
+	ICMPType   int    `json:"icmpType,omitempty"`
+	ICMPCode   int    `json:"icmpCode,omitempty"`
+	ICMPID     int    `json:"icmpId,omitempty"`
+	HasICMP    bool   `json:"hasIcmp,omitempty"`
+	Zone       int    `json:"zone,omitempty"`
+}
+
+type ConntrackDeleteRequest struct {
+	Entries []ConntrackTuple `json:"entries" binding:"required"`
+	UseSudo *bool            `json:"useSudo,omitempty"`
+}
+
+type ConntrackUpdateRequest struct {
+	Mode         string         `json:"mode"` // update (conntrack -U) | replace (conntrack -D + -I)
+	Target       ConntrackTuple `json:"target" binding:"required"`
+	Timeout      *int           `json:"timeout,omitempty"`
+	Mark         string         `json:"mark,omitempty"`
+	State        string         `json:"state,omitempty"`
+	Status       string         `json:"status,omitempty"`
+	NewDstNAT    string         `json:"newDstNat,omitempty"`
+	NewSrcNAT    string         `json:"newSrcNat,omitempty"`
+	NewOrigSrc   string         `json:"newOrigSrc,omitempty"`
+	NewOrigDst   string         `json:"newOrigDst,omitempty"`
+	NewOrigSport int            `json:"newOrigSport,omitempty"`
+	NewOrigDport int            `json:"newOrigDport,omitempty"`
+	UseSudo      *bool          `json:"useSudo,omitempty"`
+}
+
+type ConntrackActionResult struct {
+	OK      bool     `json:"ok"`
+	Deleted int      `json:"deleted,omitempty"`
+	Updated int      `json:"updated,omitempty"`
+	Failed  int      `json:"failed,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Output  string   `json:"output,omitempty"`
+	Errors  []string `json:"errors,omitempty"`
+}
+
 // ---------- Middleware & Database Studio (SSH-CLI Orchestration) ----------
 
 type MiddlewareConnection struct {

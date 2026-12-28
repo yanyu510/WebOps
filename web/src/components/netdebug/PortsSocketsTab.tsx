@@ -3,18 +3,14 @@ import {
   Activity,
   Loader2,
   Play,
-  Radio,
   RefreshCw,
   Search,
-  Sparkles,
-  Square,
   Radar,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { toast } from '../../stores/feedbackStore';
 import type {
-  NetDebugEchoSession,
   NetDebugPortScanResult,
   NetDebugSocketResult,
 } from '../../types';
@@ -24,7 +20,6 @@ interface Props {
   useSudo: boolean;
   canEdit: boolean;
   onCapturePort: (port: number, proto: string) => void;
-  onAskAI: (kind: string, summary: string) => void;
 }
 
 export const PortsSocketsTab: React.FC<Props> = ({
@@ -32,10 +27,9 @@ export const PortsSocketsTab: React.FC<Props> = ({
   useSudo,
   canEdit,
   onCapturePort,
-  onAskAI,
 }) => {
   const { L } = useI18n();
-  const [subMode, setSubMode] = useState<'sockets' | 'scanner' | 'echo'>('sockets');
+  const [subMode, setSubMode] = useState<'sockets' | 'scanner'>('sockets');
 
   // Sockets state
   const [sockRes, setSockRes] = useState<NetDebugSocketResult | null>(null);
@@ -51,14 +45,6 @@ export const PortsSocketsTab: React.FC<Props> = ({
   const [scanning, setScanning] = useState(false);
   const [scanRes, setScanRes] = useState<NetDebugPortScanResult | null>(null);
 
-  // Ephemeral Echo listener state
-  const [echoProto, setEchoProto] = useState<'tcp' | 'udp'>('tcp');
-  const [echoBind, setEchoBind] = useState('0.0.0.0');
-  const [echoPort, setEchoPort] = useState('19090');
-  const [echoDur, setEchoDur] = useState(45);
-  const [startingEcho, setStartingEcho] = useState(false);
-  const [echoSessions, setEchoSessions] = useState<NetDebugEchoSession[]>([]);
-
   const loadSockets = useCallback(async () => {
     if (!hostId) return;
     setLoadingSocks(true);
@@ -72,28 +58,11 @@ export const PortsSocketsTab: React.FC<Props> = ({
     }
   }, [hostId, useSudo, L]);
 
-  const loadEchos = useCallback(async () => {
-    if (!hostId) return;
-    try {
-      const list = await api.get<NetDebugEchoSession[]>(`/api/netdebug/echo?hostId=${encodeURIComponent(hostId)}`);
-      setEchoSessions(list || []);
-    } catch {
-      // ignore
-    }
-  }, [hostId]);
-
   useEffect(() => {
     if (hostId && subMode === 'sockets') {
       void loadSockets();
     }
   }, [hostId, subMode, loadSockets]);
-
-  useEffect(() => {
-    if (!hostId || subMode !== 'echo') return;
-    void loadEchos();
-    const timer = window.setInterval(() => void loadEchos(), 2500);
-    return () => window.clearInterval(timer);
-  }, [hostId, subMode, loadEchos]);
 
   const filteredSockets = useMemo(() => {
     if (!sockRes) return [];
@@ -132,43 +101,6 @@ export const PortsSocketsTab: React.FC<Props> = ({
     }
   };
 
-  const startEcho = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!hostId) return;
-    const p = Number(echoPort);
-    if (!p || p < 1 || p > 65535) {
-      toast.error(L('请输入合法端口 (1-65535)', 'Enter a valid port (1-65535)'));
-      return;
-    }
-    setStartingEcho(true);
-    try {
-      const s = await api.post<NetDebugEchoSession>('/api/netdebug/echo', {
-        hostId,
-        protocol: echoProto,
-        bindAddr: echoBind.trim() || '0.0.0.0',
-        port: p,
-        durationSec: echoDur,
-        useSudo: p < 1024 ? true : useSudo,
-      });
-      setEchoSessions((prev) => [s, ...prev]);
-      toast.success(L(`临时监听已启动：${s.protocol.toUpperCase()} :${s.port}`, `Echo listener started on ${s.protocol.toUpperCase()} :${s.port}`));
-    } catch (err: any) {
-      toast.error(err?.message || L('启动临时监听失败', 'Failed to start listener'));
-    } finally {
-      setStartingEcho(false);
-    }
-  };
-
-  const stopEcho = async (id: string) => {
-    try {
-      await api.post(`/api/netdebug/echo/${id}/stop`, {});
-      void loadEchos();
-      toast.success(L('监听已停止', 'Listener stopped'));
-    } catch (err: any) {
-      toast.error(err?.message || L('停止失败', 'Stop failed'));
-    }
-  };
-
   const stateKeys = ['LISTEN', 'ESTABLISHED', 'TIME-WAIT', 'CLOSE-WAIT', 'SYN-RECV', 'FIN-WAIT-2'];
 
   return (
@@ -196,16 +128,6 @@ export const PortsSocketsTab: React.FC<Props> = ({
             <Radar className="h-3.5 w-3.5" />
             {L('端口扫描与指纹识别', 'Port Scanner & Banner')}
           </button>
-          <button
-            type="button"
-            onClick={() => setSubMode('echo')}
-            className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
-              subMode === 'echo' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
-            }`}
-          >
-            <Radio className="h-3.5 w-3.5" />
-            {L('临时探测监听端口', 'Ephemeral Echo Port')}
-          </button>
         </div>
 
         {subMode === 'sockets' && (
@@ -215,32 +137,6 @@ export const PortsSocketsTab: React.FC<Props> = ({
                 {L('采集引擎', 'Engine')}: {sockRes.engine} · {sockRes.total} sockets
               </span>
             )}
-            <button
-              type="button"
-              disabled={!sockRes}
-              onClick={() => {
-                if (!sockRes) return;
-                onAskAI(
-                  'sockets',
-                  JSON.stringify(
-                    {
-                      host: sockRes.hostName,
-                      engine: sockRes.engine,
-                      stateCounts: sockRes.stateCounts,
-                      highQueueOrRetrans: sockRes.sockets
-                        .filter((s) => s.recvQ > 0 || s.sendQ > 0 || (s.retrans || 0) > 0 || s.state === 'CLOSE-WAIT')
-                        .slice(0, 30),
-                    },
-                    null,
-                    2
-                  )
-                );
-              }}
-              className="flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-text)] disabled:opacity-40"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              {L('AI 诊断', 'AI Diagnose')}
-            </button>
             <button
               type="button"
               disabled={loadingSocks || !hostId}
@@ -475,104 +371,6 @@ export const PortsSocketsTab: React.FC<Props> = ({
               </div>
             </div>
           )}
-        </div>
-      )}
-
-      {/* Mode 3: Ephemeral Echo / Sink Port Listener */}
-      {subMode === 'echo' && (
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
-          <form onSubmit={startEcho} className="ops-card flex flex-wrap items-center gap-2.5 rounded-xl p-3.5">
-            <select
-              value={echoProto}
-              onChange={(e) => setEchoProto(e.target.value as 'tcp' | 'udp')}
-              className="ops-input rounded-lg px-2.5 py-1.5 text-[13px]"
-            >
-              <option value="tcp">TCP Echo</option>
-              <option value="udp">UDP Echo</option>
-            </select>
-            <input
-              value={echoBind}
-              onChange={(e) => setEchoBind(e.target.value)}
-              placeholder="0.0.0.0"
-              className="ops-input w-36 rounded-lg px-3 py-1.5 font-mono text-[13px]"
-            />
-            <input
-              value={echoPort}
-              onChange={(e) => setEchoPort(e.target.value)}
-              placeholder={L('监听端口', 'Port')}
-              className="ops-input w-28 rounded-lg px-3 py-1.5 font-mono text-[13px]"
-            />
-            <div className="flex items-center gap-1.5 text-[13px] text-[var(--text-secondary)]">
-              <span>{L('自动关闭(秒)', 'Auto-stop (s)')}</span>
-              <input
-                type="number"
-                min={5}
-                max={120}
-                value={echoDur}
-                onChange={(e) => setEchoDur(Number(e.target.value) || 30)}
-                className="ops-input w-16 rounded-lg px-2 py-1 text-center font-mono text-[13px]"
-              />
-            </div>
-            {canEdit && (
-              <button
-                type="submit"
-                disabled={startingEcho || !hostId}
-                className="ops-btn-primary ml-auto flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-50"
-              >
-                {startingEcho ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Radio className="h-3.5 w-3.5" />}
-                {L('启动临时监听', 'Start Listener')}
-              </button>
-            )}
-          </form>
-
-          <p className="text-[12.5px] text-[var(--text-muted)]">
-            {L(
-              '用于快速定界“防火墙拦截 vs 业务未监听”：在目标主机临时绑定一个带自动超时退出的 Echo 端口，收到任何客户端连接/发包即实时回显并记录来源 IP。',
-              'Isolate firewall blocks vs unready services by temporarily opening an auto-expiring TCP/UDP echo port on the managed host.'
-            )}
-          </p>
-
-          <div className="flex-1 space-y-3 overflow-y-auto">
-            {echoSessions.map((s) => (
-              <div key={s.id} className="ops-card rounded-xl p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 font-mono text-[13px]">
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
-                        s.status === 'running'
-                          ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok-text)]'
-                          : s.status === 'error'
-                          ? 'bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]'
-                          : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {s.status.toUpperCase()}
-                    </span>
-                    <span className="font-semibold text-[var(--text-primary)]">
-                      {s.protocol.toUpperCase()} {s.bindAddr}:{s.port}
-                    </span>
-                    <span className="text-[12px] text-[var(--text-muted)]">
-                      ({s.engine} · {L('命中', 'Hits')}: {s.hits})
-                    </span>
-                  </div>
-                  {canEdit && s.status === 'running' && (
-                    <button
-                      type="button"
-                      onClick={() => void stopEcho(s.id)}
-                      className="flex items-center gap-1 rounded-lg bg-[var(--status-danger-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--status-danger-text)]"
-                    >
-                      <Square className="h-3 w-3 fill-current" />
-                      {L('停止', 'Stop')}
-                    </button>
-                  )}
-                </div>
-                {s.error && <div className="mt-2 text-[12.5px] text-[var(--status-danger-text)]">{s.error}</div>}
-                <pre className="mt-2 max-h-40 overflow-auto rounded-lg bg-[var(--bg-code)] p-2.5 font-mono text-[12px] text-[var(--text-secondary)]">
-                  {s.logs.length > 0 ? s.logs.join('\n') : L('等待客户端连接...', 'Waiting for incoming probes...')}
-                </pre>
-              </div>
-            ))}
-          </div>
         </div>
       )}
     </div>

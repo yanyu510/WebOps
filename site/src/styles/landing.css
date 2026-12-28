@@ -526,7 +526,7 @@ h2 { font-size: var(--heading-size); line-height: 1.22; letter-spacing: -0.032em
 .extras { padding: clamp(3.6rem, 7vw, 5.4rem) 0; }
 .extra-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.5rem 2.2rem;
 }
 .extra-grid article {
