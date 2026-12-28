@@ -2,11 +2,15 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"html"
+	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -437,6 +441,7 @@ func (s *Server) Router() *gin.Engine {
 			authed.GET("/network/:hostId/overview", s.handleNetworkOverview)
 			authed.GET("/network/:hostId/firewall", s.handleGetFirewall)
 			authed.GET("/network/:hostId/firewall/versions", s.handleListFirewallVersions)
+			authed.GET("/network/:hostId/firewall/versions/:versionId", s.handleGetFirewallVersion)
 			authed.GET("/network/:hostId/firewall/diff", s.handleDiffFirewallVersions)
 			authed.POST("/network/:hostId/firewall/simulate", s.handleSimulatePacket)
 			authed.GET("/network/:hostId/conntrack", s.handleListConntrack)
@@ -558,24 +563,60 @@ func (s *Server) Router() *gin.Engine {
 				if relPath == "" {
 					return false
 				}
-				f, err := distFS.Open(relPath)
-				if err != nil {
+				if f, err := distFS.Open(relPath); err == nil {
+					info, statErr := f.Stat()
+					_ = f.Close()
+					if statErr == nil && !info.IsDir() {
+						if strings.HasPrefix(relPath, "assets/") {
+							c.Header("Cache-Control", "public, max-age=31536000, immutable")
+						}
+						reqCopy := c.Request.Clone(c.Request.Context())
+						uCopy := *c.Request.URL
+						uCopy.Path = "/" + relPath
+						uCopy.RawPath = ""
+						reqCopy.URL = &uCopy
+						fileServer.ServeHTTP(c.Writer, reqCopy)
+						return true
+					}
+				}
+				// Pre-gzipped embedded asset support (e.g. assets/index-*.js.gz, assets/index-*.css.gz)
+				gzBytes, gzErr := fs.ReadFile(distFS, relPath+".gz")
+				if gzErr != nil || len(gzBytes) == 0 {
 					return false
 				}
-				info, statErr := f.Stat()
-				_ = f.Close()
-				if statErr != nil || info.IsDir() {
-					return false
+				ext := strings.ToLower(filepath.Ext(relPath))
+				ct := mime.TypeByExtension(ext)
+				if ct == "" {
+					switch ext {
+					case ".js", ".mjs":
+						ct = "application/javascript; charset=utf-8"
+					case ".css":
+						ct = "text/css; charset=utf-8"
+					case ".svg":
+						ct = "image/svg+xml"
+					default:
+						ct = "application/octet-stream"
+					}
 				}
 				if strings.HasPrefix(relPath, "assets/") {
 					c.Header("Cache-Control", "public, max-age=31536000, immutable")
 				}
-				reqCopy := c.Request.Clone(c.Request.Context())
-				uCopy := *c.Request.URL
-				uCopy.Path = "/" + relPath
-				uCopy.RawPath = ""
-				reqCopy.URL = &uCopy
-				fileServer.ServeHTTP(c.Writer, reqCopy)
+				c.Writer.Header().Add("Vary", "Accept-Encoding")
+				if strings.Contains(strings.ToLower(c.GetHeader("Accept-Encoding")), "gzip") {
+					c.Header("Content-Encoding", "gzip")
+					c.Data(http.StatusOK, ct, gzBytes)
+					return true
+				}
+				gr, rerr := gzip.NewReader(bytes.NewReader(gzBytes))
+				if rerr != nil {
+					return false
+				}
+				plain, rerr := io.ReadAll(gr)
+				_ = gr.Close()
+				if rerr != nil {
+					return false
+				}
+				c.Data(http.StatusOK, ct, plain)
 				return true
 			}
 			r.NoRoute(func(c *gin.Context) {

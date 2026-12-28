@@ -31,6 +31,7 @@ jobs:
           rm -rf internal/embed/dist/*
           mkdir -p internal/embed/dist
           cp -R web/dist/* internal/embed/dist/
+          gzip -9 -f internal/embed/dist/assets/*.js internal/embed/dist/assets/*.css
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -42,4 +43,4 @@ jobs:
         run: go test -v ./internal/...
 
       - name: Verify single-binary build
-        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/webops ./cmd/webops
+        run: CGO_ENABLED=0 go build -trimpath -tags=nomsgpack -ldflags="-s -w" -o bin/webops ./cmd/webops

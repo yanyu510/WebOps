@@ -1490,6 +1490,41 @@ func (s *Store) SetActiveFirewallSnapshot(hostID, snapshotID string) error {
 	return tx.Commit()
 }
 
+// ListFirewallSnapshotSummaries returns lightweight snapshot metadata without loading
+// heavy raw_backup / parsed_json / docker_user_json blobs from SQLite.
+func (s *Store) ListFirewallSnapshotSummaries(hostID string, limit int) ([]*model.FirewallSnapshot, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`
+		SELECT id, host_id, version, label, note, engine, has_docker, is_active, config_hash,
+		       COALESCE(LENGTH(raw_backup), 0), source, created_by, created_at
+		FROM firewall_snapshots
+		WHERE host_id = ?
+		ORDER BY version DESC
+		LIMIT ?`, hostID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := make([]*model.FirewallSnapshot, 0)
+	for rows.Next() {
+		sn := &model.FirewallSnapshot{}
+		var hasDocker, isActive int
+		if err := rows.Scan(
+			&sn.ID, &sn.HostID, &sn.Version, &sn.Label, &sn.Note, &sn.Engine,
+			&hasDocker, &isActive, &sn.ConfigHash, &sn.RawSize,
+			&sn.Source, &sn.CreatedBy, &sn.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		sn.HasDocker = hasDocker != 0
+		sn.IsActive = isActive != 0
+		list = append(list, sn)
+	}
+	return list, rows.Err()
+}
+
 func (s *Store) ListFirewallSnapshots(hostID string, limit int) ([]*model.FirewallSnapshot, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -1559,6 +1594,7 @@ func scanFirewallSnapshot(r scannable) (*model.FirewallSnapshot, error) {
 	}
 	sn.HasDocker = hasDocker != 0
 	sn.IsActive = isActive != 0
+	sn.RawSize = len(sn.RawBackup)
 	return sn, nil
 }
 

@@ -2,8 +2,11 @@ package api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"webops/internal/config"
 	"webops/internal/crypto"
 	"webops/internal/db"
+	"webops/internal/embed"
 	"webops/internal/model"
 	"webops/internal/monitor"
 	"webops/internal/sshmgr"
@@ -904,5 +908,159 @@ func TestReverseProxyBasePathAndRelativeAssets(t *testing.T) {
 	}
 	if gotAccessPath != "/nginx-sub/" || gotRefreshPath != "/nginx-sub/api/auth" {
 		t.Fatalf("unexpected cookie paths with X-WebOps-Base-Path: access=%q refresh=%q", gotAccessPath, gotRefreshPath)
+	}
+}
+
+func TestEmbeddedGzipStaticAssetServing(t *testing.T) {
+	distFS, err := embed.DistFS()
+	if err != nil {
+		t.Fatalf("DistFS: %v", err)
+	}
+	entries, err := fs.ReadDir(distFS, "assets")
+	if err != nil {
+		t.Skip("no embedded assets directory present")
+	}
+	var jsAsset string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".js.gz") {
+			jsAsset = "/assets/" + strings.TrimSuffix(e.Name(), ".gz")
+			break
+		}
+	}
+	if jsAsset == "" {
+		t.Skip("no pre-gzipped .js.gz asset embedded")
+	}
+
+	srv, _ := setupTestServer(t)
+	srv.cfg.DevMode = false
+	h := srv.Handler()
+
+	// 1. Client accepting gzip receives raw pre-compressed bytes + Content-Encoding: gzip
+	req := httptest.NewRequest(http.MethodGet, jsAsset, nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("gzip asset request failed: %d", w.Code)
+	}
+	if w.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding: gzip, got %q", w.Header().Get("Content-Encoding"))
+	}
+	if !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("expected javascript Content-Type, got %q", w.Header().Get("Content-Type"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip body invalid: %v", err)
+	}
+	decompressed, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || len(decompressed) < 100 {
+		t.Fatalf("decompressed js body too small or invalid: len=%d err=%v", len(decompressed), err)
+	}
+
+	// 2. Client NOT accepting gzip receives transparently gunzipped plain bytes
+	req2 := httptest.NewRequest(http.MethodGet, jsAsset, nil)
+	w2 := httptest.NewRecorder()
+	h.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK || w2.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("plain fallback failed: code=%d enc=%q", w2.Code, w2.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Equal(w2.Body.Bytes(), decompressed) {
+		t.Fatalf("plain fallback body mismatch: got %d bytes, want %d bytes", w2.Body.Len(), len(decompressed))
+	}
+}
+
+func TestFirewallVersionsLayeredAPI(t *testing.T) {
+	srv, router := setupTestServer(t)
+
+	// Setup admin user
+	rr := doJSON(t, router, http.MethodPost, "/api/setup/init", "", map[string]any{
+		"username":           "admin",
+		"password":           "Str0ngPass!99",
+		"generateDefaultKey": false,
+	})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("setup init failed: %d %s", rr.Code, rr.Body.String())
+	}
+	var initResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &initResp)
+
+	// Create two hosts to verify cross-host isolation as well
+	createHost := func(name, ip string) string {
+		r := doJSON(t, router, http.MethodPost, "/api/hosts", initResp.Token, map[string]any{
+			"name":     name,
+			"host":     ip,
+			"port":     22,
+			"username": "root",
+			"authType": "password",
+			"password": "secret",
+		})
+		if r.Code != http.StatusCreated {
+			t.Fatalf("create host %s failed: %d %s", name, r.Code, r.Body.String())
+		}
+		var h model.Host
+		_ = json.Unmarshal(r.Body.Bytes(), &h)
+		return h.ID
+	}
+	host1 := createHost("fw-node-1", "10.0.0.11")
+	host2 := createHost("fw-node-2", "10.0.0.12")
+
+	rawPayload := strings.Repeat("-A INPUT -p tcp --dport 443 -j ACCEPT\n", 100)
+	snap := &model.FirewallSnapshot{
+		ID:             "snap-layered-1",
+		HostID:         host1,
+		Version:        1,
+		Label:          "Baseline",
+		Engine:         "iptables",
+		HasDocker:      true,
+		IsActive:       true,
+		ConfigHash:     "abc12345",
+		RawBackup:      rawPayload,
+		ParsedJSON:     `{"iptablesChains":[{"name":"INPUT"}]}`,
+		DockerUserJSON: `[{"target":"RETURN"}]`,
+		Source:         "manual",
+		CreatedBy:      "admin",
+		CreatedAt:      time.Now().UTC(),
+	}
+	if err := srv.store.CreateFirewallSnapshot(snap); err != nil {
+		t.Fatalf("CreateFirewallSnapshot failed: %v", err)
+	}
+
+	// 1. Lightweight list endpoint must omit heavy blobs and include rawSize
+	rr = doJSON(t, router, http.MethodGet, "/api/network/"+host1+"/firewall/versions", initResp.Token, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list versions expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var summaries []model.FirewallSnapshot
+	if err := json.Unmarshal(rr.Body.Bytes(), &summaries); err != nil || len(summaries) != 1 {
+		t.Fatalf("unexpected summaries: err=%v body=%s", err, rr.Body.String())
+	}
+	if summaries[0].RawBackup != "" || summaries[0].ParsedJSON != "" || summaries[0].DockerUserJSON != "" {
+		t.Fatalf("expected lightweight summary without blobs, got: %+v", summaries[0])
+	}
+	if summaries[0].RawSize != len(rawPayload) {
+		t.Fatalf("expected rawSize=%d, got %d", len(rawPayload), summaries[0].RawSize)
+	}
+
+	// 2. Single-version detail endpoint must return full payload
+	rr = doJSON(t, router, http.MethodGet, "/api/network/"+host1+"/firewall/versions/"+snap.ID, initResp.Token, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("get version detail expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var detail model.FirewallSnapshot
+	if err := json.Unmarshal(rr.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if detail.RawBackup != rawPayload || detail.ParsedJSON == "" || detail.DockerUserJSON == "" {
+		t.Fatalf("expected full snapshot detail, got rawLen=%d parsed=%q du=%q", len(detail.RawBackup), detail.ParsedJSON, detail.DockerUserJSON)
+	}
+
+	// 3. Cross-host IDOR check: host2 must NOT read host1's snapshot
+	rr = doJSON(t, router, http.MethodGet, "/api/network/"+host2+"/firewall/versions/"+snap.ID, initResp.Token, nil)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("cross-host snapshot detail expected 404, got %d: %s", rr.Code, rr.Body.String())
 	}
 }

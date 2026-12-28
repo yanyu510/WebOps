@@ -531,7 +531,8 @@ export interface FirewallSnapshot {
   hasDocker: boolean;
   isActive: boolean;
   configHash: string;
-  rawBackup: string;
+  rawSize?: number;
+  rawBackup?: string;
   parsedJson?: string;
   dockerUserJson?: string;
   source: string;

@@ -12,6 +12,7 @@ import {
   Clock,
   Container,
   Copy,
+  FileText,
   GitBranch,
   GitCompare,
   Globe,
@@ -190,6 +191,11 @@ export const NetworkPage: React.FC = () => {
   const [diffTo, setDiffTo] = useState('live');
   const [diffResult, setDiffResult] = useState<FirewallDiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [versionRightView, setVersionRightView] = useState<'diff' | 'detail'>('diff');
+  const [selectedVersionId, setSelectedVersionId] = useState('');
+  const [versionDetailCache, setVersionDetailCache] = useState<Record<string, FirewallSnapshot>>({});
+  const [loadingVersionDetail, setLoadingVersionDetail] = useState(false);
+  const [copiedSnapRaw, setCopiedSnapRaw] = useState(false);
 
   // Simulator & Connectivity Matrix state
   const [simForm, setSimForm] = useState({
@@ -317,6 +323,9 @@ export const NetworkPage: React.FC = () => {
       setDiffResult(null);
       setSimResult(null);
       setConntrackZombieCount(0);
+      setSelectedVersionId('');
+      setVersionDetailCache({});
+      setVersionRightView('diff');
     }
   }, [selectedHostId]);
 
@@ -673,8 +682,57 @@ export const NetworkPage: React.FC = () => {
     }
   };
 
+  const loadVersionDetail = async (snap: FirewallSnapshot) => {
+    if (!selectedHostId) return;
+    setSelectedVersionId(snap.id);
+    setVersionRightView('detail');
+    if (versionDetailCache[snap.id]) return;
+    setLoadingVersionDetail(true);
+    setErrMsg('');
+    try {
+      const detail = await api.get<FirewallSnapshot>(
+        `/api/network/${selectedHostId}/firewall/versions/${snap.id}`
+      );
+      setVersionDetailCache((prev) => ({ ...prev, [snap.id]: detail }));
+    } catch (err: any) {
+      setErrMsg(err.message);
+    } finally {
+      setLoadingVersionDetail(false);
+    }
+  };
+
+  const selectedVersionDetail = selectedVersionId ? versionDetailCache[selectedVersionId] || null : null;
+
+  const selectedVersionParsedMeta = useMemo(() => {
+    if (!selectedVersionDetail) return null;
+    let dockerRuleCount = 0;
+    let iptChainCount = 0;
+    let zoneCount = 0;
+    let nftTableCount = 0;
+    try {
+      if (selectedVersionDetail.dockerUserJson) {
+        const du = JSON.parse(selectedVersionDetail.dockerUserJson);
+        if (Array.isArray(du)) dockerRuleCount = du.length;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (selectedVersionDetail.parsedJson) {
+        const parsed = JSON.parse(selectedVersionDetail.parsedJson);
+        if (Array.isArray(parsed?.zones)) zoneCount = parsed.zones.length;
+        if (Array.isArray(parsed?.iptablesChains)) iptChainCount = parsed.iptablesChains.length;
+        if (Array.isArray(parsed?.nftablesTables)) nftTableCount = parsed.nftablesTables.length;
+      }
+    } catch {
+      // ignore
+    }
+    return { dockerRuleCount, iptChainCount, zoneCount, nftTableCount };
+  }, [selectedVersionDetail]);
+
   const runDiff = async (fromId = diffFrom, toId = diffTo) => {
     if (!selectedHostId || !fromId) return;
+    setVersionRightView('diff');
     setLoadingDiff(true);
     setErrMsg('');
     try {
@@ -3063,8 +3121,11 @@ export const NetworkPage: React.FC = () => {
                     {filteredVersions.map((v) => (
                       <div
                         key={v.id}
-                        className={`rounded-xl border p-3.5 transition ${
-                          v.isActive
+                        onClick={() => void loadVersionDetail(v)}
+                        className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                          selectedVersionId === v.id && versionRightView === 'detail'
+                            ? 'border-cyan-500/60 bg-cyan-500/10'
+                            : v.isActive
                             ? 'border-emerald-500/40 bg-emerald-500/10'
                             : 'border-slate-800 bg-[#101725] hover:border-slate-700'
                         }`}
@@ -3082,6 +3143,11 @@ export const NetworkPage: React.FC = () => {
                               <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                                 {v.source}
                               </span>
+                              {v.rawSize ? (
+                                <span className="rounded bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                  {formatBytes(v.rawSize)}
+                                </span>
+                              ) : null}
                             </div>
                             {v.note && <div className="mt-1 text-[11px] text-slate-400">{v.note}</div>}
                             <div className="mt-1.5 font-mono text-[10px] text-slate-500">
@@ -3089,7 +3155,17 @@ export const NetworkPage: React.FC = () => {
                             </div>
                           </div>
                         </div>
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        <div
+                          className="mt-2.5 flex flex-wrap items-center gap-1.5"
+                          onClick={(ev) => ev.stopPropagation()}
+                        >
+                          <button
+                            onClick={() => void loadVersionDetail(v)}
+                            className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] text-slate-200 hover:border-cyan-500/50 hover:text-cyan-300"
+                          >
+                            <FileText className="h-3 w-3" />
+                            {L('查看详情', 'Details')}
+                          </button>
                           <button
                             onClick={() => {
                               setDiffFrom(v.id);
@@ -3130,47 +3206,162 @@ export const NetworkPage: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Visual Diff Viewer */}
+                  {/* Visual Diff Viewer / On-Demand Snapshot Detail */}
                   <div className="rounded-xl border border-slate-800 bg-[#101725] p-4 lg:col-span-7">
-                    <div className="mb-3 flex flex-wrap items-center gap-2">
-                      <GitCompare className="h-4 w-4 text-cyan-400" />
-                      <span className="text-xs font-semibold text-white">{L('版本差异对比 (Diff)', 'Version Diff')}</span>
-                      <div className="ml-auto flex flex-wrap items-center gap-1.5 text-xs">
-                        <select
-                          value={diffFrom}
-                          onChange={(e) => setDiffFrom(e.target.value)}
-                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                        >
-                          {versions.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              v{v.version} · {v.label}
-                            </option>
-                          ))}
-                        </select>
-                        <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
-                        <select
-                          value={diffTo}
-                          onChange={(e) => setDiffTo(e.target.value)}
-                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
-                        >
-                          <option value="live">{L('当前运行态 (Live)', 'Live State')}</option>
-                          {versions.map((v) => (
-                            <option key={v.id} value={v.id}>
-                              v{v.version} · {v.label}
-                            </option>
-                          ))}
-                        </select>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+                      <div className="inline-flex rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[11.5px]">
                         <button
-                          disabled={loadingDiff || !diffFrom}
-                          onClick={() => void runDiff()}
-                          className="rounded bg-cyan-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                          type="button"
+                          onClick={() => setVersionRightView('diff')}
+                          className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                            versionRightView === 'diff'
+                              ? 'bg-cyan-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
                         >
-                          {L('对比', 'Compare')}
+                          <GitCompare className="h-3.5 w-3.5" />
+                          {L('版本差异对比 (Diff)', 'Version Diff')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVersionRightView('detail');
+                            if (!selectedVersionId && versions.length > 0) {
+                              void loadVersionDetail(versions[0]);
+                            }
+                          }}
+                          className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                            versionRightView === 'detail'
+                              ? 'bg-cyan-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          {L('单版本规则详情', 'Snapshot Detail')}
                         </button>
                       </div>
+
+                      {versionRightView === 'diff' && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <select
+                            value={diffFrom}
+                            onChange={(e) => setDiffFrom(e.target.value)}
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            {versions.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                v{v.version} · {v.label}
+                              </option>
+                            ))}
+                          </select>
+                          <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+                          <select
+                            value={diffTo}
+                            onChange={(e) => setDiffTo(e.target.value)}
+                            className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            <option value="live">{L('当前运行态 (Live)', 'Live State')}</option>
+                            {versions.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                v{v.version} · {v.label}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            disabled={loadingDiff || !diffFrom}
+                            onClick={() => void runDiff()}
+                            className="rounded bg-cyan-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                          >
+                            {L('对比', 'Compare')}
+                          </button>
+                        </div>
+                      )}
                     </div>
 
-                    {!diffResult ? (
+                    {versionRightView === 'detail' ? (
+                      loadingVersionDetail ? (
+                        <div className="flex items-center justify-center gap-2 py-14 text-xs text-slate-400">
+                          <RefreshCw className="h-4 w-4 animate-spin text-cyan-400" />
+                          {L('正在按需加载快照完整规则详情...', 'Loading full snapshot detail on demand...')}
+                        </div>
+                      ) : !selectedVersionDetail ? (
+                        <div className="py-12 text-center text-xs text-slate-500">
+                          {L('点击左侧任意版本卡片即可按需加载其完整规则配置', 'Click any version card on the left to load its full snapshot configuration on demand')}
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                <span className="font-mono font-bold text-cyan-300">
+                                  v{selectedVersionDetail.version}
+                                </span>
+                                <span className="font-semibold text-white">{selectedVersionDetail.label}</span>
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                  {selectedVersionDetail.engine}
+                                </span>
+                                {selectedVersionDetail.rawSize ? (
+                                  <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                    {formatBytes(selectedVersionDetail.rawSize)}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="mt-1 font-mono text-[10.5px] text-slate-400">
+                                #{selectedVersionDetail.configHash} · {selectedVersionDetail.createdBy} ·{' '}
+                                {formatTime(selectedVersionDetail.createdAt)}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(selectedVersionDetail.rawBackup || '');
+                                  setCopiedSnapRaw(true);
+                                  window.setTimeout(() => setCopiedSnapRaw(false), 1500);
+                                }}
+                                className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200 hover:border-cyan-500/40"
+                              >
+                                {copiedSnapRaw ? (
+                                  <Check className="h-3 w-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="h-3 w-3" />
+                                )}
+                                {copiedSnapRaw ? L('已复制', 'Copied') : L('复制配置', 'Copy')}
+                              </button>
+                            </div>
+                          </div>
+
+                          {selectedVersionParsedMeta && (
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              {selectedVersionParsedMeta.zoneCount > 0 && (
+                                <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
+                                  firewalld zones: {selectedVersionParsedMeta.zoneCount}
+                                </span>
+                              )}
+                              {selectedVersionParsedMeta.nftTableCount > 0 && (
+                                <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
+                                  nft tables: {selectedVersionParsedMeta.nftTableCount}
+                                </span>
+                              )}
+                              {selectedVersionParsedMeta.iptChainCount > 0 && (
+                                <span className="rounded bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
+                                  iptables chains: {selectedVersionParsedMeta.iptChainCount}
+                                </span>
+                              )}
+                              {selectedVersionParsedMeta.dockerRuleCount > 0 && (
+                                <span className="rounded bg-blue-500/15 px-2 py-0.5 font-mono text-blue-300">
+                                  DOCKER-USER: {selectedVersionParsedMeta.dockerRuleCount}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <pre className="max-h-[420px] overflow-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-300">
+                            {selectedVersionDetail.rawBackup || L('(无原始配置内容)', '(empty backup)')}
+                          </pre>
+                        </div>
+                      )
+                    ) : !diffResult ? (
                       <div className="py-12 text-center text-xs text-slate-500">
                         {L('选择两个版本（或点击左侧「与当前态对比」）查看规则差异', 'Select two versions or click "Diff vs Live" to inspect changes')}
                       </div>

@@ -606,7 +606,7 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 		}
 	} else if autoCaptureBaseline {
 		// First time inspecting this host: capture initial baseline v1 automatically
-		snaps, _ := m.store.ListFirewallSnapshots(host.ID, 1)
+		snaps, _ := m.store.ListFirewallSnapshotSummaries(host.ID, 1)
 		if len(snaps) == 0 {
 			snap := m.buildSnapshotRecord(host.ID, fw, combinedRaw, i18n.L(lang, "初始基线", "Initial Baseline"), i18n.L(lang, "首次巡检自动抓拍", "Auto-captured on first inspection"), "auto_capture", "system", true)
 			if cerr := m.store.CreateFirewallSnapshot(snap); cerr == nil {

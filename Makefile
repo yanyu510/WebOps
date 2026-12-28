@@ -1,9 +1,10 @@
-.PHONY: all build build-web build-helper build-go build-linux build-linux-go build-macos build-macos-go build-all test clean dev-backend dev-frontend test-cluster-up test-cluster-down
+.PHONY: all build build-web build-helper build-helper-all build-go build-linux build-linux-go build-macos build-macos-go build-all test clean dev-backend dev-frontend test-cluster-up test-cluster-down
 
 BINARY := bin/webops
 VERSION ?= dev
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+GO_FLAGS := -trimpath -tags=nomsgpack
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildTime=$(BUILD_TIME)
 
 all: build
@@ -13,34 +14,40 @@ build-web:
 	rm -rf internal/embed/dist
 	mkdir -p internal/embed/dist
 	cp -R web/dist/* internal/embed/dist/
+	gzip -9 -f internal/embed/dist/assets/*.js internal/embed/dist/assets/*.css
 
+# Default: embed Linux amd64/arm64 nethelpers only (keeps binary slim while staying 100% offline for Linux fleets).
+# Use `make build-helper-all` to also embed macOS darwin helpers.
 build-helper:
 	mkdir -p internal/netdebug/helperbin/assets
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64 ./cmd/webops-nethelper
+	rm -f internal/netdebug/helperbin/assets/*.gz
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64 ./cmd/webops-nethelper
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64 ./cmd/webops-nethelper
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64 ./cmd/webops-nethelper
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-arm64 ./cmd/webops-nethelper
+
+build-helper-all: build-helper
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-arm64 ./cmd/webops-nethelper
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-darwin-arm64
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-amd64 ./cmd/webops-nethelper
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-darwin-amd64 ./cmd/webops-nethelper
 	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-darwin-amd64
 
 build-go: build-helper
 	mkdir -p bin
-	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/webops
+	CGO_ENABLED=0 go build $(GO_FLAGS) -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/webops
 
 build: build-web build-go
 	@echo "Built single-binary WebOps at ./$(BINARY)"
 
 build-linux-go: build-helper
 	mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/webops-linux-amd64 ./cmd/webops
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/webops-linux-arm64 ./cmd/webops
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(GO_FLAGS) -ldflags="$(LDFLAGS)" -o bin/webops-linux-amd64 ./cmd/webops
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(GO_FLAGS) -ldflags="$(LDFLAGS)" -o bin/webops-linux-arm64 ./cmd/webops
 
 build-macos-go: build-helper
 	mkdir -p bin
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/webops-darwin-arm64 ./cmd/webops
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/webops-darwin-amd64 ./cmd/webops
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $(GO_FLAGS) -ldflags="$(LDFLAGS)" -o bin/webops-darwin-arm64 ./cmd/webops
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build $(GO_FLAGS) -ldflags="$(LDFLAGS)" -o bin/webops-darwin-amd64 ./cmd/webops
 
 build-linux: build-web build-linux-go
 	@echo "Built Linux binaries: bin/webops-linux-amd64, bin/webops-linux-arm64"

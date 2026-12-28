@@ -138,12 +138,36 @@ func (s *Server) handleListFirewallVersions(c *gin.Context) {
 		return
 	}
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
-	list, err := s.store.ListFirewallSnapshots(hostID, limit)
+	includeDetail := strings.ToLower(strings.TrimSpace(c.Query("includeDetail")))
+	var (
+		list []*model.FirewallSnapshot
+		err  error
+	)
+	if includeDetail == "1" || includeDetail == "true" {
+		list, err = s.store.ListFirewallSnapshots(hostID, limit)
+	} else {
+		list, err = s.store.ListFirewallSnapshotSummaries(hostID, limit)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, list)
+}
+
+func (s *Server) handleGetFirewallVersion(c *gin.Context) {
+	hostID := c.Param("hostId")
+	if _, err := s.store.GetHost(hostID); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	versionID := c.Param("versionId")
+	snap, err := s.store.GetFirewallSnapshot(versionID)
+	if err != nil || snap.HostID != hostID {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "firewall.snapshot_not_found")})
+		return
+	}
+	c.JSON(http.StatusOK, snap)
 }
 
 func (s *Server) handleCreateFirewallVersion(c *gin.Context) {

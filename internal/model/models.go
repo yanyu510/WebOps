@@ -472,7 +472,8 @@ type FirewallSnapshot struct {
 	HasDocker      bool      `json:"hasDocker"`
 	IsActive       bool      `json:"isActive"`
 	ConfigHash     string    `json:"configHash"`
-	RawBackup      string    `json:"rawBackup"`
+	RawSize        int       `json:"rawSize,omitempty"`
+	RawBackup      string    `json:"rawBackup,omitempty"`
 	ParsedJSON     string    `json:"parsedJson,omitempty"`
 	DockerUserJSON string    `json:"dockerUserJson,omitempty"`
 	Source         string    `json:"source"` // auto_capture, manual, apply, rollback, quick_ban

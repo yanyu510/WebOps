@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"webops/internal/db"
+	"webops/internal/netdebug/helperbin"
 	"webops/internal/sshmgr"
 )
 
@@ -43,6 +44,7 @@ type Manager struct {
 func NewManager(store *db.Store, sshMgr *sshmgr.Manager, dataDir string) *Manager {
 	capDir := filepath.Join(dataDir, "netdebug", "captures")
 	_ = os.MkdirAll(capDir, 0o700)
+	helperbin.SetExtraDir(filepath.Join(dataDir, "helpers"))
 	return &Manager{
 		store:         store,
 		sshMgr:        sshMgr,
