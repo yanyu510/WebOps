@@ -2,24 +2,14 @@ package netdebug
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/binary"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
-
-func execCommand(name string, args ...string) *exec.Cmd {
-	return exec.Command(name, args...)
-}
-
-func base64Encode(s string) string {
-	return base64.StdEncoding.EncodeToString([]byte(s))
-}
 
 // Helper builders for synthetic Ethernet / SLL / IPv4 / TCP / UDP / DNS / HTTP / TLS frames.
 func buildEthIPv4TCP(srcIP, dstIP string, srcPort, dstPort uint16, seq, ack uint32, flags uint8, payload []byte) []byte {
@@ -355,71 +345,79 @@ net.core.somaxconn=4096
 	}
 }
 
-func TestPythonFallbackScriptsRuntime(t *testing.T) {
-	if _, err := os.Stat("/usr/bin/python3"); err != nil {
-		t.Skip("python3 not available in test environment")
+func TestBuildRemoteCaptureScriptGoHelperAndNetns(t *testing.T) {
+	goScript := buildRemoteCaptureScript("go_af_packet", "/home/ops/.cache/webops/webops-nethelper-abc123", "eth0", 4242, 1600, 500, 60, true, "port 5060")
+	if !strings.Contains(goScript, `exec '/home/ops/.cache/webops/webops-nethelper-abc123' capture --netns-pid 4242 'eth0' 1600 500 60 '1' 'port 5060'`) {
+		t.Fatalf("unexpected go_af_packet container script:\n%s", goScript)
 	}
-	// 1. Verify all embedded Python scripts compile cleanly via python3 -c "compile(...)"
-	scripts := map[string]string{
-		"af_packet":  pythonAFPacketScript,
-		"port_scan":  pythonPortScanScript,
-		"echo":       pythonEchoServerScript,
-		"http_probe": pythonHTTPProbeScript,
-		"tls":        pythonTLSInspectScript,
-		"dns":        pythonDNSProbeScript,
-		"raw":        pythonRawProbeScript,
-		"bw_sink":    pythonBWSinkScript,
-		"bw_client":  pythonBWClientScript,
+	if strings.Contains(goScript, "nsenter") || strings.Contains(goScript, "python3") {
+		t.Fatalf("go_af_packet script should not depend on nsenter or python3:\n%s", goScript)
 	}
-	for name, src := range scripts {
-		cmd := execCommand("python3", "-c", "import base64,sys; compile(base64.b64decode(sys.argv[1]), '<"+name+">', 'exec')", base64Encode(src))
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("python script %s failed to compile: %v\n%s", name, err, string(out))
+	hostScript := buildRemoteCaptureScript("go_af_packet", "/var/tmp/.webops-bin/webops-nethelper-abc123", "any", 0, 1600, 200, 30, true, "")
+	if !strings.Contains(hostScript, `exec '/var/tmp/.webops-bin/webops-nethelper-abc123' capture 'any' 1600 200 30 '1' ''`) {
+		t.Fatalf("unexpected go_af_packet host script:\n%s", hostScript)
+	}
+}
+
+func TestSIPAndSDPDissectAndFilter(t *testing.T) {
+	sipInvite := "INVITE sip:34020000001320000001@10.0.0.2:5060 SIP/2.0\r\n" +
+		"Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK1234\r\n" +
+		"From: <sip:34020000002000000001@10.0.0.1>;tag=a1\r\n" +
+		"To: <sip:34020000001320000001@10.0.0.2>\r\n" +
+		"Call-ID: gb28181-call-1@10.0.0.1\r\n" +
+		"CSeq: 1 INVITE\r\n" +
+		"Content-Type: application/sdp\r\n" +
+		"Content-Length: 92\r\n\r\n" +
+		"v=0\r\no=34020000002000000001 0 0 IN IP4 10.0.0.1\r\ns=Play\r\nc=IN IP4 10.0.0.1\r\nm=video 30000 RTP/AVP 96\r\n"
+
+	sip401 := "SIP/2.0 401 Unauthorized\r\n" +
+		"Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK9999\r\n" +
+		"Call-ID: reg-1@10.0.0.1\r\n" +
+		"CSeq: 1 REGISTER\r\n" +
+		"WWW-Authenticate: Digest realm=\"3402000000\", nonce=\"abcd1234\"\r\n" +
+		"Content-Length: 0\r\n\r\n"
+
+	dis := NewDissector()
+	rawInvite := &RawPacket{
+		Timestamp:   time.Now().UTC(),
+		LinkType:    LinkTypeLinuxSLL,
+		Data:        buildSLLIPv4UDP("10.0.0.1", "10.0.0.2", 5060, 5060, []byte(sipInvite)),
+		OriginalLen: uint32(len(sipInvite) + 44),
+	}
+	pkt1 := dis.Dissect(rawInvite, true)
+	if pkt1.Protocol != "SIP" {
+		t.Fatalf("expected SIP protocol, got %s", pkt1.Protocol)
+	}
+	if !strings.Contains(pkt1.Info, "INVITE") || !strings.Contains(pkt1.Info, "CSeq: 1 INVITE") {
+		t.Fatalf("unexpected SIP info: %q", pkt1.Info)
+	}
+	hasSIP, hasSDP := false, false
+	for _, l := range pkt1.Layers {
+		if strings.Contains(l.Name, "(SIP)") {
+			hasSIP = true
+		}
+		if strings.Contains(l.Name, "(SDP)") && strings.Contains(l.Summary, "m=video 30000") {
+			hasSDP = true
 		}
 	}
-
-	// 2. End-to-end test of pythonPortScanScript with the exact sys.argv.pop(1) wrapper against a real local listener
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen loopback: %v", err)
+	if !hasSIP || !hasSDP {
+		t.Fatalf("expected both SIP and SDP layers, got layers=%+v", pkt1.Layers)
 	}
-	defer ln.Close()
-	go func() {
-		conn, err := ln.Accept()
-		if err == nil {
-			_, _ = conn.Write([]byte("SSH-2.0-WebOpsTest\r\n"))
-			_ = conn.Close()
-		}
-	}()
-	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
-	scanCmd := execCommand(
-		"python3", "-c",
-		`import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<scan>', 'exec'))`,
-		base64Encode(pythonPortScanScript), "127.0.0.1", "tcp", portStr, "1500", "1", "4",
-	)
-	out, err := scanCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("pythonPortScanScript runtime failed: %v\n%s", err, string(out))
-	}
-	if !strings.Contains(string(out), `"open": true`) || !strings.Contains(string(out), "SSH-2.0-WebOpsTest") {
-		t.Fatalf("unexpected port scan output: %s", string(out))
+	if !MatchDisplayFilter(pkt1, "sip") || !MatchDisplayFilter(pkt1, "sdp") {
+		t.Fatalf("expected display filters 'sip' and 'sdp' to match INVITE+SDP")
 	}
 
-	// 3. Verify pythonAFPacketScript parses all 6 positional arguments without ValueError
-	// (In unprivileged test sandbox it should exit cleanly with Permission denied, NOT a ValueError!)
-	capScript := buildRemoteCaptureScript("python3_af_packet", "any", 0, 1600, 10, 1, true, "tcp and port 80")
-	if !strings.Contains(capScript, "sys.argv.pop(1)") {
-		t.Fatalf("expected sys.argv.pop(1) in buildRemoteCaptureScript")
+	raw401 := &RawPacket{
+		Timestamp:   time.Now().UTC(),
+		LinkType:    LinkTypeLinuxSLL,
+		Data:        buildSLLIPv4UDP("10.0.0.2", "10.0.0.1", 5060, 5060, []byte(sip401)),
+		OriginalLen: uint32(len(sip401) + 44),
 	}
-	capCmd := execCommand("sh", "-c", capScript)
-	capOut, _ := capCmd.CombinedOutput()
-	if strings.Contains(string(capOut), "ValueError") || strings.Contains(string(capOut), "Traceback") {
-		t.Fatalf("pythonAFPacketScript threw unexpected Python traceback:\n%s", string(capOut))
+	pkt2 := dis.Dissect(raw401, false)
+	if pkt2.Protocol != "SIP" || pkt2.Severity != "warn" {
+		t.Fatalf("expected SIP 401 with warn severity, got proto=%s sev=%s", pkt2.Protocol, pkt2.Severity)
 	}
-
-	// 4. Verify tcpdump command wraps BPF in parens without '--'
-	tdScript := buildRemoteCaptureScript("tcpdump", "eth0", 0, 1600, 100, 30, true, "tcp and port 443")
-	if strings.Contains(tdScript, " -- ") || !strings.Contains(tdScript, `export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"`) {
-		t.Fatalf("unexpected tcpdump script:\n%s", tdScript)
+	if !MatchDisplayFilter(pkt2, "sip") || MatchDisplayFilter(pkt2, "sdp") {
+		t.Fatalf("expected 401 to match 'sip' but not 'sdp'")
 	}
 }

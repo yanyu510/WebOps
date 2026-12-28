@@ -9,6 +9,7 @@ import (
 
 	"webops/internal/i18n"
 	"webops/internal/model"
+	"webops/internal/netdebug/helperbin"
 )
 
 type toolSpec struct {
@@ -25,14 +26,12 @@ var trackedTools = []toolSpec{
 	{Name: "tcpdump", Category: "capture", PkgApt: "tcpdump", PkgDnf: "tcpdump", PkgApk: "tcpdump", PkgZyp: "tcpdump", PkgPac: "tcpdump"},
 	{Name: "dumpcap", Category: "capture", PkgApt: "wireshark-common", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli"},
 	{Name: "tshark", Category: "capture", PkgApt: "tshark", PkgDnf: "wireshark-cli", PkgApk: "tshark", PkgZyp: "wireshark", PkgPac: "wireshark-cli"},
-	{Name: "python3", Category: "capture", PkgApt: "python3", PkgDnf: "python3", PkgApk: "python3", PkgZyp: "python3", PkgPac: "python"},
 	{Name: "nsenter", Category: "capture", PkgApt: "util-linux", PkgDnf: "util-linux", PkgApk: "util-linux", PkgZyp: "util-linux", PkgPac: "util-linux"},
 	{Name: "ss", Category: "socket", PkgApt: "iproute2", PkgDnf: "iproute", PkgApk: "iproute2", PkgZyp: "iproute2", PkgPac: "iproute2"},
 	{Name: "netstat", Category: "socket", PkgApt: "net-tools", PkgDnf: "net-tools", PkgApk: "net-tools", PkgZyp: "net-tools", PkgPac: "net-tools"},
 	{Name: "curl", Category: "protocol", PkgApt: "curl", PkgDnf: "curl", PkgApk: "curl", PkgZyp: "curl", PkgPac: "curl"},
 	{Name: "openssl", Category: "protocol", PkgApt: "openssl", PkgDnf: "openssl", PkgApk: "openssl", PkgZyp: "openssl", PkgPac: "openssl"},
 	{Name: "dig", Category: "protocol", PkgApt: "dnsutils", PkgDnf: "bind-utils", PkgApk: "bind-tools", PkgZyp: "bind-utils", PkgPac: "bind"},
-	{Name: "nc", Category: "protocol", PkgApt: "netcat-openbsd", PkgDnf: "nmap-ncat", PkgApk: "netcat-openbsd", PkgZyp: "netcat-openbsd", PkgPac: "openbsd-netcat"},
 	{Name: "mtr", Category: "diag", PkgApt: "mtr-tiny", PkgDnf: "mtr", PkgApk: "mtr", PkgZyp: "mtr", PkgPac: "mtr"},
 	{Name: "traceroute", Category: "diag", PkgApt: "traceroute", PkgDnf: "traceroute", PkgApk: "traceroute", PkgZyp: "traceroute", PkgPac: "traceroute"},
 	{Name: "ping", Category: "diag", PkgApt: "iputils-ping", PkgDnf: "iputils", PkgApk: "iputils", PkgZyp: "iputils", PkgPac: "iputils"},
@@ -61,6 +60,8 @@ func (s toolSpec) pkgFor(pm string) string {
 const toolsProbeScript = `
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 echo "===META==="
+echo "OS=$(uname -s 2>/dev/null || echo linux)"
+echo "ARCH=$(uname -m 2>/dev/null || true)"
 echo "UID=$(id -u)"
 if [ "$(id -u)" -eq 0 ]; then
   echo "CAN_SUDO=1"
@@ -82,7 +83,7 @@ done
 echo "PM=$PM"
 
 echo "===TOOLS==="
-for t in tcpdump dumpcap tshark python3 nsenter ss netstat curl openssl dig nc mtr traceroute ping ethtool conntrack iperf3; do
+for t in tcpdump dumpcap tshark nsenter ss netstat curl openssl dig mtr traceroute ping ethtool conntrack iperf3; do
   p=$(command -v "$t" 2>/dev/null || true)
   printf '%s\t%s\n' "$t" "$p"
 done
@@ -111,6 +112,16 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 	defer cancel()
 
 	stdout, stderr, _, err := m.sshMgr.ExecOutputWithSudo(pctx, host, toolsProbeScript, useSudo)
+	sudoErr := ""
+	if (err != nil || strings.TrimSpace(stdout) == "") && useSudo {
+		// If sudo escalation failed (e.g. SSH key auth without NOPASSWD or missing password),
+		// fall back to probing without sudo so tools/interfaces still load and we can surface the exact sudo error.
+		sudoErr = strings.TrimSpace(stderr)
+		if sudoErr == "" && err != nil {
+			sudoErr = err.Error()
+		}
+		stdout, stderr, _, err = m.sshMgr.ExecOutputWithSudo(pctx, host, toolsProbeScript, false)
+	}
 	if err != nil && strings.TrimSpace(stdout) == "" {
 		return nil, fmt.Errorf("probe host tools failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
@@ -120,7 +131,16 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 
 	pm := meta["PM"]
 	isRoot := meta["UID"] == "0"
-	canSudo := meta["CAN_SUDO"] == "1" || useSudo
+	canSudo := meta["CAN_SUDO"] == "1" || (useSudo && sudoErr == "")
+	if sudoErr != "" {
+		canSudo = false
+	}
+	hostOS := strings.ToLower(strings.TrimSpace(meta["OS"]))
+	if hostOS == "" {
+		hostOS = "linux"
+	}
+	hostArch := helperbin.NormalizeArch(strings.TrimSpace(meta["ARCH"]))
+	goHelperAvail := helperbin.Available(hostOS, hostArch)
 
 	toolPaths := make(map[string]string)
 	for _, ln := range strings.Split(sections["TOOLS"], "\n") {
@@ -145,25 +165,26 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 		})
 	}
 
-	// Determine effective capture engine tier
+	// Determine effective capture engine tier:
+	// tcpdump -> dumpcap -> tshark -> embedded pure-Go AF_PACKET helper
 	engine := "none"
 	var note string
 	switch {
 	case toolPaths["tcpdump"] != "":
 		engine = "tcpdump"
-		note = i18n.L(lang, "已就绪：使用原生 tcpdump 内核 BPF 引擎抓包，输出标准 .pcap 格式", "Ready: using native tcpdump kernel BPF engine, standard .pcap output")
+		note = i18n.L(lang, "已就绪：优先使用原生 tcpdump 内核 BPF 引擎抓包，输出标准 .pcap 格式", "Ready: using native tcpdump kernel BPF engine, standard .pcap output")
 	case toolPaths["dumpcap"] != "":
 		engine = "dumpcap"
 		note = i18n.L(lang, "未检测到 tcpdump，自动切换为 dumpcap 引擎抓包", "tcpdump not found; falling back to dumpcap engine")
 	case toolPaths["tshark"] != "":
 		engine = "tshark"
 		note = i18n.L(lang, "未检测到 tcpdump，自动切换为 tshark 引擎抓包", "tcpdump not found; falling back to tshark engine")
-	case toolPaths["python3"] != "":
-		engine = "python3_af_packet"
-		note = i18n.L(lang, "未安装 tcpdump，自动启用免安装 Python3 AF_PACKET 内核抓包引擎（完全兼容 Wireshark .pcap）", "tcpdump not installed; auto-using zero-install Python3 AF_PACKET raw socket capture (Wireshark .pcap compatible)")
+	case goHelperAvail:
+		engine = "go_af_packet"
+		note = i18n.L(lang, "未安装 tcpdump，自动启用内嵌纯 Go AF_PACKET 内核抓包引擎（零宿主机工具依赖，支持免 nsenter 容器抓包，兼容 Wireshark .pcap）", "tcpdump not installed; auto-using embedded pure-Go AF_PACKET raw socket capture (zero host-tool dependency, native container netns, Wireshark .pcap compatible)")
 	default:
 		engine = "none"
-		note = i18n.L(lang, "主机缺少 tcpdump 与 python3，请使用下方「一键安装工具」安装 tcpdump（仍可离线上传 .pcap 分析）", "Neither tcpdump nor python3 found; install tcpdump via one-click installer below (offline .pcap upload still works)")
+		note = i18n.L(lang, "主机缺少 tcpdump 且当前架构无内嵌 Go 引擎，请使用下方「一键安装工具」安装 tcpdump（仍可离线上传 .pcap 分析）", "No tcpdump or embedded Go helper for this architecture; install tcpdump below (offline .pcap upload still works)")
 	}
 
 	ifaces := []string{"any"}
@@ -204,17 +225,20 @@ func (m *Manager) InspectHostTools(ctx context.Context, host *model.Host, lang s
 	}
 
 	return &HostToolsReport{
-		HostID:         host.ID,
-		HostName:       host.Name,
-		PackageManager: pm,
-		IsRoot:         isRoot,
-		CanSudo:        canSudo,
-		CaptureEngine:  engine,
-		CaptureNote:    note,
-		Interfaces:     ifaces,
-		Containers:     containers,
-		Tools:          items,
-		CheckedAt:      time.Now().UTC(),
+		HostID:            host.ID,
+		HostName:          host.Name,
+		Arch:              hostArch,
+		GoHelperAvailable: goHelperAvail,
+		PackageManager:    pm,
+		IsRoot:            isRoot,
+		CanSudo:           canSudo,
+		SudoError:         sudoErr,
+		CaptureEngine:     engine,
+		CaptureNote:       note,
+		Interfaces:        ifaces,
+		Containers:        containers,
+		Tools:             items,
+		CheckedAt:         time.Now().UTC(),
 	}, nil
 }
 

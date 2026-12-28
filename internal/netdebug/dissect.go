@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -851,7 +852,12 @@ func (d *Dissector) dissectL7(pkt *DecodedPacket, data []byte, off, endOff int, 
 		}
 	}
 
-	// 2. HTTP/1.x
+	// 2. SIP (UDP or TCP: RFC 3261 signaling + optional SDP / GB28181 XML body)
+	if dissectSIP(pkt, payload, off, detail) {
+		return
+	}
+
+	// 3. HTTP/1.x
 	if isTCP && dissectHTTP(pkt, payload, off, detail) {
 		return
 	}
@@ -947,6 +953,181 @@ func dissectHTTP(pkt *DecodedPacket, payload []byte, off int, detail bool) bool 
 		Fields:  fields,
 	})
 	return true
+}
+
+var sipRequestPrefixes = []string{
+	"INVITE ", "ACK ", "BYE ", "CANCEL ", "REGISTER ", "OPTIONS ",
+	"MESSAGE ", "INFO ", "PRACK ", "SUBSCRIBE ", "NOTIFY ", "PUBLISH ",
+	"REFER ", "UPDATE ",
+}
+
+func dissectSIP(pkt *DecodedPacket, payload []byte, off int, detail bool) bool {
+	isResp := bytes.HasPrefix(payload, []byte("SIP/2.0 "))
+	isReq := false
+	if !isResp {
+		for _, p := range sipRequestPrefixes {
+			if len(payload) >= len(p) && string(payload[:len(p)]) == p {
+				isReq = true
+				break
+			}
+		}
+	}
+	if !isResp && !isReq {
+		return false
+	}
+	line := firstLine(payload, 220)
+	if isReq && !strings.Contains(line, "SIP/2.0") {
+		return false
+	}
+
+	// Parse header block for summary & optional SDP/XML body
+	sep := bytes.Index(payload, []byte("\r\n\r\n"))
+	sepLen := 4
+	if sep < 0 {
+		sep = bytes.Index(payload, []byte("\n\n"))
+		sepLen = 2
+	}
+	hdrBytes := payload
+	var bodyBytes []byte
+	if sep >= 0 {
+		hdrBytes = payload[:sep]
+		bodyBytes = payload[sep+sepLen:]
+	}
+
+	lines := strings.Split(strings.ReplaceAll(string(hdrBytes), "\r\n", "\n"), "\n")
+	var cseq, contentType string
+	for _, ln := range lines[1:] {
+		if k, v, ok := strings.Cut(ln, ":"); ok {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			val := strings.TrimSpace(v)
+			switch kl {
+			case "cseq":
+				cseq = val
+			case "content-type", "c":
+				contentType = val
+			}
+		}
+	}
+
+	pkt.Protocol = "SIP"
+	if isResp {
+		parts := strings.Fields(line)
+		if len(parts) >= 2 {
+			if code, err := strconv.Atoi(parts[1]); err == nil {
+				if code == 401 || code == 407 {
+					pkt.Severity = "warn"
+				} else if code >= 400 {
+					pkt.Severity = "error"
+				}
+			}
+		}
+	}
+	if cseq != "" {
+		pkt.Info = fmt.Sprintf("%s (CSeq: %s)", line, cseq)
+	} else {
+		pkt.Info = line
+	}
+
+	if !detail {
+		return true
+	}
+
+	fields := make([]PacketField, 0, len(lines)+2)
+	curOff := off
+	for i, ln := range lines {
+		lineLen := len(ln)
+		if i == 0 {
+			fields = append(fields, PacketField{Name: "Start Line", Value: ln, Offset: curOff, Length: lineLen})
+		} else if k, v, ok := strings.Cut(ln, ":"); ok {
+			fields = append(fields, PacketField{Name: strings.TrimSpace(k), Value: strings.TrimSpace(v), Offset: curOff, Length: lineLen})
+		}
+		// Advance past \r\n or \n
+		next := curOff + lineLen
+		if next+1 < off+len(payload) && payload[next-off] == '\r' && payload[next-off+1] == '\n' {
+			curOff = next + 2
+		} else {
+			curOff = next + 1
+		}
+	}
+
+	isSDP := len(bodyBytes) > 0 && (strings.Contains(strings.ToLower(contentType), "sdp") || bytes.HasPrefix(bytes.TrimSpace(bodyBytes), []byte("v=0")))
+	if len(bodyBytes) > 0 && !isSDP {
+		fields = append(fields, PacketField{
+			Name:   fmt.Sprintf("Message Body (%d bytes)", len(bodyBytes)),
+			Value:  printablePreview(bodyBytes, 1024),
+			Offset: off + sep + sepLen,
+			Length: len(bodyBytes),
+		})
+	}
+
+	sipLen := len(payload)
+	if isSDP && sep >= 0 {
+		sipLen = sep + sepLen
+	}
+	pkt.Layers = append(pkt.Layers, PacketLayer{
+		Name:    "Session Initiation Protocol (SIP)",
+		Summary: pkt.Info,
+		Offset:  off,
+		Length:  sipLen,
+		Fields:  fields,
+	})
+
+	if isSDP {
+		bodyOff := off + sep + sepLen
+		sdpLines := strings.Split(strings.ReplaceAll(strings.TrimSpace(string(bodyBytes)), "\r\n", "\n"), "\n")
+		sdpFields := make([]PacketField, 0, len(sdpLines))
+		var mediaSummary []string
+		sOff := bodyOff
+		for _, sl := range sdpLines {
+			slTrim := strings.TrimSpace(sl)
+			if len(slTrim) >= 2 && slTrim[1] == '=' {
+				label := sdpKeyName(slTrim[0])
+				val := slTrim[2:]
+				sdpFields = append(sdpFields, PacketField{Name: label, Value: val, Offset: sOff, Length: len(sl)})
+				if slTrim[0] == 'm' || slTrim[0] == 'c' {
+					mediaSummary = append(mediaSummary, slTrim)
+				}
+			}
+			sOff += len(sl) + 2
+		}
+		summary := fmt.Sprintf("SDP (%d bytes)", len(bodyBytes))
+		if len(mediaSummary) > 0 {
+			summary = strings.Join(mediaSummary, " | ")
+		}
+		pkt.Layers = append(pkt.Layers, PacketLayer{
+			Name:    "Session Description Protocol (SDP)",
+			Summary: summary,
+			Offset:  bodyOff,
+			Length:  len(bodyBytes),
+			Fields:  sdpFields,
+		})
+	}
+	return true
+}
+
+func sdpKeyName(k byte) string {
+	switch k {
+	case 'v':
+		return "Version (v)"
+	case 'o':
+		return "Owner/Creator (o)"
+	case 's':
+		return "Session Name (s)"
+	case 'c':
+		return "Connection Info (c)"
+	case 't':
+		return "Time Description (t)"
+	case 'm':
+		return "Media Description (m)"
+	case 'a':
+		return "Media Attribute (a)"
+	case 'y':
+		return "SSRC (y)"
+	case 'f':
+		return "Format (f)"
+	default:
+		return fmt.Sprintf("Field (%c)", k)
+	}
 }
 
 func dissectTLS(pkt *DecodedPacket, payload []byte, off int, detail bool) bool {

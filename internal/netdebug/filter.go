@@ -138,6 +138,10 @@ func evalAtom(pkt *DecodedPacket, atom string) bool {
 		return strings.EqualFold(pkt.Protocol, "ARP")
 	case "http":
 		return strings.EqualFold(pkt.Protocol, "HTTP")
+	case "sip":
+		return strings.EqualFold(pkt.Protocol, "SIP")
+	case "sdp":
+		return strings.EqualFold(pkt.Protocol, "SIP") && bytesContainsSDP(pkt.PayloadBytes)
 	case "dns":
 		return strings.EqualFold(pkt.Protocol, "DNS")
 	case "tls", "ssl":
@@ -302,6 +306,14 @@ func cmpInt(a int, op string, b int) bool {
 	default:
 		return false
 	}
+}
+
+func bytesContainsSDP(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	s := strings.ToLower(string(b))
+	return strings.Contains(s, "application/sdp") || strings.Contains(s, "\nv=0") || strings.Contains(s, "\r\nv=0")
 }
 
 // ReadCapturePackets reads a stored .pcap/.pcapng file, applies an optional Display Filter,

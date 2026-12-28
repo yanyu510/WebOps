@@ -3,7 +3,6 @@ package netdebug
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
+	"webops/internal/i18n"
 	"webops/internal/model"
 )
 
@@ -133,221 +133,8 @@ func (lc *liveCapture) finish(status, errMsg string) {
 	lc.mu.Unlock()
 }
 
-// pythonAFPacketScript is a zero-dependency pure Python 3 raw-socket capturer that runs on any
-// Linux host with CAP_NET_RAW/root when tcpdump/dumpcap/tshark are NOT installed.
-// It emits a 100% standard Wireshark-compatible libpcap (.pcap) binary stream to stdout:
-//   - Specific interface: LINKTYPE_ETHERNET (1)
-//   - "any" interface:    LINKTYPE_LINUX_SLL (113)
-// It automatically excludes the active SSH management connection (via SSH_CONNECTION env) and
-// supports structured BPF-like expressions (host, port, tcp, udp, icmp, arp, not port N, etc.).
-const pythonAFPacketScript = `
-import os, sys, socket, struct, time, select, signal, re
-
-iface = sys.argv[1] if len(sys.argv) > 1 else "any"
-snaplen = int(sys.argv[2]) if len(sys.argv) > 2 else 1600
-max_pkts = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
-max_dur = int(sys.argv[4]) if len(sys.argv) > 4 else 60
-exclude_ssh = (sys.argv[5] == "1") if len(sys.argv) > 5 else True
-bpf_raw = sys.argv[6].strip() if len(sys.argv) > 6 else ""
-
-ssh_c_ip, ssh_c_port, ssh_s_ip, ssh_s_port = "", 0, "", 0
-if exclude_ssh:
-    try:
-        sc = os.environ.get("SSH_CONNECTION", "").split()
-        if len(sc) >= 4:
-            ssh_c_ip, ssh_c_port, ssh_s_ip, ssh_s_port = sc[0], int(sc[1]), sc[2], int(sc[3])
-    except Exception:
-        pass
-
-# Parse common BPF clauses so fallback honors basic filters without wasting SSH bandwidth
-want_protos = set()
-want_hosts = set()
-want_ports = set()
-deny_ports = set()
-deny_hosts = set()
-
-if bpf_raw:
-    tokens = re.findall(r'[a-zA-Z0-9.:/_-]+', bpf_raw.lower())
-    i = 0
-    neg = False
-    while i < len(tokens):
-        t = tokens[i]
-        if t in ("and", "&&", "or", "||"):
-            i += 1
-            continue
-        if t in ("not", "!"):
-            neg = True
-            i += 1
-            continue
-        if t in ("tcp", "udp", "icmp", "icmp6", "arp"):
-            if not neg:
-                want_protos.add(t)
-            neg = False
-            i += 1
-            continue
-        if t in ("host", "src", "dst") and i + 1 < len(tokens):
-            nxt = tokens[i + 1]
-            if nxt in ("host", "port"):
-                i += 1
-                continue
-            if neg:
-                deny_hosts.add(nxt)
-            else:
-                want_hosts.add(nxt)
-            neg = False
-            i += 2
-            continue
-        if t == "port" and i + 1 < len(tokens) and tokens[i + 1].isdigit():
-            p = int(tokens[i + 1])
-            if neg:
-                deny_ports.add(p)
-            else:
-                want_ports.add(p)
-            neg = False
-            i += 2
-            continue
-        neg = False
-        i += 1
-
-def parse_meta(frame, is_sll):
-    off = 16 if is_sll else 14
-    if len(frame) < off:
-        return None
-    et = struct.unpack("!H", frame[off-2:off])[0]
-    while et in (0x8100, 0x88a8) and len(frame) >= off + 4:
-        et = struct.unpack("!H", frame[off+2:off+4])[0]
-        off += 4
-    if et == 0x0806:
-        return ("arp", "", "", 0, 0)
-    if et == 0x0800 and len(frame) >= off + 20:
-        ihl = (frame[off] & 0x0f) * 4
-        proto_n = frame[off+9]
-        src = socket.inet_ntop(socket.AF_INET, frame[off+12:off+16])
-        dst = socket.inet_ntop(socket.AF_INET, frame[off+16:off+20])
-        l4 = off + ihl
-        if proto_n == 6 and len(frame) >= l4 + 4:
-            sp, dp = struct.unpack("!HH", frame[l4:l4+4])
-            return ("tcp", src, dst, sp, dp)
-        if proto_n == 17 and len(frame) >= l4 + 4:
-            sp, dp = struct.unpack("!HH", frame[l4:l4+4])
-            return ("udp", src, dst, sp, dp)
-        if proto_n == 1:
-            return ("icmp", src, dst, 0, 0)
-        return ("ip", src, dst, 0, 0)
-    if et == 0x86dd and len(frame) >= off + 40:
-        nh = frame[off+6]
-        src = socket.inet_ntop(socket.AF_INET6, frame[off+8:off+24])
-        dst = socket.inet_ntop(socket.AF_INET6, frame[off+24:off+40])
-        l4 = off + 40
-        if nh == 6 and len(frame) >= l4 + 4:
-            sp, dp = struct.unpack("!HH", frame[l4:l4+4])
-            return ("tcp", src, dst, sp, dp)
-        if nh == 17 and len(frame) >= l4 + 4:
-            sp, dp = struct.unpack("!HH", frame[l4:l4+4])
-            return ("udp", src, dst, sp, dp)
-        if nh == 58:
-            return ("icmp6", src, dst, 0, 0)
-        return ("ip6", src, dst, 0, 0)
-    return ("other", "", "", 0, 0)
-
-def allow_pkt(frame, is_sll):
-    meta = parse_meta(frame, is_sll)
-    if meta is None:
-        return True
-    proto, src, dst, sp, dp = meta
-    if exclude_ssh and ssh_c_ip and proto == "tcp":
-        if (src == ssh_c_ip and sp == ssh_c_port and dst == ssh_s_ip and dp == ssh_s_port) or \
-           (dst == ssh_c_ip and dp == ssh_c_port and src == ssh_s_ip and sp == ssh_s_port):
-            return False
-    if want_protos and proto not in want_protos:
-        return False
-    if want_hosts and src not in want_hosts and dst not in want_hosts:
-        return False
-    if deny_hosts and (src in deny_hosts or dst in deny_hosts):
-        return False
-    if want_ports and sp not in want_ports and dp not in want_ports:
-        return False
-    if deny_ports and (sp in deny_ports or dp in deny_ports):
-        return False
-    return True
-
-if not hasattr(socket, "AF_PACKET"):
-    sys.stderr.write("AF_PACKET raw socket capture is only supported on Linux; please install tcpdump.\n")
-    sys.exit(2)
-
-is_any = (iface == "any" or iface == "")
-try:
-    if is_any:
-        sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(0x0003))
-        linktype = 113  # LINKTYPE_LINUX_SLL
-    else:
-        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
-        sock.bind((iface, 0))
-        linktype = 1    # LINKTYPE_ETHERNET
-except PermissionError:
-    sys.stderr.write("Permission denied: packet capture requires root or sudo (CAP_NET_RAW). Enable sudo and retry.\n")
-    sys.exit(1)
-except OSError as e:
-    sys.stderr.write(f"Failed to open capture interface {iface}: {e}\n")
-    sys.exit(1)
-
-sock.setblocking(False)
-out = sys.stdout.buffer
-# Standard libpcap Global Header (little-endian, v2.4)
-out.write(struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, snaplen, linktype))
-out.flush()
-
-running = True
-def stop_handler(sig, frm):
-    global running
-    running = False
-signal.signal(signal.SIGTERM, stop_handler)
-signal.signal(signal.SIGINT, stop_handler)
-
-start = time.time()
-count = 0
-while running and count < max_pkts:
-    rem = max_dur - (time.time() - start)
-    if rem <= 0:
-        break
-    rlist, _, _ = select.select([sock], [], [], min(0.25, rem))
-    if not rlist:
-        continue
-    try:
-        raw, addr = sock.recvfrom(65535)
-    except BlockingIOError:
-        continue
-    except OSError:
-        break
-    if is_any:
-        # addr = (ifname, proto, pkttype, hatype, ha)
-        _, proto_h, pkttype, hatype, ha = addr
-        ha_len = min(len(ha), 8)
-        ha_pad = (ha[:8] + b"\x00" * 8)[:8]
-        sll = struct.pack("!HHH8sH", pkttype, hatype, ha_len, ha_pad, proto_h)
-        frame = sll + raw
-    else:
-        frame = raw
-    if not allow_pkt(frame, is_any):
-        continue
-    orig_len = len(frame)
-    if orig_len > snaplen:
-        frame = frame[:snaplen]
-    now = time.time()
-    sec = int(now)
-    usec = int((now - sec) * 1_000_000)
-    try:
-        out.write(struct.pack("<IIII", sec, usec, len(frame), orig_len))
-        out.write(frame)
-        out.flush()
-    except BrokenPipeError:
-        break
-    count += 1
-sock.close()
-`
-
 // StartCapture launches a live agentless packet capture over SSH with automatic multi-tier fallback:
-// tcpdump -> dumpcap -> tshark -> zero-install Python3 AF_PACKET raw socket.
+// tcpdump -> dumpcap -> tshark -> embedded pure-Go AF_PACKET raw socket (zero host-tool / python dependency).
 func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartCaptureRequest, username, lang string) (*CaptureRecord, error) {
 	iface, err := ValidateInterface(req.Interface)
 	if err != nil {
@@ -405,23 +192,12 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 	if err != nil {
 		return nil, fmt.Errorf("check host capture capabilities: %w", err)
 	}
-	engine := toolsReport.CaptureEngine
-	if req.Engine == "python3" {
-		hasPy := false
-		for _, t := range toolsReport.Tools {
-			if t.Name == "python3" && t.Available {
-				hasPy = true
-				break
-			}
-		}
-		if hasPy {
-			engine = "python3_af_packet"
-		}
+	if useSudo && !toolsReport.IsRoot && toolsReport.SudoError != "" {
+		return nil, fmt.Errorf("%s", i18n.L(lang,
+			fmt.Sprintf("sudo 提权失败（%s）。请在「主机管理」中为该主机填写登录/sudo 密码，或配置免密 sudo（NOPASSWD），或使用 root 登录。", toolsReport.SudoError),
+			fmt.Sprintf("sudo escalation failed (%s). Add a password for this host in Hosts, configure NOPASSWD sudo, or connect as root.", toolsReport.SudoError),
+		))
 	}
-	if engine == "none" {
-		return nil, fmt.Errorf("host %s has neither tcpdump/dumpcap/tshark nor python3 installed; use Tool Installer first", host.Name)
-	}
-
 	// Resolve container PID if capturing inside a Docker/Podman container netns
 	containerPID := 0
 	if strings.TrimSpace(req.ContainerName) != "" {
@@ -434,6 +210,37 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 		if containerPID <= 0 {
 			return nil, fmt.Errorf("running container %q not found on %s", req.ContainerName, host.Name)
 		}
+	}
+
+	engine := toolsReport.CaptureEngine
+	if req.Engine == "go_helper" {
+		engine = "go_af_packet"
+	} else if containerPID > 0 && engine != "go_af_packet" {
+		// If capturing inside a container netns and host lacks `nsenter`, transparently switch to
+		// embedded pure-Go capture which enters /proc/<pid>/ns/net directly via SYS_SETNS!
+		hasNsenter := false
+		for _, t := range toolsReport.Tools {
+			if t.Name == "nsenter" && t.Available {
+				hasNsenter = true
+				break
+			}
+		}
+		if !hasNsenter && toolsReport.GoHelperAvailable {
+			engine = "go_af_packet"
+		}
+	}
+
+	helperPath := ""
+	if engine == "go_af_packet" {
+		hp, _, herr := m.EnsureRemoteHelper(ctx, host)
+		if herr != nil || hp == "" {
+			return nil, fmt.Errorf("Go capture helper unavailable on %s: %v", host.Name, herr)
+		}
+		helperPath = hp
+	}
+
+	if engine == "none" {
+		return nil, fmt.Errorf("host %s has neither tcpdump/dumpcap/tshark nor an embedded Go helper for its architecture; use Tool Installer first", host.Name)
 	}
 
 	capID := uuid.NewString()
@@ -469,7 +276,7 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 		return nil, fmt.Errorf("save capture record: %w", err)
 	}
 
-	remoteCmd := buildRemoteCaptureScript(engine, iface, containerPID, snaplen, maxPackets, maxDur, excludeSSH, bpf)
+	remoteCmd := buildRemoteCaptureScript(engine, helperPath, iface, containerPID, snaplen, maxPackets, maxDur, excludeSSH, bpf)
 	wrappedCmd, wrappedStdin := m.sshMgr.PrepareSudoCommandWithStdin(host, remoteCmd, "", useSudo, "")
 
 	runCtx, cancel := context.WithTimeout(context.Background(), time.Duration(maxDur+15)*time.Second)
@@ -485,10 +292,9 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 	return &recCopy, nil
 }
 
-func buildRemoteCaptureScript(engine, iface string, containerPID, snaplen, maxPackets, maxDur int, excludeSSH bool, bpf string) string {
+func buildRemoteCaptureScript(engine, helperPath, iface string, containerPID, snaplen, maxPackets, maxDur int, excludeSSH bool, bpf string) string {
 	var sb strings.Builder
-	// Ensure sbin directories are on PATH (non-interactive SSH often omits /usr/sbin and /sbin)
-	// and preserve SSH_CONNECTION across sudo by reading /proc/$PPID/environ when needed.
+	// Ensure sbin directories are in PATH for non-login SSH shells and preserve SSH_CONNECTION across sudo.
 	sb.WriteString(`
 export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 __ssh_conn="${SSH_CONNECTION:-}"
@@ -573,16 +379,17 @@ else
 fi
 `)
 
-	default: // python3_af_packet
-		b64 := base64.StdEncoding.EncodeToString([]byte(pythonAFPacketScript))
+	default: // go_af_packet (uses native SYS_SETNS when containerPID > 0, zero nsenter/python3 dependency)
 		exFlag := "0"
 		if excludeSSH {
 			exFlag = "1"
 		}
-		sb.WriteString(fmt.Sprintf(`
-__py_b64=%s
-exec %spython3 -u -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<webops-cap>', 'exec'))" "$__py_b64" %s %d %d %d %s %s
-`, shellQuote(b64), nsPrefix, shellQuote(iface), snaplen, maxPackets, maxDur, shellQuote(exFlag), shellQuote(bpf)))
+		netnsArg := ""
+		if containerPID > 0 {
+			netnsArg = fmt.Sprintf("--netns-pid %d ", containerPID)
+		}
+		sb.WriteString(fmt.Sprintf("\nexec %s capture %s%s %d %d %d %s %s\n",
+			shellQuote(helperPath), netnsArg, shellQuote(iface), snaplen, maxPackets, maxDur, shellQuote(exFlag), shellQuote(bpf)))
 	}
 	return sb.String()
 }

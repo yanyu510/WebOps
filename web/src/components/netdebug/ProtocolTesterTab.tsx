@@ -5,6 +5,7 @@ import {
   Globe,
   Loader2,
   Lock,
+  PhoneCall,
   Play,
   Save,
   Search,
@@ -20,6 +21,7 @@ import type {
   NetDebugDNSResult,
   NetDebugHTTPResult,
   NetDebugRawResult,
+  NetDebugSIPResult,
   NetDebugSavedProbe,
   NetDebugTLSResult,
 } from '../../types';
@@ -32,7 +34,7 @@ interface Props {
 
 export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI }) => {
   const { L } = useI18n();
-  const [protoTab, setProtoTab] = useState<'http' | 'tls' | 'dns' | 'raw'>('http');
+  const [protoTab, setProtoTab] = useState<'http' | 'tls' | 'dns' | 'sip' | 'raw'>('http');
   const [savedProbes, setSavedProbes] = useState<NetDebugSavedProbe[]>([]);
   const [saveName, setSaveName] = useState('');
 
@@ -64,6 +66,27 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
   const [dnsTrace, setDnsTrace] = useState(false);
   const [dnsRunning, setDnsRunning] = useState(false);
   const [dnsRes, setDnsRes] = useState<NetDebugDNSResult | null>(null);
+
+  // SIP state
+  const [sipTransport, setSipTransport] = useState<'udp' | 'tcp' | 'tls'>('udp');
+  const [sipTarget, setSipTarget] = useState('127.0.0.1');
+  const [sipPort, setSipPort] = useState('5060');
+  const [sipMethod, setSipMethod] = useState<'OPTIONS' | 'REGISTER' | 'MESSAGE' | 'INVITE' | 'SUBSCRIBE' | 'CUSTOM'>('OPTIONS');
+  const [sipDomain, setSipDomain] = useState('');
+  const [sipFromUser, setSipFromUser] = useState('34020000001320000001');
+  const [sipToUser, setSipToUser] = useState('34020000002000000001');
+  const [sipRequestUri, setSipRequestUri] = useState('');
+  const [sipUsername, setSipUsername] = useState('');
+  const [sipPassword, setSipPassword] = useState('');
+  const [sipExpires, setSipExpires] = useState('3600');
+  const [sipContentType, setSipContentType] = useState('');
+  const [sipBody, setSipBody] = useState('');
+  const [sipHeadersText, setSipHeadersText] = useState('');
+  const [sipCustomRaw, setSipCustomRaw] = useState('');
+  const [sipInsecure, setSipInsecure] = useState(true);
+  const [sipRunning, setSipRunning] = useState(false);
+  const [sipRes, setSipRes] = useState<NetDebugSIPResult | null>(null);
+  const [sipView, setSipView] = useState<'parsed' | 'response' | 'request'>('parsed');
 
   // Raw TCP / UDP / WS state
   const [rawProto, setRawProto] = useState<'tcp' | 'udp' | 'ws'>('tcp');
@@ -167,6 +190,38 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
     }
   };
 
+  const runSIP = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hostId) return;
+    setSipRunning(true);
+    try {
+      const res = await api.post<NetDebugSIPResult>('/api/netdebug/probe/sip', {
+        hostId,
+        transport: sipTransport,
+        target: sipTarget.trim(),
+        port: Number(sipPort) || (sipTransport === 'tls' ? 5061 : 5060),
+        method: sipMethod,
+        domain: sipDomain.trim() || undefined,
+        fromUser: sipFromUser.trim() || undefined,
+        toUser: sipToUser.trim() || undefined,
+        requestUri: sipRequestUri.trim() || undefined,
+        username: sipUsername.trim() || undefined,
+        password: sipPassword || undefined,
+        expires: Number(sipExpires) || undefined,
+        contentType: sipContentType.trim() || undefined,
+        body: sipBody || undefined,
+        headers: parseHeaders(sipHeadersText),
+        customRaw: sipMethod === 'CUSTOM' ? sipCustomRaw : undefined,
+        insecureTls: sipInsecure,
+      });
+      setSipRes(res);
+    } catch (err: any) {
+      toast.error(err?.message || L('SIP 探测失败', 'SIP probe failed'));
+    } finally {
+      setSipRunning(false);
+    }
+  };
+
   const runRaw = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!hostId) return;
@@ -204,6 +259,24 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
       cfg = { target: tlsTarget, port: tlsPort, sni: tlsSni };
     } else if (protoTab === 'dns') {
       cfg = { domain: dnsDomain, type: dnsType, server: dnsServer, tcp: dnsTcp, trace: dnsTrace };
+    } else if (protoTab === 'sip') {
+      cfg = {
+        transport: sipTransport,
+        target: sipTarget,
+        port: sipPort,
+        method: sipMethod,
+        domain: sipDomain,
+        fromUser: sipFromUser,
+        toUser: sipToUser,
+        requestUri: sipRequestUri,
+        username: sipUsername,
+        expires: sipExpires,
+        contentType: sipContentType,
+        body: sipBody,
+        headersText: sipHeadersText,
+        customRaw: sipCustomRaw,
+        insecure: sipInsecure,
+      };
     } else {
       cfg = { proto: rawProto, target: rawTarget, port: rawPort, payload: rawPayload, encoding: rawEncoding, crlf: rawCrlf, tls: rawTls };
     }
@@ -245,6 +318,23 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
         setDnsServer(cfg.server || '');
         setDnsTcp(!!cfg.tcp);
         setDnsTrace(!!cfg.trace);
+      } else if (p.kind === 'sip') {
+        setSipTransport(cfg.transport || 'udp');
+        setSipTarget(cfg.target || '');
+        setSipPort(cfg.port || '5060');
+        setSipMethod(cfg.method || 'OPTIONS');
+        setSipDomain(cfg.domain || '');
+        setSipFromUser(cfg.fromUser || '');
+        setSipToUser(cfg.toUser || '');
+        setSipRequestUri(cfg.requestUri || '');
+        setSipUsername(cfg.username || '');
+        setSipPassword('');
+        setSipExpires(cfg.expires || '3600');
+        setSipContentType(cfg.contentType || '');
+        setSipBody(cfg.body || '');
+        setSipHeadersText(cfg.headersText || '');
+        setSipCustomRaw(cfg.customRaw || '');
+        setSipInsecure(cfg.insecure !== false);
       } else if (p.kind === 'raw') {
         setRawProto(cfg.proto || 'tcp');
         setRawTarget(cfg.target || '');
@@ -279,6 +369,7 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
             { id: 'http', icon: Globe, label: 'HTTP / HTTPS' },
             { id: 'tls', icon: Lock, label: 'TLS / SSL' },
             { id: 'dns', icon: Search, label: 'DNS' },
+            { id: 'sip', icon: PhoneCall, label: 'SIP' },
             { id: 'raw', icon: Terminal, label: 'TCP / UDP / WS' },
           ].map((item) => {
             const Icon = item.icon;
@@ -724,7 +815,349 @@ export const ProtocolTesterTab: React.FC<Props> = ({ hostId, canEdit, onAskAI })
         </div>
       )}
 
-      {/* 4. Raw TCP / UDP / WebSocket Tester */}
+      {/* 4. SIP Signaling Tester (UDP / TCP / TLS, Digest MD5, GB28181) */}
+      {protoTab === 'sip' && (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+          <form onSubmit={runSIP} className="ops-card space-y-2.5 rounded-xl p-3.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+              <span className="text-[var(--text-muted)]">{L('快捷场景:', 'Quick presets:')}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSipMethod('OPTIONS');
+                  setSipBody('');
+                  setSipContentType('');
+                }}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+              >
+                {L('OPTIONS 探活', 'OPTIONS Ping')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSipMethod('REGISTER');
+                  setSipExpires('3600');
+                  setSipBody('');
+                  setSipContentType('');
+                }}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+              >
+                {L('GB28181 REGISTER 注册', 'GB28181 REGISTER')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSipMethod('MESSAGE');
+                  setSipContentType('Application/MANSCDP+xml');
+                  setSipBody(
+                    `<?xml version="1.0" encoding="GB2312"?>\n<Notify>\n  <CmdType>Keepalive</CmdType>\n  <SN>1</SN>\n  <DeviceID>${sipFromUser || '34020000001320000001'}</DeviceID>\n  <Status>OK</Status>\n</Notify>`
+                  );
+                }}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+              >
+                {L('GB28181 Keepalive 心跳', 'GB28181 Keepalive')}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={sipTransport}
+                onChange={(e) => {
+                  const v = e.target.value as 'udp' | 'tcp' | 'tls';
+                  setSipTransport(v);
+                  if (v === 'tls' && sipPort === '5060') setSipPort('5061');
+                  if (v !== 'tls' && sipPort === '5061') setSipPort('5060');
+                }}
+                className="ops-input w-24 rounded-lg px-2 py-1.5 font-mono text-[13px] font-semibold uppercase"
+              >
+                <option value="udp">UDP</option>
+                <option value="tcp">TCP</option>
+                <option value="tls">TLS</option>
+              </select>
+              <select
+                value={sipMethod}
+                onChange={(e) => setSipMethod(e.target.value as any)}
+                className="ops-input w-32 rounded-lg px-2 py-1.5 font-mono text-[13px] font-semibold"
+              >
+                {['OPTIONS', 'REGISTER', 'MESSAGE', 'INVITE', 'SUBSCRIBE', 'CUSTOM'].map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <input
+                value={sipTarget}
+                onChange={(e) => setSipTarget(e.target.value)}
+                required
+                placeholder="192.168.1.10"
+                className="ops-input min-w-[180px] flex-1 rounded-lg px-3 py-1.5 font-mono text-[13px]"
+              />
+              <input
+                value={sipPort}
+                onChange={(e) => setSipPort(e.target.value)}
+                required
+                placeholder="5060"
+                className="ops-input w-24 rounded-lg px-3 py-1.5 font-mono text-[13px]"
+              />
+              {canEdit && (
+                <button
+                  type="submit"
+                  disabled={sipRunning || !hostId}
+                  className="ops-btn-primary flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[13px] font-medium disabled:opacity-50"
+                >
+                  {sipRunning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  {L('发送 SIP', 'Send SIP')}
+                </button>
+              )}
+            </div>
+
+            {sipMethod !== 'CUSTOM' ? (
+              <>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  <input
+                    value={sipFromUser}
+                    onChange={(e) => setSipFromUser(e.target.value)}
+                    placeholder={L('主叫 / 设备国标 ID (From)', 'From User / Device ID')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                  <input
+                    value={sipToUser}
+                    onChange={(e) => setSipToUser(e.target.value)}
+                    placeholder={L('被叫 / 平台国标 ID (To)', 'To User / Server ID')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                  <input
+                    value={sipDomain}
+                    onChange={(e) => setSipDomain(e.target.value)}
+                    placeholder={L('SIP 域 / Realm（默认 目标:端口）', 'SIP Domain / Realm (optional)')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                  <input
+                    value={sipRequestUri}
+                    onChange={(e) => setSipRequestUri(e.target.value)}
+                    placeholder={L('Request-URI（可选，自动生成）', 'Request-URI (auto if empty)')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                  <input
+                    value={sipUsername}
+                    onChange={(e) => setSipUsername(e.target.value)}
+                    placeholder={L('Digest 鉴权用户名（可选）', 'Digest Auth Username (opt)')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                  <input
+                    type="password"
+                    value={sipPassword}
+                    onChange={(e) => setSipPassword(e.target.value)}
+                    placeholder={L('Digest 鉴权密码（401 自动应答）', 'Digest Password (401 auto-auth)')}
+                    className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                  />
+                  {sipMethod === 'REGISTER' ? (
+                    <input
+                      value={sipExpires}
+                      onChange={(e) => setSipExpires(e.target.value)}
+                      placeholder="Expires (3600)"
+                      className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                    />
+                  ) : (
+                    <input
+                      value={sipContentType}
+                      onChange={(e) => setSipContentType(e.target.value)}
+                      placeholder={L('Content-Type（如 application/sdp）', 'Content-Type (optional)')}
+                      className="ops-input rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                    />
+                  )}
+                  <div className="flex items-center gap-3 text-[12.5px] text-[var(--text-secondary)]">
+                    {sipTransport === 'tls' && (
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={sipInsecure}
+                          onChange={(e) => setSipInsecure(e.target.checked)}
+                          className="accent-[var(--accent)]"
+                        />
+                        {L('跳过 TLS 校验', 'Skip TLS verify')}
+                      </label>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                  <textarea
+                    rows={3}
+                    value={sipHeadersText}
+                    onChange={(e) => setSipHeadersText(e.target.value)}
+                    placeholder={L('附加 SIP 头（每行 Key: Value，可选）', 'Extra SIP Headers (Key: Value per line, optional)')}
+                    className="ops-input rounded-lg p-2.5 font-mono text-[12px]"
+                  />
+                  <textarea
+                    rows={3}
+                    value={sipBody}
+                    onChange={(e) => setSipBody(e.target.value)}
+                    placeholder={L('消息体 Body（SDP / GB28181 MANSCDP XML 等，可选）', 'SIP Body (SDP / GB28181 XML, optional)')}
+                    className="ops-input rounded-lg p-2.5 font-mono text-[12px]"
+                  />
+                </div>
+              </>
+            ) : (
+              <textarea
+                rows={6}
+                value={sipCustomRaw}
+                onChange={(e) => setSipCustomRaw(e.target.value)}
+                placeholder={'OPTIONS sip:127.0.0.1:5060 SIP/2.0\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK1234\nMax-Forwards: 70\nFrom: <sip:probe@webops>;tag=1\nTo: <sip:127.0.0.1>\nCall-ID: custom@webops\nCSeq: 1 OPTIONS\nContent-Length: 0'}
+                className="ops-input w-full rounded-lg p-2.5 font-mono text-[12px]"
+              />
+            )}
+          </form>
+
+          {sipRes && (
+            <div className="ops-card space-y-3 rounded-xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[13px]">
+                  <span
+                    className={`rounded px-2 py-0.5 font-semibold ${
+                      sipRes.statusCode >= 200 && sipRes.statusCode < 300
+                        ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok-text)]'
+                        : sipRes.statusCode === 401 || sipRes.statusCode === 407
+                          ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn-text)]'
+                          : 'bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]'
+                    }`}
+                  >
+                    {sipRes.statusCode ? `SIP ${sipRes.statusCode} ${sipRes.statusText}` : 'NO RESPONSE'}
+                  </span>
+                  {sipRes.authChallenged && (
+                    <span className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[11.5px] text-[var(--accent-text)]">
+                      {sipRes.initialStatus} → {sipRes.statusCode} Digest Auth
+                    </span>
+                  )}
+                  <span className="text-[var(--text-muted)]">
+                    {sipRes.transport.toUpperCase()} · {sipRes.latencyMs}ms · ({sipRes.engine})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAskAI(
+                      'sip',
+                      `SIP ${sipRes.method} ${sipRes.requestUri} (${sipRes.transport.toUpperCase()} ${sipRes.target}:${sipRes.port})\nStatus: ${sipRes.statusCode} ${sipRes.statusText}\nLatency: ${sipRes.latencyMs}ms\nError: ${sipRes.error || 'none'}\nServer: ${sipRes.server || '-'}\nAllow: ${sipRes.allow || '-'}\n\nResponse:\n${sipRes.responseRaw || ''}`
+                    )
+                  }
+                  className="flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {L('AI 分析', 'AI Diagnose')}
+                </button>
+              </div>
+
+              {sipRes.error && (
+                <div className="rounded-lg bg-[var(--status-danger-soft)] px-3 py-2 font-mono text-[12px] text-[var(--status-danger-text)]">
+                  {sipRes.error}
+                </div>
+              )}
+
+              {(sipRes.server || sipRes.allow || sipRes.supported || sipRes.callId) && (
+                <div className="grid grid-cols-1 gap-2 rounded-lg bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-[12px] sm:grid-cols-2">
+                  {sipRes.server && (
+                    <div>
+                      <span className="text-[var(--text-muted)]">Server: </span>
+                      <span className="text-[var(--text-primary)]">{sipRes.server}</span>
+                    </div>
+                  )}
+                  {sipRes.callId && (
+                    <div className="truncate">
+                      <span className="text-[var(--text-muted)]">Call-ID: </span>
+                      <span className="text-[var(--text-primary)]">{sipRes.callId}</span>
+                    </div>
+                  )}
+                  {sipRes.allow && (
+                    <div className="sm:col-span-2">
+                      <span className="text-[var(--text-muted)]">Allow: </span>
+                      <span className="text-[var(--text-primary)]">{sipRes.allow}</span>
+                    </div>
+                  )}
+                  {sipRes.supported && (
+                    <div className="sm:col-span-2">
+                      <span className="text-[var(--text-muted)]">Supported: </span>
+                      <span className="text-[var(--text-primary)]">{sipRes.supported}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5">
+                <div className="flex items-center gap-1 text-[12.5px]">
+                  {[
+                    { id: 'parsed', label: L('响应头与正文', 'Headers & Body') },
+                    { id: 'response', label: L('原始响应报文', 'Raw Response') },
+                    { id: 'request', label: L('发送请求报文', 'Raw Request') },
+                  ].map((v) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => setSipView(v.id as any)}
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        sipView === v.id ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {v.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = sipView === 'request' ? sipRes.requestRaw : sipRes.responseRaw;
+                    if (txt) {
+                      void navigator.clipboard.writeText(txt);
+                      toast.success(L('已复制 SIP 报文', 'Copied SIP message'));
+                    }
+                  }}
+                  className="flex items-center gap-1 text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  {L('复制', 'Copy')}
+                </button>
+              </div>
+
+              {sipView === 'parsed' && (
+                <div className="space-y-2.5">
+                  {sipRes.headers && Object.keys(sipRes.headers).length > 0 && (
+                    <div className="max-h-52 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-2.5 font-mono text-[12px]">
+                      {Object.entries(sipRes.headers).map(([k, v]) => (
+                        <div key={k} className="flex gap-2 border-b border-[var(--border-subtle)]/40 py-0.5 last:border-0">
+                          <span className="shrink-0 font-semibold text-[var(--accent-text)]">{k}:</span>
+                          <span className="break-all text-[var(--text-primary)]">{v}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {sipRes.body && (
+                    <pre className="max-h-56 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[12px] text-[var(--text-primary)]">
+                      {sipRes.body}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {sipView === 'response' && (
+                <pre className="max-h-72 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[12px] text-[var(--text-primary)]">
+                  {sipRes.responseRaw || '(no response)'}
+                </pre>
+              )}
+
+              {sipView === 'request' && (
+                <pre className="max-h-72 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[12px] text-[var(--text-primary)]">
+                  {sipRes.requestRaw || '(empty)'}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 5. Raw TCP / UDP / WebSocket Tester */}
       {protoTab === 'raw' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
           <form onSubmit={runRaw} className="ops-card space-y-2.5 rounded-xl p-3.5">

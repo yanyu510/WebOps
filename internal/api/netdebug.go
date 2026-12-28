@@ -36,6 +36,45 @@ func (s *Server) handleNetDebugHostTools(c *gin.Context) {
 	c.JSON(http.StatusOK, report)
 }
 
+func (s *Server) handleNetDebugBatchTargets(c *gin.Context) {
+	var req struct {
+		HostIDs []string `json:"hostIds"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	var targetHosts []*model.Host
+	if len(req.HostIDs) > 0 {
+		seen := map[string]bool{}
+		for _, id := range req.HostIDs {
+			id = strings.TrimSpace(id)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			if h, err := s.store.GetHost(id); err == nil {
+				targetHosts = append(targetHosts, h)
+			}
+		}
+	} else {
+		all, err := s.store.ListHosts("")
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		for _, h := range all {
+			if h.Status == "online" {
+				targetHosts = append(targetHosts, h)
+			}
+		}
+		if len(targetHosts) == 0 {
+			targetHosts = append(targetHosts, all...)
+		}
+	}
+
+	targets := s.netDebug.InspectBatchTargets(c.Request.Context(), targetHosts, reqLang(c))
+	c.JSON(http.StatusOK, gin.H{"targets": targets})
+}
+
 func (s *Server) handleNetDebugInstallTools(c *gin.Context) {
 	host, err := s.store.GetHost(c.Param("hostId"))
 	if err != nil {
@@ -114,6 +153,61 @@ func (s *Server) handleNetDebugStopCapture(c *gin.Context) {
 		s.recordAudit(c, "netdebug.capture.stop", "capture", rec.Name, gin.H{"captureId": id}, "success")
 	}
 	c.JSON(http.StatusOK, gin.H{"stopped": stopped, "capture": rec})
+}
+
+func (s *Server) handleNetDebugBatchStartCapture(c *gin.Context) {
+	var req netdebug.BatchStartCaptureRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	hostMap := make(map[string]*model.Host, len(req.Targets))
+	for _, t := range req.Targets {
+		if _, ok := hostMap[t.HostID]; ok {
+			continue
+		}
+		if h, err := s.store.GetHost(t.HostID); err == nil {
+			hostMap[t.HostID] = h
+		}
+	}
+	res, err := s.netDebug.StartBatchCapture(c.Request.Context(), hostMap, req, c.GetString("username"), reqLang(c))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	s.recordAudit(c, "netdebug.capture.batch_start", "batch", res.BatchID, gin.H{
+		"targets": len(req.Targets),
+		"started": res.Started,
+		"failed":  res.Failed,
+		"bpf":     req.BPF,
+	}, "success")
+	c.JSON(http.StatusCreated, res)
+}
+
+func (s *Server) handleNetDebugBatchStopCapture(c *gin.Context) {
+	var req struct {
+		IDs []string `json:"ids" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	stoppedCount := 0
+	var captures []*netdebug.CaptureRecord
+	for _, id := range req.IDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if s.netDebug.StopCapture(id) {
+			stoppedCount++
+		}
+		if rec, err := s.netDebug.GetCapture(id); err == nil {
+			captures = append(captures, rec)
+		}
+	}
+	s.recordAudit(c, "netdebug.capture.batch_stop", "batch", fmt.Sprintf("%d captures", len(req.IDs)), gin.H{"stopped": stoppedCount}, "success")
+	c.JSON(http.StatusOK, gin.H{"stoppedCount": stoppedCount, "captures": captures})
 }
 
 func (s *Server) handleNetDebugDeleteCapture(c *gin.Context) {
@@ -489,6 +583,25 @@ func (s *Server) handleNetDebugProbeRaw(c *gin.Context) {
 		return
 	}
 	res, err := s.netDebug.ProbeRawSocket(c.Request.Context(), host, req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleNetDebugProbeSIP(c *gin.Context) {
+	var req netdebug.SIPProbeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	host, err := s.store.GetHost(req.HostID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
+		return
+	}
+	res, err := s.netDebug.ProbeSIP(c.Request.Context(), host, req)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return

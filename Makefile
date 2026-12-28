@@ -1,4 +1,4 @@
-.PHONY: all build build-web build-go build-linux build-linux-go build-macos build-macos-go build-all test clean dev-backend dev-frontend test-cluster-up test-cluster-down
+.PHONY: all build build-web build-helper build-go build-linux build-linux-go build-macos build-macos-go build-all test clean dev-backend dev-frontend test-cluster-up test-cluster-down
 
 BINARY := bin/webops
 VERSION ?= dev
@@ -14,19 +14,26 @@ build-web:
 	mkdir -p internal/embed/dist
 	cp -R web/dist/* internal/embed/dist/
 
-build-go:
+build-helper:
+	mkdir -p internal/netdebug/helperbin/assets
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64 ./cmd/webops-nethelper
+	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64 ./cmd/webops-nethelper
+	gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64
+
+build-go: build-helper
 	mkdir -p bin
 	CGO_ENABLED=0 go build -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/webops
 
 build: build-web build-go
 	@echo "Built single-binary WebOps at ./$(BINARY)"
 
-build-linux-go:
+build-linux-go: build-helper
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/webops-linux-amd64 ./cmd/webops
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/webops-linux-arm64 ./cmd/webops
 
-build-macos-go:
+build-macos-go: build-helper
 	mkdir -p bin
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o bin/webops-darwin-arm64 ./cmd/webops
 	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o bin/webops-darwin-amd64 ./cmd/webops

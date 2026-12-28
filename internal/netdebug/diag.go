@@ -2,7 +2,6 @@ package netdebug
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -44,6 +43,34 @@ func (m *Manager) RunPathDiag(ctx context.Context, host *model.Host, req PathDia
 	if maxHops > 35 {
 		maxHops = 35
 	}
+
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	// Priority 1: Embedded pure-Go path diagnostics (ICMP/TCP Ping, UDP+IP_RECVERR Traceroute/MTR, DF Path MTU)
+	// Works with zero ping/mtr/traceroute/tracepath installed on host!
+	if mode == "ping" || mode == "mtr" || mode == "traceroute" || mode == "mtu" {
+		if stdout, used, herr := m.execHelperJSON(pctx, host, "path", map[string]any{
+			"mode":       mode,
+			"target":     target,
+			"count":      count,
+			"maxHops":    maxHops,
+			"useNumeric": req.UseNumeric,
+		}); used {
+			if herr != nil {
+				return nil, herr
+			}
+			var res PathDiagResult
+			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &res); err != nil {
+				return nil, fmt.Errorf("parse go_helper path result: %w", err)
+			}
+			if res.Hops == nil {
+				res.Hops = []MTRHop{}
+			}
+			return &res, nil
+		}
+	}
+
 	numFlag := ""
 	if req.UseNumeric {
 		numFlag = "-n"
@@ -148,8 +175,6 @@ fi
 		return nil, fmt.Errorf("unsupported mode: %s (expected ping, mtr, traceroute, mtu)", mode)
 	}
 
-	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	stdout, stderr, _, runErr := m.sshMgr.ExecOutputWithSudo(pctx, host, script, false)
 	if runErr != nil && strings.TrimSpace(stdout) == "" {
 		return nil, fmt.Errorf("path diagnostic failed: %v (%s)", runErr, strings.TrimSpace(stderr))
@@ -507,87 +532,8 @@ func ParseKernelNetstack(raw string, lang string) *KernelNetstackResult {
 	return res
 }
 
-// ---- 3. Node-to-Node Bandwidth Test (iperf3 -> zero-install Python3 TCP throughput fallback) ----
+// ---- 3. Node-to-Node Bandwidth Test (embedded Go TCP helper -> iperf3 fallback) ----
 
-const pythonBWSinkScript = `
-import sys, socket, time, threading
-port = int(sys.argv[1])
-dur = int(sys.argv[2])
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("0.0.0.0", port))
-srv.listen(16)
-srv.settimeout(dur + 8)
-print("READY", flush=True)
-end = time.time() + dur + 6
-def handle(c):
-    try:
-        while True:
-            d = c.recv(131072)
-            if not d: break
-    except Exception:
-        pass
-    finally:
-        c.close()
-threads = []
-while time.time() < end:
-    try:
-        c, _ = srv.accept()
-        t = threading.Thread(target=handle, args=(c,), daemon=True)
-        t.start()
-        threads.append(t)
-    except socket.timeout:
-        break
-    except Exception:
-        break
-for t in threads:
-    t.join(timeout=2)
-srv.close()
-`
-
-const pythonBWClientScript = `
-import sys, socket, time, json, threading
-target = sys.argv[1]
-port = int(sys.argv[2])
-dur = int(sys.argv[3])
-streams = max(1, min(8, int(sys.argv[4])))
-
-payload = b"W" * 131072
-totals = [0] * streams
-errs = []
-t0 = time.time()
-
-def worker(idx):
-    try:
-        s = socket.create_connection((target, port), timeout=5)
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        end = t0 + dur
-        sent = 0
-        while time.time() < end:
-            n = s.send(payload)
-            if n <= 0: break
-            sent += n
-        s.close()
-        totals[idx] = sent
-    except Exception as e:
-        errs.append(str(e))
-
-ts = [threading.Thread(target=worker, args=(i,)) for i in range(streams)]
-for t in ts: t.start()
-for t in ts: t.join()
-elapsed = max(0.01, time.time() - t0)
-total_bytes = sum(totals)
-mbps = round((total_bytes * 8.0) / (elapsed * 1_000_000.0), 2)
-print(json.dumps({
-    "engine": "python3_tcp",
-    "durationSec": round(elapsed, 2),
-    "bytesSent": total_bytes,
-    "mbps": mbps,
-    "error": "; ".join(errs) if errs and total_bytes == 0 else "",
-}))
-`
-
-// RunBandwidthTest measures TCP throughput between two managed cluster nodes (iperf3 -> python3 fallback).
 func (m *Manager) RunBandwidthTest(ctx context.Context, clientHost, serverHost *model.Host, req BandwidthTestRequest) (*BandwidthTestResult, error) {
 	if clientHost.ID == serverHost.ID {
 		return nil, fmt.Errorf("client and server hosts must be different")
@@ -611,24 +557,6 @@ func (m *Manager) RunBandwidthTest(ctx context.Context, clientHost, serverHost *
 		streams = 8
 	}
 
-	// Check if both nodes have iperf3; otherwise fallback to zero-install python3 TCP throughput test
-	chkCmd := `command -v iperf3 >/dev/null 2>&1 && echo IPERF3 || (command -v python3 >/dev/null 2>&1 && echo PYTHON3 || echo NONE)`
-	c1, _, _, err1 := m.sshMgr.ExecOutputWithSudo(ctx, clientHost, chkCmd, false)
-	c2, _, _, err2 := m.sshMgr.ExecOutputWithSudo(ctx, serverHost, chkCmd, false)
-	if err1 != nil {
-		return nil, fmt.Errorf("connect client %s: %w", clientHost.Name, err1)
-	}
-	if err2 != nil {
-		return nil, fmt.Errorf("connect server %s: %w", serverHost.Name, err2)
-	}
-	c1 = strings.TrimSpace(c1)
-	c2 = strings.TrimSpace(c2)
-
-	useIperf := (c1 == "IPERF3" && c2 == "IPERF3")
-	if !useIperf && (c1 == "NONE" || c2 == "NONE") {
-		return nil, fmt.Errorf("both hosts need iperf3 or python3 for bandwidth testing (client=%s, server=%s)", c1, c2)
-	}
-
 	tctx, cancel := context.WithTimeout(ctx, time.Duration(dur+25)*time.Second)
 	defer cancel()
 
@@ -640,89 +568,105 @@ func (m *Manager) RunBandwidthTest(ctx context.Context, clientHost, serverHost *
 		Port:           port,
 	}
 
-	if useIperf {
-		res.Engine = "iperf3"
-		srvCmd := fmt.Sprintf("timeout %d iperf3 -s -1 -p %d >/dev/null 2>&1", dur+12, port)
-		srvDone := make(chan error, 1)
-		go func() {
-			_, _, _, e := m.sshMgr.ExecOutputWithSudo(tctx, serverHost, srvCmd, false)
-			srvDone <- e
-		}()
-		time.Sleep(700 * time.Millisecond)
-
-		revFlag := ""
+	// Priority 1: Embedded pure-Go multi-stream TCP throughput helper (zero iperf3/python3 dependency)
+	srvHelper, _, errS := m.EnsureRemoteHelper(tctx, serverHost)
+	cliHelper, _, errC := m.EnsureRemoteHelper(tctx, clientHost)
+	if errS == nil && errC == nil && srvHelper != "" && cliHelper != "" {
+		res.Engine = "go_tcp"
+		revArg := "0"
 		if req.Reverse {
-			revFlag = "-R"
+			revArg = "1"
 		}
-		cliCmd := fmt.Sprintf("iperf3 -c %s -p %d -t %d -P %d %s -J", shellQuote(serverHost.Host), port, dur, streams, revFlag)
+		srvCmd := fmt.Sprintf("%s bwsrv %d %d %s", shellQuote(srvHelper), port, dur, revArg)
+		go func() {
+			_, _, _, _ = m.sshMgr.ExecOutputWithSudo(tctx, serverHost, srvCmd, false)
+		}()
+		time.Sleep(600 * time.Millisecond)
+
+		cliCmd := fmt.Sprintf("%s bwcli %s %d %d %d %s",
+			shellQuote(cliHelper), shellQuote(serverHost.Host), port, dur, streams, revArg)
 		stdout, stderr, _, cerr := m.sshMgr.ExecOutputWithSudo(tctx, clientHost, cliCmd, false)
-		res.RawOutput = stdout
 		if cerr != nil && strings.TrimSpace(stdout) == "" {
-			return nil, fmt.Errorf("iperf3 client failed: %v (%s)", cerr, strings.TrimSpace(stderr))
+			return nil, fmt.Errorf("bandwidth test failed: %v (%s)", cerr, strings.TrimSpace(stderr))
 		}
-		var parsed struct {
-			End struct {
-				SumSent struct {
-					Seconds       float64 `json:"seconds"`
-					Bytes         int64   `json:"bytes"`
-					BitsPerSecond float64 `json:"bits_per_second"`
-					Retransmits   int     `json:"retransmits"`
-				} `json:"sum_sent"`
-				SumReceived struct {
-					Seconds       float64 `json:"seconds"`
-					Bytes         int64   `json:"bytes"`
-					BitsPerSecond float64 `json:"bits_per_second"`
-				} `json:"sum_received"`
-			} `json:"end"`
-			Error string `json:"error"`
+		var goRes struct {
+			DurationSec float64 `json:"durationSec"`
+			BytesSent   int64   `json:"bytesSent"`
+			Mbps        float64 `json:"mbps"`
+			Error       string  `json:"error"`
 		}
-		if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
-			return nil, fmt.Errorf("parse iperf3 JSON: %w", err)
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &goRes); err != nil {
+			return nil, fmt.Errorf("parse go_tcp bandwidth result: %w (raw=%s)", err, stdout)
 		}
-		if parsed.Error != "" {
-			res.Error = parsed.Error
-		}
-		res.DurationSec = round2(parsed.End.SumSent.Seconds)
-		res.BytesSent = parsed.End.SumSent.Bytes
-		res.Mbps = round2(parsed.End.SumSent.BitsPerSecond / 1_000_000.0)
-		if res.Mbps == 0 && parsed.End.SumReceived.BitsPerSecond > 0 {
-			res.Mbps = round2(parsed.End.SumReceived.BitsPerSecond / 1_000_000.0)
-			res.BytesSent = parsed.End.SumReceived.Bytes
-		}
-		res.Retransmits = parsed.End.SumSent.Retransmits
+		res.DurationSec = goRes.DurationSec
+		res.BytesSent = goRes.BytesSent
+		res.Mbps = goRes.Mbps
+		res.Error = goRes.Error
 		return res, nil
 	}
 
-	// Zero-install Python3 TCP throughput fallback
-	res.Engine = "python3_tcp"
-	sinkB64 := base64.StdEncoding.EncodeToString([]byte(pythonBWSinkScript))
-	cliB64 := base64.StdEncoding.EncodeToString([]byte(pythonBWClientScript))
+	// Fallback (exotic architectures without embedded Go helper): iperf3
+	chkCmd := `command -v iperf3 >/dev/null 2>&1 && echo IPERF3 || echo NONE`
+	c1, _, _, err1 := m.sshMgr.ExecOutputWithSudo(ctx, clientHost, chkCmd, false)
+	c2, _, _, err2 := m.sshMgr.ExecOutputWithSudo(ctx, serverHost, chkCmd, false)
+	if err1 != nil {
+		return nil, fmt.Errorf("connect client %s: %w", clientHost.Name, err1)
+	}
+	if err2 != nil {
+		return nil, fmt.Errorf("connect server %s: %w", serverHost.Name, err2)
+	}
+	if strings.TrimSpace(c1) != "IPERF3" || strings.TrimSpace(c2) != "IPERF3" {
+		return nil, fmt.Errorf("both hosts need embedded Go helper or iperf3 for bandwidth testing (client=%s, server=%s)", strings.TrimSpace(c1), strings.TrimSpace(c2))
+	}
 
-	srvCmd := fmt.Sprintf(`timeout %d python3 -u -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<bwsrv>', 'exec'))" %s %d %d`,
-		dur+12, shellQuote(sinkB64), port, dur)
+	res.Engine = "iperf3"
+	srvCmd := fmt.Sprintf("timeout %d iperf3 -s -1 -p %d >/dev/null 2>&1", dur+12, port)
+	srvDone := make(chan error, 1)
 	go func() {
-		_, _, _, _ = m.sshMgr.ExecOutputWithSudo(tctx, serverHost, srvCmd, false)
+		_, _, _, e := m.sshMgr.ExecOutputWithSudo(tctx, serverHost, srvCmd, false)
+		srvDone <- e
 	}()
-	time.Sleep(800 * time.Millisecond)
+	time.Sleep(700 * time.Millisecond)
 
-	cliCmd := fmt.Sprintf(`python3 -c "import base64,sys; c=base64.b64decode(sys.argv.pop(1)); exec(compile(c, '<bwcli>', 'exec'))" %s %s %d %d %d`,
-		shellQuote(cliB64), shellQuote(serverHost.Host), port, dur, streams)
+	revFlag := ""
+	if req.Reverse {
+		revFlag = "-R"
+	}
+	cliCmd := fmt.Sprintf("iperf3 -c %s -p %d -t %d -P %d %s -J", shellQuote(serverHost.Host), port, dur, streams, revFlag)
 	stdout, stderr, _, cerr := m.sshMgr.ExecOutputWithSudo(tctx, clientHost, cliCmd, false)
+	res.RawOutput = stdout
 	if cerr != nil && strings.TrimSpace(stdout) == "" {
-		return nil, fmt.Errorf("bandwidth test failed: %v (%s)", cerr, strings.TrimSpace(stderr))
+		return nil, fmt.Errorf("iperf3 client failed: %v (%s)", cerr, strings.TrimSpace(stderr))
 	}
-	var pyRes struct {
-		DurationSec float64 `json:"durationSec"`
-		BytesSent   int64   `json:"bytesSent"`
-		Mbps        float64 `json:"mbps"`
-		Error       string  `json:"error"`
+	var parsed struct {
+		End struct {
+			SumSent struct {
+				Seconds       float64 `json:"seconds"`
+				Bytes         int64   `json:"bytes"`
+				BitsPerSecond float64 `json:"bits_per_second"`
+				Retransmits   int     `json:"retransmits"`
+			} `json:"sum_sent"`
+			SumReceived struct {
+				Seconds       float64 `json:"seconds"`
+				Bytes         int64   `json:"bytes"`
+				BitsPerSecond float64 `json:"bits_per_second"`
+			} `json:"sum_received"`
+		} `json:"end"`
+		Error string `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &pyRes); err != nil {
-		return nil, fmt.Errorf("parse bandwidth test output: %w (%s)", err, stdout)
+	if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+		return nil, fmt.Errorf("parse iperf3 JSON: %w", err)
 	}
-	res.DurationSec = pyRes.DurationSec
-	res.BytesSent = pyRes.BytesSent
-	res.Mbps = pyRes.Mbps
-	res.Error = pyRes.Error
+	if parsed.Error != "" {
+		res.Error = parsed.Error
+	}
+	res.DurationSec = round2(parsed.End.SumSent.Seconds)
+	res.BytesSent = parsed.End.SumSent.Bytes
+	res.Mbps = round2(parsed.End.SumSent.BitsPerSecond / 1_000_000.0)
+	if res.Mbps == 0 && parsed.End.SumReceived.BitsPerSecond > 0 {
+		res.Mbps = round2(parsed.End.SumReceived.BitsPerSecond / 1_000_000.0)
+		res.BytesSent = parsed.End.SumReceived.Bytes
+	}
+	res.Retransmits = parsed.End.SumSent.Retransmits
 	return res, nil
 }

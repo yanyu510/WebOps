@@ -40,7 +40,61 @@ type StartCaptureRequest struct {
 	MaxBytesMB    int    `json:"maxBytesMB,omitempty"`  // default 25, max 100
 	ExcludeSSH    *bool  `json:"excludeSsh,omitempty"`  // default true
 	UseSudo       *bool  `json:"useSudo,omitempty"`
-	Engine        string `json:"engine,omitempty"`      // "auto" | "tcpdump" | "python3"
+	Engine        string `json:"engine,omitempty"`      // "auto" | "tcpdump" | "go_helper"
+}
+
+// ---- Multi-Host & Multi-Container Batch Capture ----
+
+type BatchHostTarget struct {
+	HostID            string               `json:"hostId"`
+	HostName          string               `json:"hostName"`
+	HostAddr          string               `json:"hostAddr"`
+	ClusterID         string               `json:"clusterId,omitempty"`
+	Status            string               `json:"status"`
+	Arch              string               `json:"arch,omitempty"`
+	GoHelperAvailable bool                 `json:"goHelperAvailable"`
+	CaptureEngine     string               `json:"captureEngine"`
+	IsRoot            bool                 `json:"isRoot"`
+	CanSudo           bool                 `json:"canSudo"`
+	DefaultUseSudo    bool                 `json:"defaultUseSudo"`
+	SudoError         string               `json:"sudoError,omitempty"`
+	Interfaces        []string             `json:"interfaces"`
+	Containers        []ContainerNetTarget `json:"containers"`
+	Error             string               `json:"error,omitempty"`
+}
+
+type BatchCaptureTargetSpec struct {
+	HostID        string `json:"hostId" binding:"required"`
+	Interface     string `json:"interface,omitempty"`
+	ContainerName string `json:"containerName,omitempty"`
+	ContainerRT   string `json:"containerRuntime,omitempty"`
+	BPF           string `json:"bpf,omitempty"`
+	UseSudo       *bool  `json:"useSudo,omitempty"`
+	Name          string `json:"name,omitempty"`
+}
+
+type BatchStartCaptureRequest struct {
+	Targets      []BatchCaptureTargetSpec `json:"targets" binding:"required"`
+	BPF          string                   `json:"bpf,omitempty"`
+	Snaplen      int                      `json:"snaplen,omitempty"`
+	MaxPackets   int                      `json:"maxPackets,omitempty"`
+	MaxDurationS int                      `json:"maxDurationSec,omitempty"`
+	MaxBytesMB   int                      `json:"maxBytesMB,omitempty"`
+	ExcludeSSH   *bool                    `json:"excludeSsh,omitempty"`
+	Engine       string                   `json:"engine,omitempty"`
+}
+
+type BatchStartCaptureItem struct {
+	Target  BatchCaptureTargetSpec `json:"target"`
+	Capture *CaptureRecord         `json:"capture,omitempty"`
+	Error   string                 `json:"error,omitempty"`
+}
+
+type BatchStartCaptureResult struct {
+	BatchID string                  `json:"batchId"`
+	Started int                     `json:"started"`
+	Failed  int                     `json:"failed"`
+	Results []BatchStartCaptureItem `json:"results"`
 }
 
 // PacketField represents a single decoded protocol field with byte range for Hex highlight.
@@ -165,17 +219,20 @@ type ContainerNetTarget struct {
 }
 
 type HostToolsReport struct {
-	HostID          string               `json:"hostId"`
-	HostName        string               `json:"hostName"`
-	PackageManager  string               `json:"packageManager"` // apt, dnf, yum, apk, zypper, pacman, ""
-	IsRoot          bool                 `json:"isRoot"`
-	CanSudo         bool                 `json:"canSudo"`
-	CaptureEngine   string               `json:"captureEngine"` // tcpdump | dumpcap | tshark | python3_af_packet | none
-	CaptureNote     string               `json:"captureNote"`
-	Interfaces      []string             `json:"interfaces"`
-	Containers      []ContainerNetTarget `json:"containers"`
-	Tools           []ToolItem           `json:"tools"`
-	CheckedAt       time.Time            `json:"checkedAt"`
+	HostID            string               `json:"hostId"`
+	HostName          string               `json:"hostName"`
+	Arch              string               `json:"arch,omitempty"`
+	GoHelperAvailable bool                 `json:"goHelperAvailable"`
+	PackageManager    string               `json:"packageManager"` // apt, dnf, yum, apk, zypper, pacman, ""
+	IsRoot            bool                 `json:"isRoot"`
+	CanSudo           bool                 `json:"canSudo"`
+	SudoError         string               `json:"sudoError,omitempty"`
+	CaptureEngine     string               `json:"captureEngine"` // tcpdump | dumpcap | tshark | go_af_packet | python3_af_packet | none
+	CaptureNote       string               `json:"captureNote"`
+	Interfaces        []string             `json:"interfaces"`
+	Containers        []ContainerNetTarget `json:"containers"`
+	Tools             []ToolItem           `json:"tools"`
+	CheckedAt         time.Time            `json:"checkedAt"`
 }
 
 // ---- Socket & Port Inspector ----
@@ -383,7 +440,7 @@ type RawSocketProbeRequest struct {
 }
 
 type RawSocketProbeResult struct {
-	Engine       string  `json:"engine"` // python3 | nc
+	Engine       string  `json:"engine"` // go_helper | python3 | nc
 	Protocol     string  `json:"protocol"`
 	Connected    bool    `json:"connected"`
 	ConnectMs    float64 `json:"connectMs"`
@@ -393,6 +450,50 @@ type RawSocketProbeResult struct {
 	ResponseText string  `json:"responseText"`
 	ResponseHex  string  `json:"responseHex"`
 	Error        string  `json:"error,omitempty"`
+}
+
+type SIPProbeRequest struct {
+	HostID      string            `json:"hostId" binding:"required"`
+	Transport   string            `json:"transport,omitempty"`   // udp | tcp | tls (default udp)
+	Target      string            `json:"target" binding:"required"`
+	Port        int               `json:"port,omitempty"`        // default 5060 (5061 for tls)
+	Method      string            `json:"method,omitempty"`      // OPTIONS | REGISTER | INVITE | MESSAGE | SUBSCRIBE | CUSTOM
+	RequestURI  string            `json:"requestUri,omitempty"`  // optional sip:...
+	FromUser    string            `json:"fromUser,omitempty"`
+	ToUser      string            `json:"toUser,omitempty"`
+	Domain      string            `json:"domain,omitempty"`
+	Username    string            `json:"username,omitempty"`
+	Password    string            `json:"password,omitempty"`
+	Expires     int               `json:"expires,omitempty"`
+	ContentType string            `json:"contentType,omitempty"`
+	Body        string            `json:"body,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	CustomRaw   string            `json:"customRaw,omitempty"`
+	InsecureTLS bool              `json:"insecureTls"`
+	TimeoutMs   int               `json:"timeoutMs,omitempty"`
+}
+
+type SIPProbeResult struct {
+	Engine         string            `json:"engine"` // go_helper
+	Transport      string            `json:"transport"`
+	Target         string            `json:"target"`
+	Port           int               `json:"port"`
+	Method         string            `json:"method"`
+	RequestURI     string            `json:"requestUri"`
+	StatusCode     int               `json:"statusCode"`
+	StatusText     string            `json:"statusText"`
+	InitialStatus  int               `json:"initialStatus,omitempty"`
+	AuthChallenged bool              `json:"authChallenged,omitempty"`
+	LatencyMs      float64           `json:"latencyMs"`
+	CallID         string            `json:"callId,omitempty"`
+	Server         string            `json:"server,omitempty"`
+	Allow          string            `json:"allow,omitempty"`
+	Supported      string            `json:"supported,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Body           string            `json:"body,omitempty"`
+	RequestRaw     string            `json:"requestRaw,omitempty"`
+	ResponseRaw    string            `json:"responseRaw,omitempty"`
+	Error          string            `json:"error,omitempty"`
 }
 
 // ---- Path, Kernel & Bandwidth Diagnostics ----

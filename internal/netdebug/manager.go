@@ -34,6 +34,9 @@ type Manager struct {
 	mu            sync.RWMutex
 	activeCaps    map[string]*liveCapture
 	echoListeners map[string]*echoControl
+
+	helperMu    sync.Mutex
+	helperCache map[string]cachedRemoteHelper
 }
 
 func NewManager(store *db.Store, sshMgr *sshmgr.Manager, dataDir string) *Manager {
@@ -45,6 +48,7 @@ func NewManager(store *db.Store, sshMgr *sshmgr.Manager, dataDir string) *Manage
 		captureDir:    capDir,
 		activeCaps:    make(map[string]*liveCapture),
 		echoListeners: make(map[string]*echoControl),
+		helperCache:   make(map[string]cachedRemoteHelper),
 	}
 }
 

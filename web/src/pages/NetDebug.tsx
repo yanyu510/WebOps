@@ -35,6 +35,7 @@ export const NetDebugPage: React.FC = () => {
 
   // Host tool readiness state
   const [toolsReport, setToolsReport] = useState<NetDebugToolsReport | null>(null);
+  const [toolsError, setToolsError] = useState('');
   const [loadingTools, setLoadingTools] = useState(false);
   const [toolsModalOpen, setToolsModalOpen] = useState(false);
 
@@ -63,19 +64,25 @@ export const NetDebugPage: React.FC = () => {
   }, [selectedHost?.id]);
 
   const probeTools = useCallback(async () => {
-    if (!selectedHostId) return;
+    if (!selectedHostId) {
+      setToolsReport(null);
+      setToolsError('');
+      return;
+    }
     setLoadingTools(true);
+    setToolsError('');
     try {
       const rep = await api.get<NetDebugToolsReport>(
         `/api/netdebug/${selectedHostId}/tools?useSudo=${useSudo ? '1' : '0'}`
       );
       setToolsReport(rep);
-    } catch {
+    } catch (e: any) {
       setToolsReport(null);
+      setToolsError(e?.message || L('主机工具链检测失败', 'Failed to probe host tools'));
     } finally {
       setLoadingTools(false);
     }
-  }, [selectedHostId, useSudo]);
+  }, [selectedHostId, useSudo, L]);
 
   useEffect(() => {
     void probeTools();
@@ -109,18 +116,20 @@ export const NetDebugPage: React.FC = () => {
 
   const engineLabel = () => {
     if (loadingTools) return L('检测工具链...', 'Probing tools...');
+    if (toolsError) return L('检测失败 (点此查看)', 'Probe failed');
     if (!toolsReport) return L('工具链状态', 'Host tools');
+    const sudoSuffix = toolsReport.sudoError ? L(' · sudo失败', ' · sudo err') : '';
     switch (toolsReport.captureEngine) {
       case 'tcpdump':
-        return 'tcpdump';
+        return 'tcpdump' + sudoSuffix;
       case 'dumpcap':
-        return 'dumpcap';
+        return 'dumpcap' + sudoSuffix;
       case 'tshark':
-        return 'tshark';
-      case 'python3_af_packet':
-        return L('Python3 AF_PACKET (免安装降级)', 'Python3 AF_PACKET (Fallback)');
+        return 'tshark' + sudoSuffix;
+      case 'go_af_packet':
+        return L('Go AF_PACKET (内嵌零依赖)', 'Go AF_PACKET (Embedded)') + sudoSuffix;
       default:
-        return L('缺少抓包依赖 (点此安装)', 'Missing capture tool');
+        return L('缺少抓包依赖 (点此查看)', 'Missing capture tool');
     }
   };
 
@@ -160,7 +169,7 @@ export const NetDebugPage: React.FC = () => {
             type="button"
             onClick={() => setToolsModalOpen(true)}
             className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12.5px] font-medium transition-colors ${
-              toolsReport?.captureEngine === 'none'
+              toolsError || toolsReport?.sudoError || toolsReport?.captureEngine === 'none'
                 ? 'border-[var(--status-warn)]/50 bg-[var(--status-warn-soft)] text-[var(--status-warn-text)]'
                 : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]'
             }`}
@@ -286,6 +295,7 @@ export const NetDebugPage: React.FC = () => {
         useSudo={useSudo}
         isAdmin={isAdmin}
         report={toolsReport}
+        error={toolsError}
         loading={loadingTools}
         onRefresh={() => void probeTools()}
         onReportUpdated={setToolsReport}

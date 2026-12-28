@@ -936,10 +936,13 @@ export interface NetDebugContainerTarget {
 export interface NetDebugToolsReport {
   hostId: string;
   hostName: string;
+  arch?: string;
+  goHelperAvailable?: boolean;
   packageManager: string;
   isRoot: boolean;
   canSudo: boolean;
-  captureEngine: string; // tcpdump | dumpcap | tshark | python3_af_packet | none
+  sudoError?: string;
+  captureEngine: string; // tcpdump | dumpcap | tshark | go_af_packet | python3_af_packet | none
   captureNote: string;
   interfaces: string[];
   containers: NetDebugContainerTarget[];
@@ -967,6 +970,45 @@ export interface NetDebugCaptureRecord {
   createdBy: string;
   createdAt: string;
   finishedAt?: string;
+}
+
+export interface NetDebugBatchHostTarget {
+  hostId: string;
+  hostName: string;
+  hostAddr: string;
+  clusterId?: string;
+  status: string;
+  arch?: string;
+  goHelperAvailable: boolean;
+  captureEngine: string;
+  isRoot: boolean;
+  canSudo: boolean;
+  defaultUseSudo: boolean;
+  sudoError?: string;
+  interfaces: string[];
+  containers: NetDebugContainerTarget[];
+  error?: string;
+}
+
+export interface NetDebugBatchCaptureTargetSpec {
+  hostId: string;
+  interface?: string;
+  containerName?: string;
+  containerRuntime?: string;
+  bpf?: string;
+  useSudo?: boolean;
+  name?: string;
+}
+
+export interface NetDebugBatchStartResult {
+  batchId: string;
+  started: number;
+  failed: number;
+  results: {
+    target: NetDebugBatchCaptureTargetSpec;
+    capture?: NetDebugCaptureRecord;
+    error?: string;
+  }[];
 }
 
 export interface PacketField {
@@ -1175,6 +1217,29 @@ export interface NetDebugRawResult {
   error?: string;
 }
 
+export interface NetDebugSIPResult {
+  engine: string;
+  transport: string;
+  target: string;
+  port: number;
+  method: string;
+  requestUri: string;
+  statusCode: number;
+  statusText: string;
+  initialStatus?: number;
+  authChallenged?: boolean;
+  latencyMs: number;
+  callId?: string;
+  server?: string;
+  allow?: string;
+  supported?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  requestRaw?: string;
+  responseRaw?: string;
+  error?: string;
+}
+
 export interface NetDebugPathResult {
   engine: string;
   mode: string;
@@ -1249,7 +1314,7 @@ export interface NetDebugBandwidthResult {
 export interface NetDebugSavedProbe {
   id: string;
   name: string;
-  kind: 'http' | 'tls' | 'dns' | 'raw' | string;
+  kind: 'http' | 'tls' | 'dns' | 'sip' | 'raw' | string;
   hostId?: string;
   configJson: string;
   createdBy: string;

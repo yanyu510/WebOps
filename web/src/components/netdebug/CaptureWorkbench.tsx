@@ -4,11 +4,15 @@ import {
   BarChart3,
   ChevronDown,
   ChevronRight,
+  Columns,
   Download,
   FileCode2,
   Filter,
+  Grid2x2,
+  Layers,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   Sparkles,
   Square,
@@ -22,11 +26,14 @@ import { confirmDialog, toast } from '../../stores/feedbackStore';
 import type {
   CaptureStats,
   DecodedPacket,
+  NetDebugBatchStartResult,
   NetDebugCaptureRecord,
   NetDebugToolsReport,
   TCPStreamResult,
 } from '../../types';
 import { formatBytes, formatTime } from '../../utils/format';
+import { CapturePane, type MultiCapturePaneState } from './CapturePane';
+import { MultiTargetPickerModal, type MultiCapturePaneSpec } from './MultiTargetPickerModal';
 
 interface Props {
   hostId: string;
@@ -42,6 +49,7 @@ interface Props {
 const BPF_PRESETS = [
   { labelZh: '全部', labelEn: 'All', bpf: '' },
   { labelZh: 'HTTP/HTTPS', labelEn: 'HTTP/S', bpf: 'tcp and (port 80 or port 443 or port 8080)' },
+  { labelZh: 'SIP 信令', labelEn: 'SIP', bpf: 'port 5060 or port 5061' },
   { labelZh: 'DNS', labelEn: 'DNS', bpf: 'port 53' },
   { labelZh: 'TCP SYN/RST', labelEn: 'SYN/RST', bpf: 'tcp[tcpflags] & (tcp-syn|tcp-rst) != 0' },
   { labelZh: 'ICMP', labelEn: 'ICMP', bpf: 'icmp or icmp6' },
@@ -53,6 +61,7 @@ function protoColorClass(proto: string, severity?: string): string {
   if (severity === 'warn') return 'bg-[var(--status-warn-soft)] text-[var(--status-warn-text)]';
   const p = proto.toUpperCase();
   if (p === 'HTTP') return 'bg-[var(--status-ok-soft)] text-[var(--status-ok-text)]';
+  if (p === 'SIP') return 'bg-cyan-500/15 text-cyan-400';
   if (p === 'DNS') return 'bg-[var(--accent-soft)] text-[var(--accent-text)]';
   if (p.startsWith('TLS') || p.startsWith('SSL')) return 'bg-indigo-500/15 text-indigo-400';
   if (p === 'SSH' || p === 'MYSQL' || p === 'REDIS') return 'bg-amber-500/15 text-amber-400';
@@ -127,6 +136,21 @@ export const CaptureWorkbench: React.FC<Props> = ({
   const [streamData, setStreamData] = useState<TCPStreamResult | null>(null);
   const [streamMode, setStreamMode] = useState<'text' | 'hex'>('text');
   const [loadingStream, setLoadingStream] = useState(false);
+
+  // Multi-Host / Multi-Container Split-Pane Capture Mode
+  const [viewMode, setViewMode] = useState<'single' | 'multi'>('single');
+  const [multiLayout, setMultiLayout] = useState<'1x2' | '2x1' | '2x2' | '2x3'>('2x2');
+  const [multiPanes, setMultiPanes] = useState<MultiCapturePaneState[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [batchStarting, setBatchStarting] = useState(false);
+  const [batchStopping, setBatchStopping] = useState(false);
+  const [syncFilter, setSyncFilter] = useState('');
+  const [maximizedPaneId, setMaximizedPaneId] = useState<string | null>(null);
+  const [multiInspectTarget, setMultiInspectTarget] = useState<{ captureId: string; pktNum: number; label: string } | null>(null);
+  const [multiDetail, setMultiDetail] = useState<DecodedPacket | null>(null);
+  const [multiLoadingDetail, setMultiLoadingDetail] = useState(false);
+  const [multiHighlightRange, setMultiHighlightRange] = useState<{ start: number; end: number } | null>(null);
+  const multiSnapshotsRef = useRef<Record<string, DecodedPacket[]>>({});
 
   useEffect(() => {
     if (prefillBPF) {
@@ -384,17 +408,173 @@ export const CaptureWorkbench: React.FC<Props> = ({
     }
   };
 
-  const handleFollowStream = async (streamId: number) => {
-    if (!activeId || streamId < 0) return;
+  const handleFollowStream = async (streamId: number, overrideCapId?: string) => {
+    const targetCapId = overrideCapId || activeId;
+    if (!targetCapId || streamId < 0) return;
     setLoadingStream(true);
     try {
-      const res = await api.get<TCPStreamResult>(`/api/netdebug/captures/${activeId}/streams/${streamId}`);
+      const res = await api.get<TCPStreamResult>(`/api/netdebug/captures/${targetCapId}/streams/${streamId}`);
       setStreamData(res);
     } catch (e: any) {
       toast.error(e?.message || L('追踪 TCP 流失败', 'Failed to follow TCP stream'));
     } finally {
       setLoadingStream(false);
     }
+  };
+
+  // ---- Multi-Pane Handlers ----
+
+  const updateMultiPane = useCallback((paneId: string, patch: Partial<MultiCapturePaneState>) => {
+    setMultiPanes((prev) => prev.map((p) => (p.spec.paneId === paneId ? { ...p, ...patch } : p)));
+  }, []);
+
+  const updateMultiPaneSpec = useCallback((paneId: string, patch: Partial<MultiCapturePaneSpec>) => {
+    setMultiPanes((prev) =>
+      prev.map((p) => (p.spec.paneId === paneId ? { ...p, spec: { ...p.spec, ...patch } } : p))
+    );
+  }, []);
+
+  const handleBatchStartPanes = async (panesToStart: MultiCapturePaneState[]) => {
+    if (panesToStart.length === 0) {
+      setPickerOpen(true);
+      return;
+    }
+    setBatchStarting(true);
+    try {
+      const res = await api.post<NetDebugBatchStartResult>('/api/netdebug/captures/batch-start', {
+        targets: panesToStart.map((p) => ({
+          hostId: p.spec.hostId,
+          interface: p.spec.interface || 'any',
+          containerName: p.spec.containerName || undefined,
+          containerRuntime: p.spec.containerRuntime || undefined,
+          bpf: p.spec.bpf.trim() || undefined,
+          useSudo: p.spec.useSudo,
+        })),
+        bpf: bpf.trim(),
+        maxDurationSec: maxDuration,
+        maxPackets,
+        excludeSsh: excludeSSH,
+      });
+
+      const paneIdOrder = panesToStart.map((p) => p.spec.paneId);
+      setMultiPanes((prev) =>
+        prev.map((p) => {
+          const idx = paneIdOrder.indexOf(p.spec.paneId);
+          if (idx < 0 || idx >= res.results.length) return p;
+          const r = res.results[idx];
+          return {
+            ...p,
+            record: r.capture || p.record,
+            error: r.error || undefined,
+          };
+        })
+      );
+      if (res.started > 0) {
+        toast.success(
+          L(
+            `已并行启动 ${res.started} 个抓包窗口${res.failed > 0 ? `（${res.failed} 个失败）` : ''}`,
+            `Started ${res.started} capture panes in parallel${res.failed > 0 ? ` (${res.failed} failed)` : ''}`
+          )
+        );
+      } else {
+        toast.error(L('所有目标启动抓包均失败，请检查各窗口错误信息', 'All targets failed to start capture'));
+      }
+      void loadCaptures();
+    } catch (e: any) {
+      toast.error(e?.message || L('批量启动抓包失败', 'Batch start failed'));
+    } finally {
+      setBatchStarting(false);
+    }
+  };
+
+  const handleBatchStopAll = async () => {
+    const runningIds = multiPanes
+      .filter((p) => p.record?.status === 'running')
+      .map((p) => p.record!.id);
+    if (runningIds.length === 0) return;
+    setBatchStopping(true);
+    try {
+      const res = await api.post<{ stoppedCount: number; captures: NetDebugCaptureRecord[] }>(
+        '/api/netdebug/captures/batch-stop',
+        { ids: runningIds }
+      );
+      const capMap = new Map((res.captures || []).map((c) => [c.id, c]));
+      setMultiPanes((prev) =>
+        prev.map((p) => (p.record && capMap.has(p.record.id) ? { ...p, record: capMap.get(p.record.id)! } : p))
+      );
+      toast.success(L(`已停止 ${res.stoppedCount} 个运行中的抓包`, `Stopped ${res.stoppedCount} running captures`));
+      void loadCaptures();
+    } catch (e: any) {
+      toast.error(e?.message || L('批量停止失败', 'Batch stop failed'));
+    } finally {
+      setBatchStopping(false);
+    }
+  };
+
+  const handleConfirmMultiTargets = (specs: MultiCapturePaneSpec[], startNow: boolean) => {
+    setPickerOpen(false);
+    setViewMode('multi');
+    if (specs.length <= 2) setMultiLayout('1x2');
+    else if (specs.length <= 4) setMultiLayout('2x2');
+    else setMultiLayout('2x3');
+
+    const prevMap = new Map(multiPanes.map((p) => [p.spec.paneId, p]));
+    const nextPanes: MultiCapturePaneState[] = specs.map((s) => {
+      const old = prevMap.get(s.paneId);
+      return old ? { ...old, spec: s } : { spec: s, record: null };
+    });
+    setMultiPanes(nextPanes);
+    if (startNow) {
+      void handleBatchStartPanes(nextPanes);
+    }
+  };
+
+  const handleSelectMultiPacket = async (captureId: string, pkt: DecodedPacket, label: string) => {
+    setMultiInspectTarget({ captureId, pktNum: pkt.number, label });
+    setMultiHighlightRange(null);
+    setMultiLoadingDetail(true);
+    try {
+      const det = await api.get<DecodedPacket>(`/api/netdebug/captures/${captureId}/packets/${pkt.number}`);
+      setMultiDetail(det);
+    } catch {
+      setMultiDetail(pkt);
+    } finally {
+      setMultiLoadingDetail(false);
+    }
+  };
+
+  const triggerMultiAIDiagnose = () => {
+    const payload = multiPanes.map((p) => {
+      const pkts = multiSnapshotsRef.current[p.spec.paneId] || [];
+      const anomalies = pkts.filter((x) => x.anomaly || x.severity === 'error' || x.severity === 'warn').slice(0, 12);
+      return {
+        target: p.spec.containerName ? `${p.spec.hostName} / ${p.spec.containerName}` : p.spec.hostName,
+        hostAddr: p.spec.hostAddr,
+        interface: p.spec.interface,
+        bpf: p.spec.bpf || bpf,
+        engine: p.record?.engine || '',
+        status: p.record?.status || 'idle',
+        error: p.error || p.record?.error || '',
+        packetCount: p.record?.packetCount ?? pkts.length,
+        anomalies: anomalies.map((x) => ({
+          no: x.number,
+          t: x.relativeSec,
+          proto: x.protocol,
+          src: `${x.srcIp}:${x.srcPort || ''}`,
+          dst: `${x.dstIp}:${x.dstPort || ''}`,
+          info: x.info,
+        })),
+        samplePackets: pkts.slice(0, 15).map((x) => ({
+          no: x.number,
+          t: x.relativeSec,
+          proto: x.protocol,
+          src: `${x.srcIp}:${x.srcPort || ''}`,
+          dst: `${x.dstIp}:${x.dstPort || ''}`,
+          info: x.info,
+        })),
+      };
+    });
+    onAskAI('multi-host-capture', JSON.stringify({ syncFilter, panes: payload }, null, 2));
   };
 
   const applyFilter = () => {
@@ -433,49 +613,173 @@ export const CaptureWorkbench: React.FC<Props> = ({
   };
 
   const hexLines = useMemo(() => (detail?.rawHex ? buildHexLines(detail.rawHex) : []), [detail?.rawHex]);
+  const multiHexLines = useMemo(() => (multiDetail?.rawHex ? buildHexLines(multiDetail.rawHex) : []), [multiDetail?.rawHex]);
   const isRunning = activeRecord?.status === 'running';
+  const anyMultiRunning = multiPanes.some((p) => p.record?.status === 'running');
+  const multiGridClass =
+    maximizedPaneId
+      ? 'grid-cols-1 grid-rows-1'
+      : multiLayout === '1x2'
+        ? 'grid-cols-1 lg:grid-cols-2'
+        : multiLayout === '2x1'
+          ? 'grid-cols-1 grid-rows-2'
+          : multiLayout === '2x3'
+            ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
+            : 'grid-cols-1 lg:grid-cols-2';
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
-      {/* Capture Launch Bar */}
+      {/* Capture Mode & Launch Bar */}
       <div className="ops-card rounded-xl p-3.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={iface}
-            onChange={(e) => setIface(e.target.value)}
-            disabled={isRunning}
-            title={L('抓包网卡', 'Capture interface')}
-            className="ops-input w-28 rounded-lg px-2.5 py-1.5 font-mono text-[13px]"
-          >
-            {(toolsReport?.interfaces?.length ? toolsReport.interfaces : ['any', 'eth0', 'lo']).map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[12.5px]">
+              <button
+                type="button"
+                onClick={() => setViewMode('single')}
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  viewMode === 'single' ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                {L('单窗口分析 (1×1)', 'Single (1×1)')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setViewMode('multi');
+                  if (multiPanes.length === 0) setPickerOpen(true);
+                }}
+                className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                  viewMode === 'multi' ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm' : 'text-[var(--text-muted)]'
+                }`}
+              >
+                <Grid2x2 className="h-3.5 w-3.5" />
+                {L('多主机/多容器分屏抓包', 'Multi-Host / Container Split')}
+                {multiPanes.length > 0 && (
+                  <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[11px] text-[var(--accent-text)]">
+                    {multiPanes.length}
+                  </span>
+                )}
+              </button>
+            </div>
 
-          {toolsReport && toolsReport.containers.length > 0 && (
-            <select
-              value={containerName}
-              onChange={(e) => setContainerName(e.target.value)}
-              disabled={isRunning}
-              title={L('可选：进入容器网络命名空间抓包', 'Optional: capture inside container netns')}
-              className="ops-input max-w-[180px] rounded-lg px-2.5 py-1.5 text-[13px]"
-            >
-              <option value="">{L('宿主机网络', 'Host netns')}</option>
-              {toolsReport.containers.map((c) => (
-                <option key={c.id} value={c.name}>
-                  {c.runtime}: {c.name}
-                </option>
-              ))}
-            </select>
+            {viewMode === 'multi' && (
+              <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 font-mono text-[11.5px]">
+                {(['1x2', '2x1', '2x2', '2x3'] as const).map((ly) => (
+                  <button
+                    key={ly}
+                    type="button"
+                    onClick={() => {
+                      setMaximizedPaneId(null);
+                      setMultiLayout(ly);
+                    }}
+                    className={`rounded px-2 py-0.5 ${
+                      multiLayout === ly && !maximizedPaneId
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {ly}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {viewMode === 'multi' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-[12.5px] font-medium text-[var(--accent-text)] hover:opacity-90"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {L('选择主机 / 容器', 'Select Hosts / Containers')}
+              </button>
+              {canEdit && multiPanes.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={batchStarting}
+                    onClick={() => void handleBatchStartPanes(multiPanes)}
+                    className="ops-btn-primary flex items-center gap-1.5 rounded-lg px-3 py-1 text-[12.5px] font-medium disabled:opacity-50"
+                  >
+                    {batchStarting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    {L('全部启动', 'Start All')}
+                  </button>
+                  {anyMultiRunning && (
+                    <button
+                      type="button"
+                      disabled={batchStopping}
+                      onClick={() => void handleBatchStopAll()}
+                      className="flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3 py-1 text-[12.5px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      {L('全部停止', 'Stop All')}
+                    </button>
+                  )}
+                </>
+              )}
+              {multiPanes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={triggerMultiAIDiagnose}
+                  className="flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {L('跨窗口 AI 联调分析', 'Cross-Pane AI Diagnose')}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {viewMode === 'single' && (
+            <>
+              <select
+                value={iface}
+                onChange={(e) => setIface(e.target.value)}
+                disabled={isRunning}
+                title={L('抓包网卡', 'Capture interface')}
+                className="ops-input w-28 rounded-lg px-2.5 py-1.5 font-mono text-[13px]"
+              >
+                {(toolsReport?.interfaces?.length ? toolsReport.interfaces : ['any', 'eth0', 'lo']).map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+
+              {toolsReport && toolsReport.containers.length > 0 && (
+                <select
+                  value={containerName}
+                  onChange={(e) => setContainerName(e.target.value)}
+                  disabled={isRunning}
+                  title={L('可选：进入容器网络命名空间抓包', 'Optional: capture inside container netns')}
+                  className="ops-input max-w-[180px] rounded-lg px-2.5 py-1.5 text-[13px]"
+                >
+                  <option value="">{L('宿主机网络', 'Host netns')}</option>
+                  {toolsReport.containers.map((c) => (
+                    <option key={c.id} value={c.name}>
+                      {c.runtime}: {c.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
           )}
 
           <input
             value={bpf}
             onChange={(e) => setBpf(e.target.value)}
-            disabled={isRunning}
-            placeholder={L('BPF 过滤表达式（如：tcp and port 443）', 'BPF capture filter (e.g. tcp and port 443)')}
+            disabled={viewMode === 'single' ? isRunning : anyMultiRunning}
+            placeholder={
+              viewMode === 'multi'
+                ? L('全局默认 BPF（各分屏可单独覆盖，如：port 5060）', 'Global default BPF (per-pane overrideable)')
+                : L('BPF 过滤表达式（如：tcp and port 443）', 'BPF capture filter (e.g. tcp and port 443)')
+            }
             className="ops-input min-w-[220px] flex-1 rounded-lg px-3 py-1.5 font-mono text-[13px]"
           />
 
@@ -486,7 +790,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
               min={5}
               max={600}
               value={maxDuration}
-              disabled={isRunning}
+              disabled={viewMode === 'single' ? isRunning : anyMultiRunning}
               onChange={(e) => setMaxDuration(Number(e.target.value) || 60)}
               className="ops-input w-16 rounded-lg px-2 py-1 text-center font-mono text-[13px]"
             />
@@ -496,7 +800,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
               min={50}
               max={20000}
               value={maxPackets}
-              disabled={isRunning}
+              disabled={viewMode === 'single' ? isRunning : anyMultiRunning}
               onChange={(e) => setMaxPackets(Number(e.target.value) || 2000)}
               className="ops-input w-20 rounded-lg px-2 py-1 text-center font-mono text-[13px]"
             />
@@ -506,14 +810,14 @@ export const CaptureWorkbench: React.FC<Props> = ({
             <input
               type="checkbox"
               checked={excludeSSH}
-              disabled={isRunning}
+              disabled={viewMode === 'single' ? isRunning : anyMultiRunning}
               onChange={(e) => setExcludeSSH(e.target.checked)}
               className="h-3.5 w-3.5 accent-[var(--accent)]"
             />
             {L('排除自身 SSH', 'Exclude own SSH')}
           </label>
 
-          {canEdit && (
+          {viewMode === 'single' && canEdit && (
             isRunning ? (
               <button
                 type="button"
@@ -537,7 +841,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
           )}
         </div>
 
-        {/* BPF quick templates + Wireshark import/export */}
+        {/* BPF quick templates + Wireshark import/export (or Multi Sync Filter) */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5">
           <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
             <span className="text-[var(--text-muted)]">{L('BPF 模板:', 'BPF presets:')}</span>
@@ -545,7 +849,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
               <button
                 key={p.labelEn}
                 type="button"
-                disabled={isRunning}
+                disabled={viewMode === 'single' ? isRunning : anyMultiRunning}
                 onClick={() => setBpf(p.bpf)}
                 className={`rounded-md px-2 py-0.5 font-mono transition-colors ${
                   bpf === p.bpf
@@ -558,7 +862,29 @@ export const CaptureWorkbench: React.FC<Props> = ({
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {viewMode === 'multi' ? (
+            <div className="flex flex-1 items-center justify-end gap-2">
+              <div className="relative flex w-full max-w-xs items-center">
+                <Filter className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--accent-text)]" />
+                <input
+                  value={syncFilter}
+                  onChange={(e) => setSyncFilter(e.target.value)}
+                  placeholder={L('同步过滤所有窗口 (sip / http / IP / 端口 / error)', 'Sync filter all panes (sip / IP / port / error)')}
+                  className="ops-input w-full rounded-lg py-1 pl-8 pr-7 font-mono text-[12px]"
+                />
+                {syncFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setSyncFilter('')}
+                    className="absolute right-2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
             <select
               value={activeId}
               onChange={(e) => {
@@ -633,11 +959,185 @@ export const CaptureWorkbench: React.FC<Props> = ({
               </>
             )}
           </div>
+          )}
         </div>
       </div>
 
-      {/* Display Filter & View Mode Bar */}
-      {activeRecord && (
+      {/* MULTI-PANE SPLIT CAPTURE WORKSPACE */}
+      {viewMode === 'multi' && (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+          {multiPanes.length === 0 ? (
+            <div className="ops-card flex flex-1 flex-col items-center justify-center gap-3 rounded-xl p-10 text-center">
+              <Columns className="h-10 w-10 text-[var(--accent-text)] opacity-80" />
+              <div className="text-[14.5px] font-semibold text-[var(--text-primary)]">
+                {L('多主机 / 多 Docker 容器分屏同步抓包', 'Multi-Host & Container Split-Pane Packet Capture')}
+              </div>
+              <p className="max-w-md text-[13px] text-[var(--text-muted)]">
+                {L(
+                  '同时勾选多台主机或多个容器（如 WVP + ZLMediaKit + Nginx），并行启动抓包、同步过滤对照报文，并支持点击任意数据包查看协议树与 Hex 字节。',
+                  'Pick multiple hosts and/or containers (e.g. WVP + ZLMediaKit + Nginx) to capture in parallel, compare traffic with sync filters, and inspect any packet.'
+                )}
+              </p>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(true)}
+                className="ops-btn-primary mt-1 flex items-center gap-1.5 rounded-lg px-4 py-2 text-[13px] font-medium"
+              >
+                <Plus className="h-4 w-4" />
+                {L('选择抓包主机与容器', 'Choose Hosts & Containers')}
+              </button>
+            </div>
+          ) : (
+            <div className={`grid min-h-0 flex-1 gap-2.5 overflow-hidden ${multiGridClass}`}>
+              {multiPanes
+                .filter((p) => !maximizedPaneId || p.spec.paneId === maximizedPaneId)
+                .map((p) => (
+                  <CapturePane
+                    key={p.spec.paneId}
+                    pane={p}
+                    canEdit={canEdit}
+                    globalBpf={bpf}
+                    globalDuration={maxDuration}
+                    globalMaxPackets={maxPackets}
+                    globalExcludeSsh={excludeSSH}
+                    syncFilter={syncFilter}
+                    isMaximized={maximizedPaneId === p.spec.paneId}
+                    selectedKey={
+                      multiInspectTarget ? `${multiInspectTarget.captureId}:${multiInspectTarget.pktNum}` : null
+                    }
+                    onToggleMaximize={() =>
+                      setMaximizedPaneId((cur) => (cur === p.spec.paneId ? null : p.spec.paneId))
+                    }
+                    onRemove={() => {
+                      if (p.record?.status === 'running') {
+                        void api.post(`/api/netdebug/captures/${p.record.id}/stop`, {}).catch(() => {});
+                      }
+                      if (maximizedPaneId === p.spec.paneId) setMaximizedPaneId(null);
+                      delete multiSnapshotsRef.current[p.spec.paneId];
+                      setMultiPanes((prev) => prev.filter((x) => x.spec.paneId !== p.spec.paneId));
+                    }}
+                    onUpdatePane={updateMultiPane}
+                    onUpdateSpec={updateMultiPaneSpec}
+                    onSelectPacket={(capId, pkt, label) => void handleSelectMultiPacket(capId, pkt, label)}
+                    onPacketsSnapshot={(pid, pkts) => {
+                      multiSnapshotsRef.current[pid] = pkts;
+                    }}
+                  />
+                ))}
+            </div>
+          )}
+
+          {/* Shared Bottom Packet Inspector Drawer for Multi-Pane Mode */}
+          {multiInspectTarget && (
+            <div className="ops-card flex h-64 shrink-0 flex-col overflow-hidden rounded-xl border border-[var(--accent-border)]">
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[12px]">
+                  <span className="font-semibold text-[var(--accent-text)]">{multiInspectTarget.label}</span>
+                  <span className="text-[var(--text-primary)]">Frame #{multiInspectTarget.pktNum}</span>
+                  {multiDetail && (
+                    <span className="text-[var(--text-muted)]">
+                      {multiDetail.protocol} · {multiDetail.srcIp}
+                      {multiDetail.srcPort ? `:${multiDetail.srcPort}` : ''} → {multiDetail.dstIp}
+                      {multiDetail.dstPort ? `:${multiDetail.dstPort}` : ''} ({multiDetail.originalLen} B)
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {multiDetail && multiDetail.streamId >= 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleFollowStream(multiDetail.streamId, multiInspectTarget.captureId)}
+                      className="rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)]"
+                    >
+                      Follow TCP Stream #{multiDetail.streamId}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMultiInspectTarget(null);
+                      setMultiDetail(null);
+                    }}
+                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {multiLoadingDetail ? (
+                <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-[var(--text-muted)]">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {L('正在解析协议层与原始字节...', 'Dissecting packet layers & raw hex...')}
+                </div>
+              ) : multiDetail ? (
+                <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-hidden lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+                  <div className="min-h-0 overflow-y-auto p-2.5 text-[12px]">
+                    {(multiDetail.layers || []).map((layer, li) => (
+                      <div key={li} className="mb-1.5 rounded border border-[var(--border-subtle)]/70">
+                        <button
+                          type="button"
+                          onClick={() => setMultiHighlightRange({ start: layer.offset, end: layer.offset + layer.length })}
+                          className="flex w-full items-center justify-between bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-left font-medium text-[var(--text-primary)]"
+                        >
+                          <span>{layer.name}</span>
+                          <span className="truncate pl-2 font-mono text-[11px] text-[var(--text-muted)]">{layer.summary}</span>
+                        </button>
+                        <div className="divide-y divide-[var(--border-subtle)]/40 px-2.5 py-1 font-mono text-[11px]">
+                          {(layer.fields || []).map((f, fi) => (
+                            <div
+                              key={fi}
+                              onClick={() => setMultiHighlightRange({ start: f.offset, end: f.offset + f.length })}
+                              className="flex cursor-pointer gap-2 py-0.5 hover:bg-[var(--accent-soft)]/50"
+                            >
+                              <span className="shrink-0 text-[var(--text-muted)]">{f.name}:</span>
+                              <span className="break-all text-[var(--text-primary)]">{f.value}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="min-h-0 overflow-auto bg-[var(--bg-code)] p-2.5 font-mono text-[11px]">
+                    {multiHexLines.map((ln) => (
+                      <div key={ln.offset} className="flex gap-3 leading-5">
+                        <span className="w-10 shrink-0 text-[var(--text-faint)]">
+                          {ln.offset.toString(16).padStart(4, '0')}
+                        </span>
+                        <span className="flex flex-1 flex-wrap gap-1">
+                          {ln.bytes.map((b, bi) => {
+                            const abs = ln.offset + bi;
+                            const hl =
+                              multiHighlightRange &&
+                              abs >= multiHighlightRange.start &&
+                              abs < multiHighlightRange.end;
+                            return (
+                              <span
+                                key={bi}
+                                className={
+                                  hl
+                                    ? 'rounded bg-[var(--accent)] px-0.5 text-white'
+                                    : 'text-[var(--text-secondary)]'
+                                }
+                              >
+                                {b}
+                              </span>
+                            );
+                          })}
+                        </span>
+                        <span className="w-36 shrink-0 text-[var(--text-muted)]">{ln.ascii}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SINGLE-PANE: Display Filter & View Mode Bar */}
+      {viewMode === 'single' && activeRecord && (
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex min-w-[260px] flex-1 items-center">
             <Filter className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -725,16 +1225,16 @@ export const CaptureWorkbench: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Main Analyzer Content */}
-      {!activeRecord ? (
+      {/* Main Analyzer Content (Single-Pane 1x1) */}
+      {viewMode === 'single' && (!activeRecord ? (
         <div className="ops-card flex flex-1 flex-col items-center justify-center rounded-xl p-10 text-center">
           <p className="text-[14px] font-medium text-[var(--text-primary)]">
             {L('尚未选择或启动抓包会话', 'No active packet capture selected')}
           </p>
           <p className="mt-1 max-w-md text-[13px] text-[var(--text-muted)]">
             {L(
-              `在上方点击「开始抓包」从 ${hostName || '目标主机'} 实时抓包（无 tcpdump 时自动启用 Python3 AF_PACKET 降级），或直接导入 Wireshark 的 .pcap / .pcapng 文件进行在线协议分析。`,
-              `Click Start Capture to sniff live traffic on ${hostName || 'the target host'} (auto-falls back to Python3 AF_PACKET when tcpdump is absent), or import a Wireshark .pcap/.pcapng file.`
+              `在上方点击「开始抓包」从 ${hostName || '目标主机'} 实时抓包（无 tcpdump 时自动启用内嵌纯 Go AF_PACKET 引擎），或切换「多主机/多容器分屏抓包」进行多节点联调，或直接导入 Wireshark .pcap / .pcapng 文件分析。`,
+              `Click Start Capture to sniff live traffic on ${hostName || 'the target host'} (auto-uses embedded pure-Go AF_PACKET when tcpdump is absent), switch to Multi-Host / Container Split mode, or import a Wireshark .pcap/.pcapng file.`
             )}
           </p>
         </div>
@@ -1067,7 +1567,15 @@ export const CaptureWorkbench: React.FC<Props> = ({
             </div>
           )}
         </div>
-      )}
+      ))}
+
+      {/* Multi-Host / Multi-Container Target Picker Modal */}
+      <MultiTargetPickerModal
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        existingPanes={multiPanes.map((p) => p.spec)}
+        onConfirm={handleConfirmMultiTargets}
+      />
 
       {/* Follow TCP Stream Modal */}
       {(streamData || loadingStream) && (
