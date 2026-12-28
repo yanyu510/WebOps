@@ -4,5 +4,6 @@ web/node_modules/
 web/dist/
 internal/embed/dist/*
 !internal/embed/dist/index.html
+internal/netdebug/helperbin/assets/*.gz
 .DS_Store
 *.log

@@ -793,21 +793,44 @@ export const Hosts: React.FC = () => {
                   />
                 </div>
               ) : (
-                <div>
-                  <label className="mb-1 block text-slate-300">{L('选择托管 SSH 密钥', 'Select Managed SSH Key')}</label>
-                  <select
-                    value={form.sshKeyId}
-                    onChange={(e) => setForm({ ...form, sshKeyId: e.target.value })}
-                    required
-                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white focus:border-cyan-500 focus:outline-none"
-                  >
-                    <option value="">{L('请选择密钥...', 'Select a key...')}</option>
-                    {sshKeys.map((k) => (
-                      <option key={k.id} value={k.id}>
-                        {k.name} ({k.keyType})
-                      </option>
-                    ))}
-                  </select>
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-slate-300">{L('选择托管 SSH 密钥', 'Select Managed SSH Key')}</label>
+                    <select
+                      value={form.sshKeyId}
+                      onChange={(e) => setForm({ ...form, sshKeyId: e.target.value })}
+                      required
+                      className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white focus:border-cyan-500 focus:outline-none"
+                    >
+                      <option value="">{L('请选择密钥...', 'Select a key...')}</option>
+                      {sshKeys.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.name} ({k.keyType})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {form.username.trim() !== 'root' && (
+                    <div>
+                      <label className="mb-1 block text-slate-300">
+                        {L('sudo 密码（可选）', 'sudo Password (optional)')}{' '}
+                        <span className="text-slate-500">
+                          (
+                          {editingHost?.hasPassword
+                            ? L('已配置，留空保持不变', 'configured, leave blank to keep')
+                            : L('非免密 sudo 抓包/运维提权使用', 'for password-protected sudo escalation')}
+                          )
+                        </span>
+                      </label>
+                      <input
+                        type="password"
+                        value={form.password}
+                        onChange={(e) => setForm({ ...form, password: e.target.value })}
+                        placeholder={L('若主机已配置 NOPASSWD sudo 可留空', 'Leave blank if NOPASSWD sudo is configured')}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-white focus:border-cyan-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -12,8 +12,12 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN rm -rf internal/embed/dist && mkdir -p internal/embed/dist
+RUN rm -rf internal/embed/dist && mkdir -p internal/embed/dist internal/netdebug/helperbin/assets
 COPY --from=web-builder /app/web/dist/ internal/embed/dist/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64 ./cmd/webops-nethelper \
+ && gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-amd64 \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64 ./cmd/webops-nethelper \
+ && gzip -9 -f internal/netdebug/helperbin/assets/webops-nethelper-linux-arm64
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /webops ./cmd/webops
 
 # Stage 3: Minimal Runtime Image

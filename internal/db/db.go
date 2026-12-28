@@ -364,6 +364,42 @@ CREATE TABLE IF NOT EXISTS mw_saved_queries (
 	FOREIGN KEY(connection_id) REFERENCES middleware_connections(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_mw_saved_conn ON mw_saved_queries(connection_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS netdebug_captures (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	host_id TEXT NOT NULL DEFAULT '',
+	host_name TEXT NOT NULL DEFAULT '',
+	source TEXT NOT NULL DEFAULT 'live',
+	iface TEXT NOT NULL DEFAULT 'any',
+	container_name TEXT NOT NULL DEFAULT '',
+	bpf TEXT NOT NULL DEFAULT '',
+	engine TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'running',
+	packet_count INTEGER NOT NULL DEFAULT 0,
+	byte_count INTEGER NOT NULL DEFAULT 0,
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	file_path TEXT NOT NULL DEFAULT '',
+	file_format TEXT NOT NULL DEFAULT 'pcap',
+	link_type INTEGER NOT NULL DEFAULT 1,
+	error TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	finished_at DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_nd_cap_created ON netdebug_captures(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS netdebug_saved_probes (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT 'http',
+	host_id TEXT NOT NULL DEFAULT '',
+	config_json TEXT NOT NULL DEFAULT '{}',
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nd_probes_kind ON netdebug_saved_probes(kind, updated_at DESC);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
