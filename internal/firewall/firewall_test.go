@@ -482,53 +482,232 @@ func TestParseActivePeersFormatsAndTop50(t *testing.T) {
 }
 
 func TestDriftHashIgnoresDynamicDockerAndK8sChurn(t *testing.T) {
-	base := `===IPTABLES===
+	base := `===FIREWALLD===
+public (default, active)
+  interfaces: eth0
+  ports: 22/tcp 443/tcp
+docker (active)
+  interfaces: docker0 br-1111aaaa2222
+  ports:
+===IPTABLES===
 *nat
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
 :DOCKER - [0:0]
+[0:0] -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+[0:0] -A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8080
+[0:0] -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+[0:0] -A POSTROUTING -s 172.17.0.2/32 -d 172.17.0.2/32 -p tcp --dport 80 -j MASQUERADE
+[0:0] -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE
 [0:0] -A DOCKER -p tcp --dport 8001 -j DNAT --to-destination 172.17.0.2:80
 COMMIT
 *filter
 :INPUT ACCEPT [10:500]
 :FORWARD DROP [0:0]
 :DOCKER - [0:0]
+:DOCKER-BRIDGE - [0:0]
+:DOCKER-CT - [0:0]
+:DOCKER-FORWARD - [0:0]
 :DOCKER-USER - [0:0]
 :KUBE-SERVICES - [0:0]
+[0:0] -A FORWARD -j DOCKER-USER
+[0:0] -A FORWARD -j DOCKER-FORWARD
+[0:0] -A FORWARD -o br-1111aaaa2222 -j DOCKER
+[0:0] -A FORWARD -i br-1111aaaa2222 ! -o br-1111aaaa2222 -j ACCEPT
 [1:60] -A DOCKER -d 172.17.0.2/32 -p tcp --dport 80 -j ACCEPT
+[1:60] -A DOCKER-BRIDGE -o br-1111aaaa2222 -j DOCKER
 [0:0] -A KUBE-SERVICES -d 10.96.0.1/32 -j ACCEPT
 [0:0] -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 8001 --ctstate NEW -j DROP
 [0:0] -A DOCKER-USER -j RETURN
 COMMIT
 `
-	// Container restarted with a new IP & a new K8s service appeared, but user DOCKER-USER rules are unchanged
-	churned := `===IPTABLES===
+	// Container restarted with new IP, compose created a new br-9999ffff8888 network & firewalld docker zone interface,
+	// Docker 28+ chains churned, and a new K8s service appeared — user rules (DOCKER-USER + manual nat) are UNCHANGED.
+	churned := `===FIREWALLD===
+public (default, active)
+  interfaces: eth0
+  ports: 22/tcp 443/tcp
+docker (active)
+  interfaces: docker0 br-1111aaaa2222 br-9999ffff8888
+  ports:
+===IPTABLES===
 *nat
+:PREROUTING ACCEPT [10:600]
+:POSTROUTING ACCEPT [20:1200]
 :DOCKER - [0:0]
+[9:999] -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+[5:300] -A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8080
+[8:480] -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+[2:120] -A POSTROUTING -s 172.22.0.0/16 ! -o br-9999ffff8888 -j MASQUERADE
+[1:60] -A POSTROUTING -s 172.17.0.9/32 -d 172.17.0.9/32 -p tcp --dport 80 -j MASQUERADE
+[3:180] -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE
 [9:999] -A DOCKER -p tcp --dport 8001 -j DNAT --to-destination 172.17.0.9:80
 COMMIT
 *filter
 :INPUT ACCEPT [999:88888]
 :FORWARD DROP [0:0]
 :DOCKER - [0:0]
+:DOCKER-BRIDGE - [0:0]
+:DOCKER-CT - [0:0]
+:DOCKER-FORWARD - [0:0]
 :DOCKER-USER - [0:0]
 :KUBE-SERVICES - [0:0]
+[0:0] -A FORWARD -j DOCKER-USER
+[0:0] -A FORWARD -j DOCKER-FORWARD
+[0:0] -A FORWARD -o br-9999ffff8888 -j DOCKER
+[0:0] -A FORWARD -i br-9999ffff8888 ! -o br-9999ffff8888 -j ACCEPT
 [50:3000] -A DOCKER -d 172.17.0.9/32 -p tcp --dport 80 -j ACCEPT
+[12:720] -A DOCKER-BRIDGE -o br-9999ffff8888 -j DOCKER
 [12:720] -A KUBE-SERVICES -d 10.96.0.99/32 -j ACCEPT
 [42:2520] -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 8001 --ctstate NEW -j DROP
 [0:0] -A DOCKER-USER -j RETURN
 COMMIT
 `
 	// User actually changed a DOCKER-USER rule
-	edited := strings.Replace(churned, "--ctorigdstport 8001", "--ctorigdstport 8002", 1)
+	editedDU := strings.Replace(churned, "--ctorigdstport 8001", "--ctorigdstport 8002", 1)
+	// User actually changed a manual non-Docker nat rule (REDIRECT 8080 -> 8443)
+	editedManualNAT := strings.Replace(churned, "--to-ports 8080", "--to-ports 8443", 1)
 
 	hBase := ComputeConfigHash(base)
 	hChurned := ComputeConfigHash(churned)
-	hEdited := ComputeConfigHash(edited)
+	hEditedDU := ComputeConfigHash(editedDU)
+	hEditedNAT := ComputeConfigHash(editedManualNAT)
 
 	if hBase != hChurned {
-		t.Fatalf("expected dynamic Docker/nat/K8s churn to keep same drift hash: %s != %s", hBase, hChurned)
+		t.Fatalf("expected dynamic Docker/bridge/firewalld-docker-iface/K8s churn to keep same drift hash:\nbase:\n%s\nchurned:\n%s",
+			NormalizeForDriftHash(base), NormalizeForDriftHash(churned))
 	}
-	if hBase == hEdited {
+	if hBase == hEditedDU {
 		t.Fatalf("expected real DOCKER-USER rule change to change drift hash, both=%s", hBase)
+	}
+	if hBase == hEditedNAT {
+		t.Fatalf("expected manual non-Docker nat rule change to change drift hash, both=%s", hBase)
+	}
+
+	// DiffFirewallSnapshots must also ignore dynamic Docker churn and surface only real policy diffs
+	diffChurn := DiffFirewallSnapshots("v1", base, "live", churned)
+	if !diffChurn.Identical || diffChurn.Added != 0 || diffChurn.Removed != 0 {
+		t.Fatalf("expected identical semantic diff across Docker churn, got %+v", diffChurn)
+	}
+	diffReal := DiffFirewallSnapshots("v1", base, "v2", editedDU)
+	if diffReal.Identical || diffReal.Added != 1 || diffReal.Removed != 1 {
+		t.Fatalf("expected exactly +1/-1 for DOCKER-USER change, got %+v", diffReal)
+	}
+}
+
+func TestSafeIPTablesUserRestoreLosslessAndDockerSafe(t *testing.T) {
+	// Target snapshot contains: INPUT (DROP policy + SSH allow + jump to custom MY_ALLOW),
+	// OUTPUT rule, custom MY_ALLOW chain, DOCKER-USER policy, manual nat REDIRECT & WireGuard MASQUERADE,
+	// manual FORWARD rule, PLUS legacy Docker chains that must NEVER be replayed.
+	snapRaw := `*nat
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:DOCKER - [0:0]
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8080
+-A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE
+-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+-A DOCKER -p tcp --dport 9000 -j DNAT --to-destination 172.17.0.2:9000
+COMMIT
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+:MY_ALLOW - [0:0]
+:DOCKER - [0:0]
+:DOCKER-USER - [0:0]
+-A INPUT -p tcp --dport 22 -j ACCEPT
+-A INPUT -j MY_ALLOW
+-A OUTPUT -p tcp --dport 25 -j DROP
+-A FORWARD -j DOCKER-USER
+-A FORWARD -o br-1111aaaa2222 -j DOCKER
+-A FORWARD -s 10.9.0.0/24 -j ACCEPT
+-A MY_ALLOW -s 10.0.0.0/8 -j ACCEPT
+-A DOCKER -d 172.17.0.2/32 -j ACCEPT
+-A DOCKER-USER -p tcp -m conntrack --ctorigdstport 9000 --ctstate NEW -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT
+`
+	// Live host has: newer Docker rules (172.17.0.9, br-9999ffff8888), a stale custom chain OLD_BAN,
+	// and a stale manual nat rule (--to-ports 8443 instead of 8080).
+	liveRaw := `*nat
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+:DOCKER - [0:0]
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8443
+-A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+-A DOCKER -p tcp --dport 9000 -j DNAT --to-destination 172.17.0.9:9000
+COMMIT
+*filter
+:INPUT ACCEPT [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+:OLD_BAN - [0:0]
+:DOCKER - [0:0]
+:DOCKER-BRIDGE - [0:0]
+:DOCKER-USER - [0:0]
+-A INPUT -p tcp --dport 22 -j ACCEPT
+-A FORWARD -j DOCKER-USER
+-A FORWARD -o br-9999ffff8888 -j DOCKER
+-A OLD_BAN -s 1.2.3.4/32 -j DROP
+-A DOCKER -d 172.17.0.9/32 -j ACCEPT
+-A DOCKER-USER -j RETURN
+COMMIT
+`
+	liveChains := ParseIPTablesSave(liveRaw)
+	if !HasManagedIPTablesChains(liveChains) {
+		t.Fatalf("expected HasManagedIPTablesChains to detect DOCKER/DOCKER-BRIDGE")
+	}
+
+	cmds := BuildSafeIPTablesUserRestore(snapRaw, liveChains, nil, true)
+	joined := strings.Join(cmds, "\n")
+
+	// 1. Must NEVER flush or touch DOCKER, DOCKER-BRIDGE, nat/PREROUTING, nat/POSTROUTING, or filter/FORWARD
+	for _, forbidden := range []string{
+		"-F DOCKER\n",
+		"-F DOCKER-BRIDGE",
+		"-F FORWARD",
+		"-F PREROUTING",
+		"-F POSTROUTING",
+		"172.17.0.2",
+		"br-1111aaaa2222",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("safe restore must NOT contain %q, got:\n%s", forbidden, joined)
+		}
+	}
+
+	// 2. Must restore custom chain MY_ALLOW, zero-drop INPUT policy order (ACCEPT -> flush -> rules -> DROP),
+	// OUTPUT rule, DOCKER-USER + FORWARD jump + RETURN, manual FORWARD rule, manual nat diff, and remove stale OLD_BAN.
+	for _, want := range []string{
+		"iptables -t filter -N MY_ALLOW",
+		"iptables -t filter -A MY_ALLOW -s 10.0.0.0/8 -j ACCEPT",
+		"iptables -t filter -P INPUT ACCEPT",
+		"iptables -t filter -F INPUT",
+		"iptables -t filter -A INPUT -p tcp --dport 22 -j ACCEPT",
+		"iptables -t filter -P INPUT DROP",
+		"iptables -t filter -A OUTPUT -p tcp --dport 25 -j DROP",
+		"iptables -t filter -I FORWARD 1 -j DOCKER-USER",
+		"iptables -t filter -A DOCKER-USER -p tcp -m conntrack --ctorigdstport 9000 --ctstate NEW -j DROP",
+		"iptables -t filter -A FORWARD -s 10.9.0.0/24 -j ACCEPT",
+		"iptables -t nat -D PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8443",
+		"iptables -t nat -A PREROUTING -i eth0 -p tcp --dport 80 -j REDIRECT --to-ports 8080",
+		"iptables -t nat -A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE",
+		"iptables -t filter -X OLD_BAN",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected restore command %q, got:\n%s", want, joined)
+		}
+	}
+
+	// Verify INPUT ACCEPT policy comes BEFORE INPUT flush, and INPUT DROP policy comes AFTER INPUT rules
+	idxAccept := strings.Index(joined, "iptables -t filter -P INPUT ACCEPT")
+	idxFlush := strings.Index(joined, "iptables -t filter -F INPUT")
+	idxSSH := strings.Index(joined, "iptables -t filter -A INPUT -p tcp --dport 22 -j ACCEPT")
+	idxDrop := strings.Index(joined, "iptables -t filter -P INPUT DROP")
+	if !(idxAccept < idxFlush && idxFlush < idxSSH && idxSSH < idxDrop) {
+		t.Fatalf("unsafe INPUT restore ordering (accept=%d flush=%d ssh=%d drop=%d):\n%s", idxAccept, idxFlush, idxSSH, idxDrop, joined)
 	}
 }
 
@@ -637,5 +816,196 @@ tcp4       0      0  192.168.110.247.54050  106.38.140.161.443     ESTABLISHED  
 	}
 	if len(peers) != 1 || peers[0].RemoteIP != "106.38.140.161" || peers[0].Count != 2 {
 		t.Fatalf("unexpected darwin active peers: %+v", peers)
+	}
+}
+
+func TestPersistenceDetectionAndNonIntrusiveGuards(t *testing.T) {
+	mgr := NewManager(nil, nil)
+	host := &model.Host{ID: "h-persist", Username: "root", Port: 22}
+
+	rawIPT := `*filter
+:INPUT ACCEPT [0:0]
+:FORWARD ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:DOCKER-USER - [0:0]
+-A INPUT -p tcp --dport 22 -j ACCEPT
+-A FORWARD -j DOCKER-USER
+-A DOCKER-USER -j RETURN
+COMMIT
+`
+	rawNFT := `table inet webops {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport 22 accept
+	}
+}
+table ip filter {
+	chain DOCKER {
+	}
+}
+`
+
+	// 1. System already has netfilter-persistent, nftables.service, and system DOCKER-USER persistence
+	secSystem := map[string]string{
+		"WEBOPS_FW_META": strings.Join([]string{
+			"FIREWALLD_ACTIVE=0",
+			"IPTABLES_AVAIL=1",
+			"NFT_AVAIL=1",
+			"NFT_ACTIVE=1",
+			"UFW_ACTIVE=0",
+			"DOCKER_RUNNING=1",
+			"IPT_PERSIST=1",
+			"IPT_PERSIST_MODE=netfilter-persistent",
+			"NFT_PERSIST=1",
+			"NFT_PERSIST_MODE=nftables.service",
+			"DOCKER_PERSIST=1",
+			"DOCKER_PERSIST_MODE=system",
+		}, "\n"),
+		"WEBOPS_IPTABLES_SAVE": rawIPT,
+		"WEBOPS_NFT_RULESET":   rawNFT,
+	}
+	stSys, err := mgr.buildFirewallState(host, secSystem, "zh-CN", false, true)
+	if err != nil {
+		t.Fatalf("buildFirewallState failed: %v", err)
+	}
+	if !stSys.IPTablesPersistEnabled || stSys.IPTablesPersistMode != "netfilter-persistent" {
+		t.Fatalf("expected netfilter-persistent, got enabled=%v mode=%q", stSys.IPTablesPersistEnabled, stSys.IPTablesPersistMode)
+	}
+	if !stSys.NFTablesPersistEnabled || stSys.NFTablesPersistMode != "nftables.service" {
+		t.Fatalf("expected nftables.service, got enabled=%v mode=%q", stSys.NFTablesPersistEnabled, stSys.NFTablesPersistMode)
+	}
+	if !stSys.DockerPersistUnit || stSys.DockerPersistMode != "system" {
+		t.Fatalf("expected system docker persist, got unit=%v mode=%q", stSys.DockerPersistUnit, stSys.DockerPersistMode)
+	}
+
+	// Non-intrusive guards must refuse to intervene when system persistence is already configured
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "iptables",
+		Action: "install_iptables_persist",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected install_iptables_persist to be refused when netfilter-persistent is enabled")
+	}
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "nftables",
+		Action: "persist_ruleset",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected persist_ruleset to be refused when nftables.service is already enabled")
+	}
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "docker_user",
+		Action: "install_docker_persist",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected install_docker_persist to be refused when dockerPersistMode is system")
+	}
+
+	// 2. Clean host with NO persistence configured: WebOps opt-in persistence should work safely
+	secNone := map[string]string{
+		"WEBOPS_FW_META": strings.Join([]string{
+			"FIREWALLD_ACTIVE=0",
+			"IPTABLES_AVAIL=1",
+			"NFT_AVAIL=1",
+			"NFT_ACTIVE=0",
+			"UFW_ACTIVE=0",
+			"DOCKER_RUNNING=1",
+			"IPT_PERSIST=0",
+			"IPT_PERSIST_MODE=none",
+			"NFT_PERSIST=0",
+			"NFT_PERSIST_MODE=none",
+			"DOCKER_PERSIST=0",
+			"DOCKER_PERSIST_MODE=none",
+		}, "\n"),
+		"WEBOPS_IPTABLES_SAVE": rawIPT,
+		"WEBOPS_NFT_RULESET":   rawNFT,
+	}
+	stNone, err := mgr.buildFirewallState(host, secNone, "zh-CN", false, true)
+	if err != nil {
+		t.Fatalf("buildFirewallState failed: %v", err)
+	}
+	if stNone.IPTablesPersistEnabled || stNone.IPTablesPersistMode != "none" {
+		t.Fatalf("expected iptables persist none, got enabled=%v mode=%q", stNone.IPTablesPersistEnabled, stNone.IPTablesPersistMode)
+	}
+	if stNone.NFTablesPersistEnabled || stNone.NFTablesPersistMode != "none" {
+		t.Fatalf("expected nftables persist none, got enabled=%v mode=%q", stNone.NFTablesPersistEnabled, stNone.NFTablesPersistMode)
+	}
+	if stNone.DockerPersistUnit || stNone.DockerPersistMode != "none" {
+		t.Fatalf("expected docker persist none, got unit=%v mode=%q", stNone.DockerPersistUnit, stNone.DockerPersistMode)
+	}
+
+	iptCmd, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "iptables",
+		Action: "install_iptables_persist",
+	}, stNone, 22, "zh-CN")
+	if err != nil {
+		t.Fatalf("expected install_iptables_persist to succeed when mode=none, got: %v", err)
+	}
+	if !strings.Contains(iptCmd, "webops-iptables-firewall.service") || !strings.Contains(iptCmd, "/etc/webops/iptables-user.sh") {
+		t.Fatalf("unexpected iptables persist script:\n%s", iptCmd)
+	}
+
+	// On Docker host, nftables persist_ruleset must export ONLY user table (no global flush ruleset)
+	nftCmd, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "nftables",
+		Action: "persist_ruleset",
+	}, stNone, 22, "zh-CN")
+	if err != nil {
+		t.Fatalf("expected persist_ruleset to succeed when mode=none, got: %v", err)
+	}
+	if strings.Contains(nftCmd, "flush ruleset") || !strings.Contains(nftCmd, "base64 -d > /etc/nftables.conf") {
+		t.Fatalf("expected Docker-safe user-table nftables persist script without global flush ruleset, got:\n%s", nftCmd)
+	}
+
+	// 3. Disable actions must refuse on system-managed persistence, and succeed cleanly on WebOps-managed persistence
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "iptables",
+		Action: "disable_iptables_persist",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected disable_iptables_persist to be refused when netfilter-persistent is active")
+	}
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "nftables",
+		Action: "disable_nft_persist",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected disable_nft_persist to be refused when nftables.service is system-managed")
+	}
+	if _, _, err := buildApplyCommand(ApplyRequest{
+		Plane:  "docker_user",
+		Action: "disable_docker_persist",
+	}, stSys, 22, "zh-CN"); err == nil {
+		t.Fatalf("expected disable_docker_persist to be refused when dockerPersistMode is system")
+	}
+
+	secWebOps := map[string]string{
+		"WEBOPS_FW_META": strings.Join([]string{
+			"FIREWALLD_ACTIVE=0",
+			"IPTABLES_AVAIL=1",
+			"NFT_AVAIL=1",
+			"NFT_ACTIVE=1",
+			"UFW_ACTIVE=0",
+			"DOCKER_RUNNING=1",
+			"IPT_PERSIST=1",
+			"IPT_PERSIST_MODE=webops",
+			"NFT_PERSIST=1",
+			"NFT_PERSIST_MODE=webops",
+			"DOCKER_PERSIST=1",
+			"DOCKER_PERSIST_MODE=webops",
+		}, "\n"),
+		"WEBOPS_IPTABLES_SAVE": rawIPT,
+		"WEBOPS_NFT_RULESET":   rawNFT,
+	}
+	stWebOps, err := mgr.buildFirewallState(host, secWebOps, "zh-CN", false, true)
+	if err != nil {
+		t.Fatalf("buildFirewallState webops failed: %v", err)
+	}
+	disIPT, _, err := buildApplyCommand(ApplyRequest{Plane: "iptables", Action: "disable_iptables_persist"}, stWebOps, 22, "zh-CN")
+	if err != nil || !strings.Contains(disIPT, "systemctl disable --now webops-iptables-firewall.service") || !strings.Contains(disIPT, "/etc/webops/iptables-user.sh") {
+		t.Fatalf("unexpected disable_iptables_persist result: err=%v cmd=%s", err, disIPT)
+	}
+	disDocker, _, err := buildApplyCommand(ApplyRequest{Plane: "docker_user", Action: "disable_docker_persist"}, stWebOps, 22, "zh-CN")
+	if err != nil || !strings.Contains(disDocker, "systemctl disable --now webops-docker-firewall.service") || !strings.Contains(disDocker, "/usr/local/sbin/webops-restore-docker-user.sh") {
+		t.Fatalf("unexpected disable_docker_persist result: err=%v cmd=%s", err, disDocker)
+	}
+	disNFT, _, err := buildApplyCommand(ApplyRequest{Plane: "nftables", Action: "disable_nft_persist"}, stWebOps, 22, "zh-CN")
+	if err != nil || !strings.Contains(disNFT, "systemctl disable nftables") || !strings.Contains(disNFT, "webops-managed-nftables-persist") {
+		t.Fatalf("unexpected disable_nft_persist result: err=%v cmd=%s", err, disNFT)
 	}
 }

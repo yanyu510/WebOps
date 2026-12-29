@@ -11,6 +11,8 @@ import {
   Grid2x2,
   Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
   Play,
   Plus,
   RefreshCw,
@@ -151,6 +153,100 @@ export const CaptureWorkbench: React.FC<Props> = ({
   const [multiLoadingDetail, setMultiLoadingDetail] = useState(false);
   const [multiHighlightRange, setMultiHighlightRange] = useState<{ start: number; end: number } | null>(null);
   const multiSnapshotsRef = useRef<Record<string, DecodedPacket[]>>({});
+
+  // Resizable & maximizable bottom inspector (Protocol Tree + Hex View) for both single & multi pane modes
+  const [inspectorHeight, setInspectorHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('webops_capture_inspector_h'));
+      if (Number.isFinite(saved) && saved >= 140 && saved <= 900) return saved;
+    } catch {
+      // ignore
+    }
+    return 280;
+  });
+  const [inspectorMaximized, setInspectorMaximized] = useState(false);
+  const singleSplitContainerRef = useRef<HTMLDivElement | null>(null);
+  const singleInspectorRef = useRef<HTMLDivElement | null>(null);
+  const multiSplitContainerRef = useRef<HTMLDivElement | null>(null);
+  const multiInspectorRef = useRef<HTMLDivElement | null>(null);
+
+  const startResizeInspector = useCallback(
+    (
+      e: React.MouseEvent<HTMLDivElement>,
+      containerEl: HTMLDivElement | null,
+      inspectorEl: HTMLDivElement | null
+    ) => {
+      e.preventDefault();
+      if (inspectorMaximized) setInspectorMaximized(false);
+      const startY = e.clientY;
+      const startH = inspectorEl?.getBoundingClientRect().height || inspectorHeight;
+      const containerH = containerEl?.getBoundingClientRect().height || window.innerHeight * 0.75;
+      const minH = 140;
+      const maxH = Math.max(240, Math.floor(containerH - 120));
+      let latestH = Math.round(startH);
+      let rafId = 0;
+
+      const gripBar = e.currentTarget.firstElementChild as HTMLElement | null;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      const prevPointerEvents = containerEl?.style.pointerEvents ?? '';
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+      if (containerEl) containerEl.style.pointerEvents = 'none';
+      if (gripBar) gripBar.style.backgroundColor = 'var(--accent)';
+
+      const applyHeight = () => {
+        rafId = 0;
+        if (inspectorEl) {
+          inspectorEl.style.height = `${latestH}px`;
+        }
+      };
+
+      const onMove = (ev: MouseEvent) => {
+        const delta = startY - ev.clientY; // drag up => taller bottom panel
+        latestH = Math.min(maxH, Math.max(minH, Math.round(startH + delta)));
+        if (!rafId) {
+          rafId = window.requestAnimationFrame(applyHeight);
+        }
+      };
+
+      const onUp = () => {
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (inspectorEl) inspectorEl.style.height = `${latestH}px`;
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        if (containerEl) containerEl.style.pointerEvents = prevPointerEvents;
+        if (gripBar) gripBar.style.backgroundColor = '';
+        setInspectorHeight(latestH);
+        try {
+          localStorage.setItem('webops_capture_inspector_h', String(latestH));
+        } catch {
+          // ignore
+        }
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+      };
+
+      window.addEventListener('mousemove', onMove, { passive: true });
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+    },
+    [inspectorHeight, inspectorMaximized]
+  );
+
+  const resetInspectorHeight = useCallback(() => {
+    setInspectorMaximized(false);
+    setInspectorHeight(280);
+    try {
+      localStorage.setItem('webops_capture_inspector_h', '280');
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     if (prefillBPF) {
@@ -965,7 +1061,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
 
       {/* MULTI-PANE SPLIT CAPTURE WORKSPACE */}
       {viewMode === 'multi' && (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden">
+        <div ref={multiSplitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {multiPanes.length === 0 ? (
             <div className="ops-card flex flex-1 flex-col items-center justify-center gap-3 rounded-xl p-10 text-center">
               <Columns className="h-10 w-10 text-[var(--accent-text)] opacity-80" />
@@ -988,7 +1084,11 @@ export const CaptureWorkbench: React.FC<Props> = ({
               </button>
             </div>
           ) : (
-            <div className={`grid min-h-0 flex-1 gap-2.5 overflow-hidden ${multiGridClass}`}>
+            <div
+              className={`grid min-h-[120px] flex-1 gap-2.5 overflow-hidden ${multiGridClass} ${
+                multiInspectTarget && inspectorMaximized ? 'hidden' : ''
+              }`}
+            >
               {multiPanes
                 .filter((p) => !maximizedPaneId || p.spec.paneId === maximizedPaneId)
                 .map((p) => (
@@ -1027,9 +1127,31 @@ export const CaptureWorkbench: React.FC<Props> = ({
             </div>
           )}
 
+          {/* Drag Splitter for Multi-Pane Inspector */}
+          {multiInspectTarget && !inspectorMaximized && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              onMouseDown={(e) =>
+                startResizeInspector(e, multiSplitContainerRef.current, multiInspectorRef.current)
+              }
+              onDoubleClick={resetInspectorHeight}
+              title={L('上下拖动调整解析面板高度（双击恢复默认）', 'Drag up/down to resize inspector height (double-click to reset)')}
+              className="group flex h-3 shrink-0 cursor-row-resize select-none items-center justify-center"
+            >
+              <div className="h-1 w-14 rounded-full bg-[var(--border-strong)] transition-colors group-hover:bg-[var(--accent)]" />
+            </div>
+          )}
+
           {/* Shared Bottom Packet Inspector Drawer for Multi-Pane Mode */}
           {multiInspectTarget && (
-            <div className="ops-card flex h-64 shrink-0 flex-col overflow-hidden rounded-xl border border-[var(--accent-border)]">
+            <div
+              ref={multiInspectorRef}
+              style={inspectorMaximized ? undefined : { height: inspectorHeight, contain: 'layout style' }}
+              className={`ops-card flex flex-col overflow-hidden rounded-xl border border-[var(--accent-border)] ${
+                inspectorMaximized ? 'min-h-0 flex-1' : 'shrink-0'
+              }`}
+            >
               <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-3.5 py-2">
                 <div className="flex flex-wrap items-center gap-2 font-mono text-[12px]">
                   <span className="font-semibold text-[var(--accent-text)]">{multiInspectTarget.label}</span>
@@ -1042,7 +1164,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
                   {multiDetail && multiDetail.streamId >= 0 && (
                     <button
                       type="button"
@@ -1054,11 +1176,21 @@ export const CaptureWorkbench: React.FC<Props> = ({
                   )}
                   <button
                     type="button"
+                    onClick={() => setInspectorMaximized((v) => !v)}
+                    title={inspectorMaximized ? L('还原分屏', 'Restore split view') : L('放大解析面板', 'Maximize inspector')}
+                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                  >
+                    {inspectorMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setMultiInspectTarget(null);
                       setMultiDetail(null);
+                      setInspectorMaximized(false);
                     }}
-                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)]"
+                    title={L('关闭解析面板', 'Close inspector')}
+                    className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1343,9 +1475,13 @@ export const CaptureWorkbench: React.FC<Props> = ({
         </div>
       ) : (
         /* Classic Wireshark 3-Pane Split */
-        <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <div ref={singleSplitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Pane 1: Packet List */}
-          <div className="ops-card flex min-h-[240px] flex-1 flex-col overflow-hidden rounded-xl">
+          <div
+            className={`ops-card flex min-h-[120px] flex-1 flex-col overflow-hidden rounded-xl ${
+              selectedNum !== null && inspectorMaximized ? 'hidden' : ''
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
               <div className="flex items-center gap-2 font-mono">
                 <span className="font-semibold text-[var(--text-primary)]">{activeRecord.name}</span>
@@ -1446,12 +1582,34 @@ export const CaptureWorkbench: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Drag Splitter between Packet List and Protocol Tree / Hex View */}
+          {selectedNum !== null && !inspectorMaximized && (
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              onMouseDown={(e) =>
+                startResizeInspector(e, singleSplitContainerRef.current, singleInspectorRef.current)
+              }
+              onDoubleClick={resetInspectorHeight}
+              title={L('上下拖动调整协议解析与十六进制面板高度（双击恢复默认）', 'Drag up/down to resize Protocol Tree & Hex panel (double-click to reset)')}
+              className="group flex h-3 shrink-0 cursor-row-resize select-none items-center justify-center"
+            >
+              <div className="h-1 w-14 rounded-full bg-[var(--border-strong)] transition-colors group-hover:bg-[var(--accent)]" />
+            </div>
+          )}
+
           {/* Pane 2 & 3: Protocol Details Tree + Hex/ASCII Dump */}
           {selectedNum !== null && (
-            <div className="grid h-[270px] shrink-0 grid-cols-1 gap-3 lg:grid-cols-12">
+            <div
+              ref={singleInspectorRef}
+              style={inspectorMaximized ? undefined : { height: inspectorHeight, contain: 'layout style' }}
+              className={`grid grid-cols-1 gap-3 lg:grid-cols-12 ${
+                inspectorMaximized ? 'min-h-0 flex-1' : 'shrink-0'
+              }`}
+            >
               {/* Protocol Tree */}
-              <div className="ops-card flex flex-col overflow-hidden rounded-xl lg:col-span-6">
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
+              <div className="ops-card flex min-h-0 flex-col overflow-hidden rounded-xl lg:col-span-6">
+                <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
                   <span className="font-semibold text-[var(--text-primary)]">
                     {L(`协议解析树 — Frame #${selectedNum}`, `Protocol Tree — Frame #${selectedNum}`)}
                   </span>
@@ -1518,16 +1676,39 @@ export const CaptureWorkbench: React.FC<Props> = ({
               </div>
 
               {/* Hex + ASCII Inspector */}
-              <div className="ops-card flex flex-col overflow-hidden rounded-xl lg:col-span-6">
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
+              <div className="ops-card flex min-h-0 flex-col overflow-hidden rounded-xl lg:col-span-6">
+                <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px]">
                   <span className="font-semibold text-[var(--text-primary)]">
                     {L('十六进制 / ASCII 视图', 'Hex & ASCII Dump')}
                   </span>
-                  {highlightRange && (
-                    <span className="font-mono text-[11.5px] text-[var(--accent-text)]">
-                      bytes [{highlightRange.start}..{highlightRange.end}) ({highlightRange.end - highlightRange.start} B)
-                    </span>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {highlightRange && (
+                      <span className="font-mono text-[11.5px] text-[var(--accent-text)]">
+                        bytes [{highlightRange.start}..{highlightRange.end}) ({highlightRange.end - highlightRange.start} B)
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setInspectorMaximized((v) => !v)}
+                      title={inspectorMaximized ? L('还原分屏', 'Restore split view') : L('放大解析与十六进制面板', 'Maximize inspector panel')}
+                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                    >
+                      {inspectorMaximized ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedNum(null);
+                        setDetail(null);
+                        setHighlightRange(null);
+                        setInspectorMaximized(false);
+                      }}
+                      title={L('关闭解析面板', 'Close inspector panel')}
+                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-2.5 font-mono text-[11.5px] leading-5">
                   {hexLines.length > 0 ? (

@@ -101,6 +101,7 @@ type Server struct {
 	mwMgr        *middleware.Manager
 	netDebug     *netdebug.Manager
 	monitor      *monitor.Scheduler
+	perfDiag     *monitor.PerfDiagnostics
 	aiEngine     *ai.Engine
 	taskHub      *sshmgr.TaskHub
 	transferHub  *sshmgr.TransferHub
@@ -130,6 +131,7 @@ func NewServer(
 		mwMgr:        middleware.NewManager(store, vault, sshMgr),
 		netDebug:     netdebug.NewManager(store, sshMgr, cfg.DataDir),
 		monitor:      mon,
+		perfDiag:     monitor.NewPerfDiagnostics(sshMgr),
 		aiEngine:     ai.NewEngine(store, cfg.DataDir),
 		taskHub:      sshmgr.NewTaskHub(),
 		transferHub:  sshmgr.NewTransferHub(),
@@ -416,11 +418,16 @@ func (s *Server) Router() *gin.Engine {
 			op.DELETE("/transfers/:id", s.handleDeleteTransfer)
 			op.POST("/transfers/:id/retry", s.handleRetryTransfer)
 
-			// Monitoring
+			// Monitoring & Online High-CPU / Memory Leak Diagnostics
 			authed.GET("/monitor/overview", s.handleMonitorOverview)
 			authed.GET("/monitor/hosts/:id/history", s.handleHostMetricHistory)
+			authed.GET("/monitor/hosts/:id/perf-overview", s.handleHostPerfOverview)
+			authed.GET("/monitor/hosts/:id/processes/:pid/detail", s.handleProcessPerfDetail)
 			authed.GET("/ws/monitor", s.handleMonitorWS)
 			op.POST("/monitor/refresh", s.handleMonitorRefresh)
+			op.POST("/monitor/hosts/:id/processes/:pid/profile", s.handleProcessProfile)
+			op.POST("/monitor/hosts/:id/processes/:pid/action", s.handleProcessAction)
+			op.POST("/monitor/hosts/:id/perf-ai-diagnose", s.handlePerfAIDiagnose)
 
 			// Playbooks & Batch Tasks
 			authed.GET("/playbooks", s.handleListPlaybooks)

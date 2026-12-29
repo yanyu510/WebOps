@@ -331,11 +331,6 @@ export const DockerConntrackPanel: React.FC<Props> = ({
     }
   };
 
-  const tableUsagePct = useMemo(() => {
-    if (!data?.summary.tableMax) return 0;
-    return Math.min(100, (data.summary.totalTableCount / data.summary.tableMax) * 100);
-  }, [data]);
-
   const zombieReasonLabel = (reason: string) => {
     switch (reason) {
       case 'dead_container_ip':
@@ -444,135 +439,17 @@ export const DockerConntrackPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* KPI Metrics Row */}
-      {data && data.source !== 'unsupported' && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div
-            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-            className="rounded-xl border p-3.5"
-          >
-            <div style={{ color: 'var(--text-muted)' }} className="text-[11.5px]">
-              {L('内核 Conntrack 表容量', 'Kernel Conntrack Capacity')}
-            </div>
-            <div className="mt-1 flex items-baseline justify-between gap-2 font-mono">
-              <span style={{ color: 'var(--text-primary)' }} className="text-[18px] font-semibold tabular-nums">
-                {data.summary.totalTableCount.toLocaleString()}
-              </span>
-              <span style={{ color: 'var(--text-muted)' }} className="text-[11.5px] tabular-nums">
-                / {data.summary.tableMax ? data.summary.tableMax.toLocaleString() : '∞'}
-              </span>
-            </div>
-            {data.summary.tableMax > 0 && (
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                <div
-                  className={`h-full rounded-full ${
-                    tableUsagePct >= 85
-                      ? 'bg-rose-500'
-                      : tableUsagePct >= 70
-                      ? 'bg-amber-500'
-                      : 'bg-sky-500'
-                  }`}
-                  style={{ width: `${Math.max(2, tableUsagePct)}%` }}
-                />
-              </div>
-            )}
-          </div>
-
-          <div
-            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-            className="rounded-xl border p-3.5"
-          >
-            <div style={{ color: 'var(--text-muted)' }} className="text-[11.5px]">
-              {L('Docker 链路 / NAT 映射', 'Docker Flows / NAT')}
-            </div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono">
-              <span className="text-[18px] font-semibold tabular-nums text-sky-400">
-                {data.summary.dockerCount.toLocaleString()}
-              </span>
-              <span style={{ color: 'var(--text-muted)' }} className="text-[12px] tabular-nums">
-                · NAT {data.summary.natCount.toLocaleString()}
-              </span>
-            </div>
-            <div style={{ color: 'var(--text-muted)' }} className="mt-1 text-[11px]">
-              {L(
-                `${data.networks.length} 个 Docker 子网 · ${data.containers.length} 个运行容器`,
-                `${data.networks.length} Docker subnets · ${data.containers.length} containers`
-              )}
-            </div>
-          </div>
-
-          <div
-            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-            className="rounded-xl border p-3.5"
-          >
-            <div style={{ color: 'var(--text-muted)' }} className="text-[11.5px]">
-              {L('僵尸 / 异常链路', 'Zombie / Stale Flows')}
-            </div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono">
-              <span
-                className={`text-[18px] font-semibold tabular-nums ${
-                  data.summary.zombieCount > 0 ? 'text-rose-400' : 'text-emerald-400'
-                }`}
-              >
-                {data.summary.zombieCount.toLocaleString()}
-              </span>
-              {data.summary.deadIpCount > 0 && (
-                <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-rose-400">
-                  {L(`失联IP ${data.summary.deadIpCount}`, `Dead IP ${data.summary.deadIpCount}`)}
-                </span>
-              )}
-            </div>
-            <div style={{ color: 'var(--text-muted)' }} className="mt-1 text-[11px]">
-              {L(
-                `UNREPLIED ${data.summary.unrepliedCount} · TCP 残留 ${data.summary.staleTcpCount}`,
-                `UNREPLIED ${data.summary.unrepliedCount} · Stale TCP ${data.summary.staleTcpCount}`
-              )}
-            </div>
-          </div>
-
-          <div
-            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-            className="rounded-xl border p-3.5"
-          >
-            <div style={{ color: 'var(--text-muted)' }} className="text-[11.5px]">
-              {L('采集来源与操作能力', 'Data Source & Capability')}
-            </div>
-            <div className="mt-1 flex items-center gap-2 font-mono text-[13px] font-semibold">
-              <span style={{ color: 'var(--text-primary)' }}>
-                {data.source === 'netlink_helper'
-                  ? L('ctnetlink (内置零依赖)', 'ctnetlink (Built-in)')
-                  : data.source}
-              </span>
-              <span
-                className={`rounded px-1.5 py-0.5 font-sans text-[10.5px] font-medium ${
-                  data.toolAvailable
-                    ? 'bg-emerald-500/15 text-emerald-400'
-                    : 'bg-amber-500/15 text-amber-400'
-                }`}
-              >
-                {data.toolAvailable ? L('支持删改', 'Read/Write') : L('只读', 'Read-Only')}
-              </span>
-            </div>
-            <div style={{ color: 'var(--text-muted)' }} className="mt-1 text-[11px]">
-              {data.summary.truncated
-                ? L('表记录超过 6000 条，已截断展示前 6000 条', 'Truncated to first 6,000 entries')
-                : L(`当前显示 ${filteredEntries.length} / ${data.summary.returnedCount} 条`, `Showing ${filteredEntries.length} / ${data.summary.returnedCount}`)}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Docker Subnets & Container Quick-Filter Strip */}
-      {data && (data.networks.length > 0 || data.containers.length > 0) && (
+      {/* Docker Subnets (fixed-height scrollable) */}
+      {data && data.networks.length > 0 && (
         <div
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
-          className="space-y-2 rounded-xl border px-4 py-3"
+          className="rounded-xl border px-4 py-2.5"
         >
-          {data.networks.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-              <span style={{ color: 'var(--text-muted)' }} className="mr-1 font-medium">
-                {L('Docker 子网:', 'Docker Subnets:')}
-              </span>
+          <div style={{ color: 'var(--text-muted)' }} className="mb-1.5 text-[11.5px] font-medium">
+            {L(`Docker 子网 (${data.networks.length})`, `Docker Subnets (${data.networks.length})`)}
+          </div>
+          <div className="h-[72px] overflow-y-auto pr-1">
+            <div className="flex flex-wrap items-start gap-1.5 text-[11.5px]">
               {data.networks.map((n, idx) => (
                 <span
                   key={`${n.name}-${n.subnet}-${idx}`}
@@ -588,35 +465,7 @@ export const DockerConntrackPanel: React.FC<Props> = ({
                 </span>
               ))}
             </div>
-          )}
-
-          {data.containers.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-              <span style={{ color: 'var(--text-muted)' }} className="mr-1 font-medium">
-                {L('按容器速筛:', 'Quick Filter Container:')}
-              </span>
-              {data.containers.slice(0, 16).map((c) => {
-                const active = keyword.trim().toLowerCase() === c.name.toLowerCase();
-                return (
-                  <button
-                    key={`${c.id}-${c.name}`}
-                    type="button"
-                    onClick={() => setKeyword(active ? '' : c.name)}
-                    title={`${c.name} (${c.ips.join(', ')})`}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
-                      active
-                        ? 'border-sky-500/60 bg-sky-500/15 text-sky-400'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] text-[var(--text-secondary)] hover:border-sky-500/40'
-                    }`}
-                  >
-                    <Container className="h-3 w-3 text-sky-400" />
-                    <span className="max-w-[120px] truncate">{c.name}</span>
-                    {c.ips[0] && <span className="font-mono text-[10px] opacity-70">{c.ips[0]}</span>}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          </div>
         </div>
       )}
 

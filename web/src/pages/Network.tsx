@@ -2000,51 +2000,115 @@ export const NetworkPage: React.FC = () => {
                             )}
                           </div>
 
-                          {canEdit && (
-                            <div className="flex flex-wrap items-center gap-2">
-                              {!hasEditableNftTable && (
-                                <button
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void applyFirewall(
-                                      { plane: 'nftables', action: 'init_table' },
-                                      L('已初始化 inet/webops 托管表（默认放行 + SSH 保护）', 'Initialized inet/webops table with SSH protection'),
-                                      false
-                                    )
-                                  }
-                                  className="flex items-center gap-1 rounded-lg border border-teal-500/40 bg-teal-500/15 px-2.5 py-1.5 text-xs font-medium text-teal-200 hover:bg-teal-500/25 disabled:opacity-50"
-                                >
-                                  <Plus className="h-3.5 w-3.5" />
-                                  {L('初始化 inet/webops 表', 'Init inet/webops Table')}
-                                </button>
-                              )}
-                              {nftTables.length > 0 && (
-                                <button
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void applyFirewall(
-                                      { plane: 'nftables', action: 'persist_ruleset' },
-                                      L('已持久化至 /etc/nftables.conf', 'Persisted to /etc/nftables.conf'),
-                                      false
-                                    )
-                                  }
-                                  className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
-                                >
-                                  <Save className="h-3.5 w-3.5" />
-                                  {L('持久化到 /etc/nftables.conf', 'Persist /etc/nftables.conf')}
-                                </button>
-                              )}
-                              {currentNftTable && !currentNftTable.managedBy && currentNftChain && (
-                                <button
-                                  onClick={() => setShowAddNft((v) => !v)}
-                                  className="flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
-                                >
-                                  <Plus className="h-3.5 w-3.5" />
-                                  {L('新增规则', 'Add Rule')}
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            {fw.nftablesPersistEnabled && fw.nftablesPersistMode !== 'webops' ? (
+                              <span
+                                title={L(
+                                  '检测到宿主机已启用系统持久化配置，WebOps 不做额外介入以避免覆盖已有配置',
+                                  'Host already has native persistence enabled; WebOps will not overwrite existing config'
+                                )}
+                                className="flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-300"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                {L(
+                                  `系统已持久化 (${fw.nftablesPersistMode || 'nftables.service'})`,
+                                  `System Persisted (${fw.nftablesPersistMode || 'nftables.service'})`
+                                )}
+                              </span>
+                            ) : (
+                              canEdit &&
+                              (fw.nftablesPersistMode === 'webops' || nftTables.length > 0) && (() => {
+                                const nftPersistOn = fw.nftablesPersistMode === 'webops';
+                                return (
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={nftPersistOn}
+                                    disabled={busy}
+                                    title={
+                                      nftPersistOn
+                                        ? L(
+                                            '开机持久化已开启（变更规则时自动同步 /etc/nftables.conf），点击关闭（不影响当前生效规则）',
+                                            'Boot persistence ON (auto-syncs /etc/nftables.conf on rule changes). Click to disable without affecting active rules.'
+                                          )
+                                        : L(
+                                            '开启 nftables 开机持久化并写入 /etc/nftables.conf',
+                                            'Enable nftables boot persistence (/etc/nftables.conf)'
+                                          )
+                                    }
+                                    onClick={async () => {
+                                      if (!nftPersistOn) {
+                                        await applyFirewall(
+                                          { plane: 'nftables', action: 'persist_ruleset' },
+                                          L('已开启 nftables 开机持久化 (/etc/nftables.conf)', 'Enabled nftables boot persistence (/etc/nftables.conf)'),
+                                          false
+                                        );
+                                        return;
+                                      }
+                                      const ok = await confirmDialog({
+                                        title: L('关闭 nftables 开机持久化？', 'Disable nftables Boot Persistence?'),
+                                        message: L(
+                                          '将禁用 nftables.service 开机自启并移除 WebOps 写入的 /etc/nftables.conf（若有备份则自动还原）。当前正在生效的内核规则不受影响。',
+                                          'This disables nftables.service on boot and removes the WebOps-managed /etc/nftables.conf (restoring any prior backup). Currently active kernel rules will NOT be affected.'
+                                        ),
+                                        confirmText: L('关闭持久化', 'Disable'),
+                                        danger: true,
+                                      });
+                                      if (!ok) return;
+                                      await applyFirewall(
+                                        { plane: 'nftables', action: 'disable_nft_persist' },
+                                        L('已关闭 nftables 开机持久化', 'Disabled nftables boot persistence'),
+                                        false
+                                      );
+                                    }}
+                                    className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                                      nftPersistOn
+                                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                        : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-600 hover:text-white'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                        nftPersistOn ? 'bg-emerald-500' : 'bg-slate-600'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                                          nftPersistOn ? 'translate-x-3.5' : 'translate-x-0.5'
+                                        }`}
+                                      />
+                                    </span>
+                                    <span>{L('开机持久化', 'Boot Persistence')}</span>
+                                  </button>
+                                );
+                              })()
+                            )}
+                            {canEdit && !hasEditableNftTable && (
+                              <button
+                                disabled={busy}
+                                onClick={() =>
+                                  void applyFirewall(
+                                    { plane: 'nftables', action: 'init_table' },
+                                    L('已初始化 inet/webops 托管表（默认放行 + SSH 保护）', 'Initialized inet/webops table with SSH protection'),
+                                    false
+                                  )
+                                }
+                                className="flex items-center gap-1 rounded-lg border border-teal-500/40 bg-teal-500/15 px-2.5 py-1.5 text-xs font-medium text-teal-200 hover:bg-teal-500/25 disabled:opacity-50"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                {L('初始化 inet/webops 表', 'Init inet/webops Table')}
+                              </button>
+                            )}
+                            {canEdit && currentNftTable && !currentNftTable.managedBy && currentNftChain && (
+                              <button
+                                onClick={() => setShowAddNft((v) => !v)}
+                                className="flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                {L('新增规则', 'Add Rule')}
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {/* Add nftables Rule Form */}
@@ -2358,30 +2422,111 @@ export const NetworkPage: React.FC = () => {
                         </div>
                       </div>
 
-                      {canEdit && currentChain && !isCurrentChainManaged && (
-                        <div className="flex items-center gap-2">
-                          <button
-                            disabled={busy}
-                            onClick={() =>
-                              void applyFirewall(
-                                { plane: 'iptables', action: 'zero_counters', table: currentChain.table, chain: currentChain.name },
-                                L('计数器已清零', 'Counters reset'),
-                                false
-                              )
-                            }
-                            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40"
+                      <div className="flex flex-wrap items-center gap-2">
+                        {fw.iptablesPersistEnabled && fw.iptablesPersistMode !== 'webops' ? (
+                          <span
+                            title={L(
+                              '检测到宿主机已启用系统持久化配置，WebOps 不做额外介入以避免冲突或覆盖已有配置',
+                              'Host already has system firewall persistence enabled; WebOps will not intervene or overwrite existing config'
+                            )}
+                            className="flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-300"
                           >
-                            {L('清零计数', 'Zero Counters')}
-                          </button>
-                          <button
-                            onClick={() => setShowAddIpt((v) => !v)}
-                            className="flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                            {L('新增规则', 'Add Rule')}
-                          </button>
-                        </div>
-                      )}
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {L(`系统已持久化 (${fw.iptablesPersistMode})`, `System Persisted (${fw.iptablesPersistMode})`)}
+                          </span>
+                        ) : (
+                          canEdit &&
+                          !fw.firewalldActive && (() => {
+                            const iptPersistOn = fw.iptablesPersistMode === 'webops';
+                            return (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={iptPersistOn}
+                                disabled={busy}
+                                title={
+                                  iptPersistOn
+                                    ? L(
+                                        '开机持久化已开启（变更规则或切换版本时自动同步，仅恢复宿主机用户策略链），点击关闭（不影响当前生效规则）',
+                                        'Boot persistence ON (auto-syncs user-policy chains on edits/switches). Click to disable without affecting active rules.'
+                                      )
+                                    : L(
+                                        '开启 WebOps 独立的 systemd 持久化服务（仅恢复宿主机用户策略链，不触碰 Docker/K8s 动态链和系统自带配置文件）',
+                                        'Enable WebOps systemd persistence unit (restores user-policy chains only without touching Docker/K8s chains or OS config files)'
+                                      )
+                                }
+                                onClick={async () => {
+                                  if (!iptPersistOn) {
+                                    await applyFirewall(
+                                      { plane: 'iptables', action: 'install_iptables_persist' },
+                                      L('已开启宿主机 iptables 开机持久化服务', 'Enabled host iptables boot persistence service'),
+                                      false
+                                    );
+                                    return;
+                                  }
+                                  const ok = await confirmDialog({
+                                    title: L('关闭宿主机 iptables 开机持久化？', 'Disable Host iptables Boot Persistence?'),
+                                    message: L(
+                                      '将停用并删除 webops-iptables-firewall.service 及 /etc/webops/iptables-user.sh。当前正在生效的内核防火墙规则不受影响。',
+                                      'This disables and removes webops-iptables-firewall.service and /etc/webops/iptables-user.sh. Currently active kernel rules will NOT be affected.'
+                                    ),
+                                    confirmText: L('关闭持久化', 'Disable'),
+                                    danger: true,
+                                  });
+                                  if (!ok) return;
+                                  await applyFirewall(
+                                    { plane: 'iptables', action: 'disable_iptables_persist' },
+                                    L('已关闭宿主机 iptables 开机持久化', 'Disabled host iptables boot persistence'),
+                                    false
+                                  );
+                                }}
+                                className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                                  iptPersistOn
+                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                    : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-600 hover:text-white'
+                                }`}
+                              >
+                                <span
+                                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                    iptPersistOn ? 'bg-emerald-500' : 'bg-slate-600'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                                      iptPersistOn ? 'translate-x-3.5' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </span>
+                                <span>{L('开机持久化', 'Boot Persistence')}</span>
+                              </button>
+                            );
+                          })()
+                        )}
+                        {canEdit && currentChain && !isCurrentChainManaged && (
+                          <>
+                            <button
+                              disabled={busy}
+                              onClick={() =>
+                                void applyFirewall(
+                                  { plane: 'iptables', action: 'zero_counters', table: currentChain.table, chain: currentChain.name },
+                                  L('计数器已清零', 'Counters reset'),
+                                  false
+                                )
+                              }
+                              className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40"
+                            >
+                              {L('清零计数', 'Zero Counters')}
+                            </button>
+                            <button
+                              onClick={() => setShowAddIpt((v) => !v)}
+                              className="flex items-center gap-1 rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              {L('新增规则', 'Add Rule')}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
 
                     {showAddIpt && canEdit && currentChain && !isCurrentChainManaged && (
@@ -2706,27 +2851,83 @@ export const NetworkPage: React.FC = () => {
                       <Activity className="h-3.5 w-3.5" />
                       {L('排查 Conntrack 链路', 'Inspect Conntrack')}
                     </button>
-                    {canEdit && (
-                      <button
-                        disabled={busy}
-                        onClick={() =>
-                          void applyFirewall(
-                            { plane: 'docker_user', action: 'install_docker_persist' },
-                            L('已安装 DOCKER-USER 开机持久化 systemd 服务', 'Installed DOCKER-USER systemd persistence unit'),
-                            false
-                          )
-                        }
-                        className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
-                          fw.dockerPersistUnit
-                            ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                            : 'bg-blue-600 text-white hover:bg-blue-500'
-                        }`}
+                    {fw.dockerPersistMode === 'system' ? (
+                      <span
+                        title={L(
+                          '检测到宿主机已通过系统服务持久化 DOCKER-USER 规则，WebOps 不做额外介入以避免冲突',
+                          'Host already persists DOCKER-USER via system service; WebOps will not intervene to avoid conflicts'
+                        )}
+                        className="flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300"
                       >
-                        <Save className="h-3.5 w-3.5" />
-                        {fw.dockerPersistUnit
-                          ? L('已启用重启自动恢复 (更新保存)', 'Boot Persistence ON (Update)')
-                          : L('启用重启自动持久化 (systemd)', 'Enable Boot Persistence (systemd)')}
-                      </button>
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        {L('系统已配置持久化', 'System Persistence ON')}
+                      </span>
+                    ) : (
+                      canEdit && (() => {
+                        const dockerPersistOn = fw.dockerPersistMode === 'webops' || fw.dockerPersistUnit;
+                        return (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={dockerPersistOn}
+                            disabled={busy}
+                            title={
+                              dockerPersistOn
+                                ? L(
+                                    '重启自动恢复已开启（webops-docker-firewall.service，变更规则自动同步），点击关闭（不影响当前生效规则）',
+                                    'Boot persistence ON (webops-docker-firewall.service, auto-syncs on edits). Click to disable without affecting active rules.'
+                                  )
+                                : L(
+                                    '开启 DOCKER-USER 重启自动持久化（安装 systemd 服务，宿主机或 Docker 重启后自动恢复）',
+                                    'Enable DOCKER-USER boot & Docker-restart persistence via systemd'
+                                  )
+                            }
+                            onClick={async () => {
+                              if (!dockerPersistOn) {
+                                await applyFirewall(
+                                  { plane: 'docker_user', action: 'install_docker_persist' },
+                                  L('已开启 DOCKER-USER 开机持久化服务', 'Enabled DOCKER-USER boot persistence service'),
+                                  false
+                                );
+                                return;
+                              }
+                              const ok = await confirmDialog({
+                                title: L('关闭 DOCKER-USER 重启持久化？', 'Disable DOCKER-USER Boot Persistence?'),
+                                message: L(
+                                  '将停用并删除 webops-docker-firewall.service 及恢复脚本。当前已生效的 DOCKER-USER 规则不受影响。',
+                                  'This disables and removes webops-docker-firewall.service and its restore script. Currently active DOCKER-USER rules will NOT be affected.'
+                                ),
+                                confirmText: L('关闭持久化', 'Disable'),
+                                danger: true,
+                              });
+                              if (!ok) return;
+                              await applyFirewall(
+                                { plane: 'docker_user', action: 'disable_docker_persist' },
+                                L('已关闭 DOCKER-USER 开机持久化', 'Disabled DOCKER-USER boot persistence'),
+                                false
+                              );
+                            }}
+                            className={`flex shrink-0 items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                              dockerPersistOn
+                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-600 hover:text-white'
+                            }`}
+                          >
+                            <span
+                              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                dockerPersistOn ? 'bg-emerald-500' : 'bg-slate-600'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3 w-3 transform rounded-full bg-white shadow transition-transform ${
+                                  dockerPersistOn ? 'translate-x-3.5' : 'translate-x-0.5'
+                                }`}
+                              />
+                            </span>
+                            <span>{L('重启持久化', 'Boot Persistence')}</span>
+                          </button>
+                        );
+                      })()
                     )}
                   </div>
                 </div>
@@ -3078,6 +3279,42 @@ export const NetworkPage: React.FC = () => {
             {/* TAB 5: RULE VERSIONING, DIFF & SWITCH */}
             {tab === 'versions' && (
               <div className="space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-2.5 rounded-xl border border-sky-500/25 bg-sky-500/[0.07] px-4 py-3 text-[12px] leading-relaxed">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                    <div className="space-y-0.5 text-slate-300">
+                      <div>
+                        <span className="font-semibold text-sky-200">
+                          {L('版本管理范围（用户策略面）：', 'Version Scope (User Policy Plane): ')}
+                        </span>
+                        {L(
+                          '包含宿主机规则（firewalld、nftables 用户表、iptables INPUT/OUTPUT/自定义链与非 Docker 手工转发/NAT）及 DOCKER-USER 容器策略链；切换版本仅精准恢复这些规则。',
+                          'Includes host rules (firewalld zones, user nftables tables, iptables INPUT/OUTPUT/custom chains & manual non-Docker FORWARD/NAT) plus DOCKER-USER; version switches restore these precisely.'
+                        )}
+                      </div>
+                      <div className="text-[11.5px] text-slate-400">
+                        <span className="font-medium text-amber-300">
+                          {L('已自动排除（不入快照 / 不报漂移 / 回滚不触碰）：', 'Excluded (not snapshotted, ignored in drift/diff & untouched on switch): ')}
+                        </span>
+                        {L(
+                          'Docker 自动创建的动态规则（DOCKER、DOCKER-ISOLATION-*、DOCKER-BRIDGE/CT/FORWARD、docker0/br-* 动态网桥、容器 hairpin MASQUERADE、firewalld docker zone 动态 interfaces）及 K8s/CNI 动态链（KUBE-*、cali-*、FLANNEL-* 等），避免容器启停引发误报漂移或断网。',
+                          'Auto-managed Docker runtime rules (DOCKER, DOCKER-ISOLATION-*, DOCKER-BRIDGE/CT/FORWARD, docker0/br-* bridge rules, container hairpin MASQUERADE, firewalld docker zone interfaces) and K8s/CNI dynamic chains (KUBE-*, cali-*, FLANNEL-*), preventing false drift alerts and container outages.'
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('rules');
+                      setRulesSubTab('raw');
+                    }}
+                    className="shrink-0 rounded-lg border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11.5px] font-medium text-sky-300 hover:bg-sky-500/25"
+                  >
+                    {L('查看实时完整原始规则', 'View Full Live Raw Rules')}
+                  </button>
+                </div>
+
                 {canEdit && (
                   <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-[#101725] p-3.5">
                     <input

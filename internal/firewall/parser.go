@@ -31,19 +31,20 @@ var (
 	nftSaddrRe     = regexp.MustCompile(`(?:ip6?\s+)?saddr\s+(\{[^}]+\}|\S+)`)
 	nftDaddrRe     = regexp.MustCompile(`(?:ip6?\s+)?daddr\s+(\{[^}]+\}|\S+)`)
 	nftProtoPortRe = regexp.MustCompile(`\b(tcp|udp)\s+dport\s+(\{[^}]+\}|\S+)`)
-	nftIifRe       = regexp.MustCompile(`iifname\s+"?([^"\s;]+)"?`)
-	nftOifRe       = regexp.MustCompile(`oifname\s+"?([^"\s;]+)"?`)
-	nftStateRe     = regexp.MustCompile(`ct\s+state\s+(\{[^}]+\}|\S+)`)
+	nftIifRe        = regexp.MustCompile(`iifname\s+"?([^"\s;]+)"?`)
+	nftOifRe        = regexp.MustCompile(`oifname\s+"?([^"\s;]+)"?`)
+	nftStateRe      = regexp.MustCompile(`ct\s+state\s+(\{[^}]+\}|\S+)`)
+	dynIfaceTokenRe = regexp.MustCompile(`^(docker0|br-[0-9a-f]{6,}|veth[0-9a-zA-Z]+|cni\d*|flannel\.?\d*|weave|cali\S*|cilium_\S*|podman\d*)$`)
 )
 
 // ClassifyManagedChain identifies auto-managed chains owned by Docker, Kubernetes, or CNI plugins.
 // Note: DOCKER-USER is intentionally editable (returns "").
 func ClassifyManagedChain(name string) string {
-	upper := strings.ToUpper(name)
+	upper := strings.ToUpper(strings.TrimSpace(name))
 	switch {
-	case name == "DOCKER-USER":
+	case upper == "DOCKER-USER":
 		return ""
-	case name == "DOCKER" || strings.HasPrefix(name, "DOCKER-ISOLATION") || name == "DOCKER-INGRESS":
+	case upper == "DOCKER" || strings.HasPrefix(upper, "DOCKER-"):
 		return "docker"
 	case strings.HasPrefix(upper, "KUBE-"):
 		return "k8s"
@@ -56,6 +57,65 @@ func ClassifyManagedChain(name string) string {
 	default:
 		return ""
 	}
+}
+
+// isDynamicManagedIPTablesRule reports whether an iptables rule line is dynamically maintained
+// by Docker / K8s / CNI (e.g. DOCKER* chains, FORWARD/PREROUTING/POSTROUTING jumps to DOCKER*,
+// rules bound to docker0/br-*/veth*/cni* bridges, or Docker container hairpin MASQUERADE).
+// User-managed DOCKER-USER rules and manual non-Docker nat/filter rules return false (preserved).
+func isDynamicManagedIPTablesRule(table, line string) bool {
+	if !strings.HasPrefix(line, "-A ") {
+		return false
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return false
+	}
+	chain := fields[1]
+	if ClassifyManagedChain(chain) != "" {
+		return true
+	}
+	if chain == "DOCKER-USER" {
+		return false
+	}
+
+	var jumpTarget, srcSpec, dstSpec string
+	for i := 2; i < len(fields); i++ {
+		switch fields[i] {
+		case "-j", "--jump", "-g", "--goto":
+			if i+1 < len(fields) {
+				jumpTarget = fields[i+1]
+				i++
+			}
+		case "-i", "--in-interface", "-o", "--out-interface":
+			if i+1 < len(fields) {
+				iface := strings.TrimPrefix(fields[i+1], "!")
+				if dynIfaceTokenRe.MatchString(iface) {
+					return true
+				}
+				i++
+			}
+		case "-s", "--source":
+			if i+1 < len(fields) {
+				srcSpec = fields[i+1]
+				i++
+			}
+		case "-d", "--destination":
+			if i+1 < len(fields) {
+				dstSpec = fields[i+1]
+				i++
+			}
+		}
+	}
+	if jumpTarget != "" && ClassifyManagedChain(jumpTarget) != "" {
+		return true
+	}
+	// Docker per-container hairpin MASQUERADE in nat/POSTROUTING: -s X/32 -d X/32 ... -j MASQUERADE
+	if table == "nat" && chain == "POSTROUTING" && strings.EqualFold(jumpTarget, "MASQUERADE") &&
+		srcSpec != "" && srcSpec == dstSpec && strings.HasSuffix(srcSpec, "/32") {
+		return true
+	}
+	return false
 }
 
 // ParseIPTablesSave parses `iptables-save -c` output into structured chains and rules.
@@ -1449,9 +1509,10 @@ func NormalizeRawBackup(raw string) string {
 	return strings.Join(lines, "\n")
 }
 
-// NormalizeForDriftHash filters out ephemeral auto-managed dynamic tables/chains
-// (Docker container nat/DOCKER chains, K8s/CNI chains and tables) from a normalized backup
-// so routine container or pod churn never triggers false external-drift warnings.
+// NormalizeForDriftHash filters out ephemeral auto-managed dynamic tables, chains, and rules
+// (Docker container DOCKER* chains, dynamic docker0/br-* bridge rules, firewalld docker zone
+// interface churn, and K8s/CNI chains/tables) while preserving all user-managed rules
+// (including DOCKER-USER, INPUT, manual non-Docker nat rules, and user nftables/firewalld rules).
 func NormalizeForDriftHash(raw string) string {
 	norm := NormalizeRawBackup(raw)
 	hasFirewalldSection := strings.Contains(norm, "===FIREWALLD===")
@@ -1459,16 +1520,35 @@ func NormalizeForDriftHash(raw string) string {
 
 	var out []string
 	section := ""
+	curFwdZone := ""
 	iptTable := ""
+	var iptTableBuf []string
+	iptTableHasRule := false
 	skipNFTTable := false
 	nftDepth := 0
+
+	flushIPTablesTable := func() {
+		if len(iptTableBuf) == 0 {
+			return
+		}
+		// Omit completely empty nat/mangle/raw tables (e.g. nat after stripping Docker chains)
+		// while always preserving filter table headers (which carry INPUT/FORWARD default policies).
+		if iptTable == "filter" || iptTableHasRule {
+			out = append(out, iptTableBuf...)
+			out = append(out, "COMMIT")
+		}
+		iptTableBuf = nil
+		iptTableHasRule = false
+	}
 
 	for _, line := range strings.Split(norm, "\n") {
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "===") && strings.HasSuffix(line, "===") {
+			flushIPTablesTable()
 			section = strings.TrimSpace(strings.Trim(line, "="))
+			curFwdZone = ""
 			iptTable = ""
 			skipNFTTable = false
 			nftDepth = 0
@@ -1477,20 +1557,31 @@ func NormalizeForDriftHash(raw string) string {
 		}
 
 		switch section {
-		case "IPTABLES", "":
-			if strings.HasPrefix(line, "*") {
-				iptTable = strings.TrimPrefix(line, "*")
-				if iptTable == "nat" {
-					continue
+		case "FIREWALLD":
+			// Track zone header lines like "public (default, active)" or "docker (active)"
+			if !strings.Contains(line, ":") && !strings.HasPrefix(line, "rule ") {
+				if fields := strings.Fields(line); len(fields) >= 1 {
+					curFwdZone = strings.ToLower(fields[0])
 				}
-				out = append(out, line)
+			}
+			// Ignore dynamic br-*/docker0 interface churn inside firewalld's docker zone,
+			// while still keeping any manual ports/services/rich rules in docker zone.
+			if curFwdZone == "docker" && strings.HasPrefix(line, "interfaces:") {
 				continue
 			}
-			if iptTable == "nat" {
+			out = append(out, line)
+
+		case "IPTABLES", "":
+			if strings.HasPrefix(line, "*") {
+				flushIPTablesTable()
+				iptTable = strings.TrimPrefix(line, "*")
+				iptTableBuf = []string{line}
+				iptTableHasRule = false
 				continue
 			}
 			if line == "COMMIT" {
-				out = append(out, line)
+				flushIPTablesTable()
+				iptTable = ""
 				continue
 			}
 			if strings.HasPrefix(line, ":") {
@@ -1498,13 +1589,24 @@ func NormalizeForDriftHash(raw string) string {
 				if len(fields) > 0 && ClassifyManagedChain(fields[0]) != "" {
 					continue
 				}
-			} else if strings.HasPrefix(line, "-A ") {
-				fields := strings.Fields(strings.TrimPrefix(line, "-A "))
-				if len(fields) > 0 && ClassifyManagedChain(fields[0]) != "" {
-					continue
+				if len(iptTableBuf) > 0 {
+					iptTableBuf = append(iptTableBuf, line)
+				} else {
+					out = append(out, line)
 				}
+				continue
 			}
-			out = append(out, line)
+			if isDynamicManagedIPTablesRule(iptTable, line) {
+				continue
+			}
+			if len(iptTableBuf) > 0 {
+				iptTableBuf = append(iptTableBuf, line)
+				if strings.HasPrefix(line, "-A ") {
+					iptTableHasRule = true
+				}
+			} else {
+				out = append(out, line)
+			}
 
 		case "NFTABLES":
 			if nftDepth == 0 {
@@ -1539,6 +1641,7 @@ func NormalizeForDriftHash(raw string) string {
 			out = append(out, line)
 		}
 	}
+	flushIPTablesTable()
 	return strings.Join(out, "\n")
 }
 
@@ -1549,10 +1652,235 @@ func ComputeConfigHash(rawCombined string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// DiffFirewallSnapshots computes a line-level semantic diff between two normalized snapshots.
+func isBuiltinIPTablesChain(name string) bool {
+	switch name {
+	case "INPUT", "OUTPUT", "FORWARD", "PREROUTING", "POSTROUTING":
+		return true
+	default:
+		return false
+	}
+}
+
+// HasManagedIPTablesChains reports whether the live kernel iptables state contains any
+// Docker/K8s/CNI auto-managed chains.
+func HasManagedIPTablesChains(chains []model.IPTablesChain) bool {
+	for _, ch := range chains {
+		if ch.IsDockerManaged || ch.ManagedBy != "" || ClassifyManagedChain(ch.Name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildSafeIPTablesUserRestore produces a lossless, Docker/K8s-safe list of iptables commands
+// that restores ALL user-managed chains and rules from snapIPTablesRaw (filter/INPUT, filter/OUTPUT,
+// filter/DOCKER-USER, custom user chains, and non-Docker manual rules in shared chains such as
+// filter/FORWARD, nat/PREROUTING, nat/POSTROUTING, nat/OUTPUT, mangle/*, raw/*),
+// while NEVER flushing or disturbing Docker/K8s/CNI auto-managed chains or rules.
+func BuildSafeIPTablesUserRestore(snapIPTablesRaw string, curChains []model.IPTablesChain, snapDockerUser []model.IPTablesRule, dockerActive bool) []string {
+	// Always filter snapshot raw through NormalizeForDriftHash so even legacy full snapshots
+	// never replay stale Docker/K8s rules.
+	filteredSnap := strings.TrimPrefix(NormalizeForDriftHash("===IPTABLES===\n"+snapIPTablesRaw), "===IPTABLES===\n")
+	snapChains := ParseIPTablesSave(filteredSnap)
+
+	type chainKey struct{ table, name string }
+	snapMap := make(map[chainKey]model.IPTablesChain)
+	for _, ch := range snapChains {
+		if ClassifyManagedChain(ch.Name) != "" {
+			continue
+		}
+		snapMap[chainKey{ch.Table, ch.Name}] = ch
+	}
+	curMap := make(map[chainKey]model.IPTablesChain)
+	for _, ch := range curChains {
+		if ClassifyManagedChain(ch.Name) != "" {
+			continue
+		}
+		curMap[chainKey{ch.Table, ch.Name}] = ch
+	}
+
+	var cmds []string
+
+	// 1. Pre-create all user-defined custom chains present in target snapshot so jumps never fail
+	var customSnapKeys []chainKey
+	for k := range snapMap {
+		if !isBuiltinIPTablesChain(k.name) && k.name != "DOCKER-USER" {
+			customSnapKeys = append(customSnapKeys, k)
+		}
+	}
+	sort.Slice(customSnapKeys, func(i, j int) bool {
+		if customSnapKeys[i].table != customSnapKeys[j].table {
+			return customSnapKeys[i].table < customSnapKeys[j].table
+		}
+		return customSnapKeys[i].name < customSnapKeys[j].name
+	})
+	for _, k := range customSnapKeys {
+		cmds = append(cmds, fmt.Sprintf("iptables -t %s -N %s 2>/dev/null || true", k.table, k.name))
+	}
+
+	// 2. Restore user-defined custom chains (flush + replay)
+	for _, k := range customSnapKeys {
+		ch := snapMap[k]
+		cmds = append(cmds, fmt.Sprintf("iptables -t %s -F %s", k.table, k.name))
+		for _, r := range ch.Rules {
+			if spec := strings.TrimSpace(r.RawSpec); spec != "" {
+				cmds = append(cmds, fmt.Sprintf("iptables -t %s -A %s %s", k.table, k.name, spec))
+			}
+		}
+	}
+
+	// 3. Restore 100% user-owned built-in filter chains: INPUT & OUTPUT (zero-drop policy order)
+	for _, name := range []string{"INPUT", "OUTPUT"} {
+		k := chainKey{"filter", name}
+		ch, ok := snapMap[k]
+		if !ok {
+			continue
+		}
+		// Temporarily set ACCEPT before flush so SSH packets are never dropped mid-restore on DROP-policy hosts
+		cmds = append(cmds, fmt.Sprintf("iptables -t filter -P %s ACCEPT", name))
+		cmds = append(cmds, fmt.Sprintf("iptables -t filter -F %s", name))
+		for _, r := range ch.Rules {
+			spec := strings.TrimSpace(r.RawSpec)
+			if spec == "" || isDynamicManagedIPTablesRule("filter", "-A "+name+" "+spec) {
+				continue
+			}
+			cmds = append(cmds, fmt.Sprintf("iptables -t filter -A %s %s", name, spec))
+		}
+		if pol := strings.ToUpper(strings.TrimSpace(ch.Policy)); pol == "ACCEPT" || pol == "DROP" {
+			cmds = append(cmds, fmt.Sprintf("iptables -t filter -P %s %s", name, pol))
+		}
+	}
+
+	// 4. Restore DOCKER-USER chain (ensuring FORWARD -> DOCKER-USER jump & trailing RETURN)
+	duSnap, hasDUInSnap := snapMap[chainKey{"filter", "DOCKER-USER"}]
+	_, hasDUInCur := curMap[chainKey{"filter", "DOCKER-USER"}]
+	duRules := duSnap.Rules
+	if !hasDUInSnap && len(snapDockerUser) > 0 {
+		duRules = snapDockerUser
+		hasDUInSnap = true
+	}
+	if dockerActive || hasDUInSnap || hasDUInCur {
+		cmds = append(cmds,
+			"iptables -t filter -N DOCKER-USER 2>/dev/null || true",
+			"(iptables -t filter -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -t filter -I FORWARD 1 -j DOCKER-USER)",
+			"iptables -t filter -F DOCKER-USER",
+		)
+		for _, r := range duRules {
+			if spec := strings.TrimSpace(r.RawSpec); spec != "" {
+				cmds = append(cmds, "iptables -t filter -A DOCKER-USER "+spec)
+			}
+		}
+		cmds = append(cmds, "(iptables -t filter -C DOCKER-USER -j RETURN 2>/dev/null || iptables -t filter -A DOCKER-USER -j RETURN)")
+	}
+
+	// 5. Diff-sync shared chains (filter/FORWARD, nat/PREROUTING, nat/POSTROUTING, nat/OUTPUT, mangle/*, raw/*)
+	// so manual non-Docker rules are restored accurately WITHOUT flushing Docker/K8s dynamic rules.
+	sharedKeys := make(map[chainKey]bool)
+	for k := range snapMap {
+		if isBuiltinIPTablesChain(k.name) && !(k.table == "filter" && (k.name == "INPUT" || k.name == "OUTPUT")) {
+			sharedKeys[k] = true
+		}
+	}
+	for k := range curMap {
+		if isBuiltinIPTablesChain(k.name) && !(k.table == "filter" && (k.name == "INPUT" || k.name == "OUTPUT")) {
+			sharedKeys[k] = true
+		}
+	}
+	var sortedShared []chainKey
+	for k := range sharedKeys {
+		sortedShared = append(sortedShared, k)
+	}
+	sort.Slice(sortedShared, func(i, j int) bool {
+		if sortedShared[i].table != sortedShared[j].table {
+			return sortedShared[i].table < sortedShared[j].table
+		}
+		return sortedShared[i].name < sortedShared[j].name
+	})
+
+	extractUserSpecs := func(table, chain string, rules []model.IPTablesRule) []string {
+		var specs []string
+		for _, r := range rules {
+			spec := strings.TrimSpace(r.RawSpec)
+			if spec == "" {
+				continue
+			}
+			// FORWARD -> DOCKER-USER jump is managed explicitly in step 4
+			if table == "filter" && chain == "FORWARD" && spec == "-j DOCKER-USER" {
+				continue
+			}
+			if isDynamicManagedIPTablesRule(table, "-A "+chain+" "+spec) {
+				continue
+			}
+			specs = append(specs, spec)
+		}
+		return specs
+	}
+
+	for _, k := range sortedShared {
+		curSpecs := extractUserSpecs(k.table, k.name, curMap[k].Rules)
+		tgtSpecs := extractUserSpecs(k.table, k.name, snapMap[k].Rules)
+
+		curCount := make(map[string]int)
+		tgtCount := make(map[string]int)
+		for _, s := range curSpecs {
+			curCount[s]++
+		}
+		for _, s := range tgtSpecs {
+			tgtCount[s]++
+		}
+
+		// Delete stale user rules no longer in target snapshot
+		for _, s := range curSpecs {
+			if curCount[s] > tgtCount[s] {
+				cmds = append(cmds, fmt.Sprintf("iptables -t %s -D %s %s 2>/dev/null || true", k.table, k.name, s))
+				curCount[s]--
+			}
+		}
+		// Add missing user rules from target snapshot
+		for _, s := range tgtSpecs {
+			if curCount[s] < tgtCount[s] {
+				cmds = append(cmds, fmt.Sprintf("iptables -t %s -A %s %s", k.table, k.name, s))
+				curCount[s]++
+			}
+		}
+		// Restore FORWARD policy if explicitly recorded in snapshot
+		if k.table == "filter" && k.name == "FORWARD" {
+			if pol := strings.ToUpper(strings.TrimSpace(snapMap[k].Policy)); (pol == "ACCEPT" || pol == "DROP") && pol != strings.ToUpper(strings.TrimSpace(curMap[k].Policy)) {
+				cmds = append(cmds, fmt.Sprintf("iptables -t filter -P FORWARD %s", pol))
+			}
+		}
+	}
+
+	// 6. Clean up stale user-defined custom chains that existed in live state but not in target snapshot
+	var staleCustom []chainKey
+	for k := range curMap {
+		if !isBuiltinIPTablesChain(k.name) && k.name != "DOCKER-USER" {
+			if _, ok := snapMap[k]; !ok {
+				staleCustom = append(staleCustom, k)
+			}
+		}
+	}
+	sort.Slice(staleCustom, func(i, j int) bool {
+		if staleCustom[i].table != staleCustom[j].table {
+			return staleCustom[i].table < staleCustom[j].table
+		}
+		return staleCustom[i].name < staleCustom[j].name
+	})
+	for _, k := range staleCustom {
+		cmds = append(cmds,
+			fmt.Sprintf("iptables -t %s -F %s 2>/dev/null || true", k.table, k.name),
+			fmt.Sprintf("iptables -t %s -X %s 2>/dev/null || true", k.table, k.name),
+		)
+	}
+
+	return cmds
+}
+
+// DiffFirewallSnapshots computes a line-level semantic diff between two user-policy snapshots
+// (ignoring volatile counters, handles, and auto-managed Docker/K8s/CNI churn).
 func DiffFirewallSnapshots(fromLabel, fromRaw, toLabel, toRaw string) *model.FirewallDiffResult {
-	fromNorm := NormalizeRawBackup(fromRaw)
-	toNorm := NormalizeRawBackup(toRaw)
+	fromNorm := NormalizeForDriftHash(fromRaw)
+	toNorm := NormalizeForDriftHash(toRaw)
 	res := &model.FirewallDiffResult{
 		FromLabel: fromLabel,
 		ToLabel:   toLabel,

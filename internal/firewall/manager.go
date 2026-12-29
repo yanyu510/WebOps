@@ -275,11 +275,11 @@ else
   echo "NFT_AVAIL=0"
   echo "NFT_ACTIVE=0"
 fi
+UFW_ON=0
 if command -v ufw >/dev/null 2>&1 && run_t ufw status 2>/dev/null | grep -qi "Status: active"; then
-  echo "UFW_ACTIVE=1"
-else
-  echo "UFW_ACTIVE=0"
+  UFW_ON=1
 fi
+echo "UFW_ACTIVE=$UFW_ON"
 DK_ON=0
 if command -v docker >/dev/null 2>&1 && ( [ -S /var/run/docker.sock ] || run_t systemctl is-active --quiet docker 2>/dev/null ); then
   if run_t docker info >/dev/null 2>&1; then
@@ -287,11 +287,55 @@ if command -v docker >/dev/null 2>&1 && ( [ -S /var/run/docker.sock ] || run_t s
   fi
 fi
 echo "DOCKER_RUNNING=$DK_ON"
-if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
-  echo "DOCKER_PERSIST=1"
-else
-  echo "DOCKER_PERSIST=0"
+
+IPT_PERSIST=0
+IPT_PERSIST_MODE="none"
+if [ "$FWD_ON" = "1" ]; then
+  IPT_PERSIST=1
+  IPT_PERSIST_MODE="firewalld"
+elif [ "$UFW_ON" = "1" ]; then
+  IPT_PERSIST=1
+  IPT_PERSIST_MODE="ufw"
+elif command -v systemctl >/dev/null 2>&1 && (run_t systemctl is-enabled --quiet netfilter-persistent 2>/dev/null || run_t systemctl is-enabled --quiet iptables-persistent 2>/dev/null); then
+  IPT_PERSIST=1
+  IPT_PERSIST_MODE="netfilter-persistent"
+elif command -v systemctl >/dev/null 2>&1 && run_t systemctl is-enabled --quiet iptables 2>/dev/null; then
+  IPT_PERSIST=1
+  IPT_PERSIST_MODE="iptables-service"
+elif [ -f /etc/systemd/system/webops-iptables-firewall.service ]; then
+  IPT_PERSIST=1
+  IPT_PERSIST_MODE="webops"
 fi
+echo "IPT_PERSIST=$IPT_PERSIST"
+echo "IPT_PERSIST_MODE=$IPT_PERSIST_MODE"
+
+NFT_PERSIST=0
+NFT_PERSIST_MODE="none"
+if command -v systemctl >/dev/null 2>&1 && run_t systemctl is-enabled --quiet nftables 2>/dev/null && ( [ -s /etc/nftables.conf ] || [ -s /etc/sysconfig/nftables.conf ] ); then
+  NFT_PERSIST=1
+  if [ -s /etc/nftables.conf ] && grep -q 'webops-managed-nftables-persist' /etc/nftables.conf 2>/dev/null; then
+    NFT_PERSIST_MODE="webops"
+  else
+    NFT_PERSIST_MODE="nftables.service"
+  fi
+fi
+echo "NFT_PERSIST=$NFT_PERSIST"
+echo "NFT_PERSIST_MODE=$NFT_PERSIST_MODE"
+
+DK_PERSIST=0
+DK_PERSIST_MODE="none"
+if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
+  DK_PERSIST=1
+  DK_PERSIST_MODE="webops"
+elif [ "$IPT_PERSIST_MODE" = "netfilter-persistent" ] && [ -s /etc/iptables/rules.v4 ] && grep -qE 'DOCKER-USER' /etc/iptables/rules.v4 2>/dev/null; then
+  DK_PERSIST=1
+  DK_PERSIST_MODE="system"
+elif [ "$IPT_PERSIST_MODE" = "iptables-service" ] && [ -s /etc/sysconfig/iptables ] && grep -qE 'DOCKER-USER' /etc/sysconfig/iptables 2>/dev/null; then
+  DK_PERSIST=1
+  DK_PERSIST_MODE="system"
+fi
+echo "DOCKER_PERSIST=$DK_PERSIST"
+echo "DOCKER_PERSIST_MODE=$DK_PERSIST_MODE"
 
 echo "===WEBOPS_FWD_DEFAULT==="
 if [ "$FWD_ON" = "1" ]; then run_t firewall-cmd --get-default-zone 2>/dev/null || true; fi
@@ -423,28 +467,50 @@ func (m *Manager) buildFirewallState(host *model.Host, sec map[string]string, la
 	if sshPort <= 0 {
 		sshPort = 22
 	}
+	dockerPersistMode := meta["DOCKER_PERSIST_MODE"]
+	if dockerPersistMode == "" {
+		if meta["DOCKER_PERSIST"] == "1" {
+			dockerPersistMode = "webops"
+		} else {
+			dockerPersistMode = "none"
+		}
+	}
+	iptPersistMode := meta["IPT_PERSIST_MODE"]
+	if iptPersistMode == "" {
+		iptPersistMode = "none"
+	}
+	nftPersistMode := meta["NFT_PERSIST_MODE"]
+	if nftPersistMode == "" {
+		nftPersistMode = "none"
+	}
+
 	fw := &model.FirewallState{
-		HostID:             host.ID,
-		HostName:           host.Name,
-		SSHPort:            sshPort,
-		FirewalldActive:    meta["FIREWALLD_ACTIVE"] == "1",
-		FirewalldBackend:   meta["FIREWALLD_BACKEND"],
-		NFTablesAvailable:  meta["NFT_AVAIL"] == "1",
-		NFTablesActive:     meta["NFT_ACTIVE"] == "1",
-		IPTablesAvailable:  meta["IPTABLES_AVAIL"] == "1",
-		UFWActive:          meta["UFW_ACTIVE"] == "1",
-		DockerRunning:      meta["DOCKER_RUNNING"] == "1",
-		DockerPersistUnit:  meta["DOCKER_PERSIST"] == "1",
-		Zones:              []model.FirewalldZone{},
-		NFTablesTables:     []model.NFTablesTable{},
-		IPTablesChains:     []model.IPTablesChain{},
-		DockerPorts:        []model.DockerPortMapping{},
-		DockerUserRules:    []model.IPTablesRule{},
-		RawIPTablesSave:    sec["WEBOPS_IPTABLES_SAVE"],
-		RawFirewalldText:   sec["WEBOPS_FWD_ZONES"],
-		RawNFTablesRuleset: sec["WEBOPS_NFT_RULESET"],
-		CollectedAt:        time.Now().UTC(),
-		Warnings:           []string{},
+		HostID:                 host.ID,
+		HostName:               host.Name,
+		SSHPort:                sshPort,
+		FirewalldActive:        meta["FIREWALLD_ACTIVE"] == "1",
+		FirewalldBackend:       meta["FIREWALLD_BACKEND"],
+		NFTablesAvailable:      meta["NFT_AVAIL"] == "1",
+		NFTablesActive:         meta["NFT_ACTIVE"] == "1",
+		IPTablesAvailable:      meta["IPTABLES_AVAIL"] == "1",
+		UFWActive:              meta["UFW_ACTIVE"] == "1",
+		DockerRunning:          meta["DOCKER_RUNNING"] == "1",
+		DockerPersistUnit:      meta["DOCKER_PERSIST"] == "1" || (dockerPersistMode != "" && dockerPersistMode != "none"),
+		DockerPersistMode:      dockerPersistMode,
+		IPTablesPersistEnabled: meta["IPT_PERSIST"] == "1" || (iptPersistMode != "" && iptPersistMode != "none"),
+		IPTablesPersistMode:    iptPersistMode,
+		NFTablesPersistEnabled: meta["NFT_PERSIST"] == "1" || (nftPersistMode != "" && nftPersistMode != "none"),
+		NFTablesPersistMode:    nftPersistMode,
+		Zones:                  []model.FirewalldZone{},
+		NFTablesTables:         []model.NFTablesTable{},
+		IPTablesChains:         []model.IPTablesChain{},
+		DockerPorts:            []model.DockerPortMapping{},
+		DockerUserRules:        []model.IPTablesRule{},
+		RawIPTablesSave:        sec["WEBOPS_IPTABLES_SAVE"],
+		RawFirewalldText:       sec["WEBOPS_FWD_ZONES"],
+		RawNFTablesRuleset:     sec["WEBOPS_NFT_RULESET"],
+		CollectedAt:            time.Now().UTC(),
+		Warnings:               []string{},
 	}
 
 	if ver := meta["IPTABLES_VER"]; ver != "" {
@@ -637,7 +703,9 @@ func combineRawBackup(fw *model.FirewallState) string {
 		b.WriteString(strings.TrimSpace(fw.RawIPTablesSave))
 		b.WriteString("\n")
 	}
-	return b.String()
+	// Persist only the user-managed policy plane (including DOCKER-USER and manual non-Docker nat)
+	// so snapshots stay compact and match exactly what SwitchVersion restores.
+	return NormalizeForDriftHash(b.String())
 }
 
 type snapshotPayload struct {
@@ -649,11 +717,20 @@ type snapshotPayload struct {
 }
 
 func (m *Manager) buildSnapshotRecord(hostID string, fw *model.FirewallState, combinedRaw, label, note, source, username string, active bool) *model.FirewallSnapshot {
+	// Keep only user-managed sections inside parsed payload so snapshots stay lean and consistent
+	filteredIPT := ""
+	if fw.RawIPTablesSave != "" {
+		filteredIPT = strings.TrimPrefix(NormalizeForDriftHash("===IPTABLES===\n"+fw.RawIPTablesSave), "===IPTABLES===\n")
+	}
+	filteredNFT := ""
+	if fw.RawNFTablesRuleset != "" {
+		filteredNFT = strings.TrimPrefix(NormalizeForDriftHash("===NFTABLES===\n"+fw.RawNFTablesRuleset), "===NFTABLES===\n")
+	}
 	payload := snapshotPayload{
 		Engine:      fw.PrimaryEngine,
 		Zones:       fw.Zones,
-		NFTablesRaw: fw.RawNFTablesRuleset,
-		IPTablesRaw: fw.RawIPTablesSave,
+		NFTablesRaw: filteredNFT,
+		IPTablesRaw: filteredIPT,
 		DockerUser:  fw.DockerUserRules,
 	}
 	parsedBytes, _ := json.Marshal(payload)
@@ -912,11 +989,58 @@ nft list chain inet webops input | grep -q 'tcp dport %d ' || nft add rule inet 
 			return script, "nftables init inet/webops", nil
 
 		case "persist_ruleset":
-			script := `[ -f /etc/nftables.conf ] && cp -a /etc/nftables.conf /etc/nftables.conf.webops.bak || true
-printf '#!/usr/sbin/nft -f\nflush ruleset\n' > /etc/nftables.conf
+			if cur.NFTablesPersistEnabled && cur.NFTablesPersistMode != "webops" && !req.ForceOverride {
+				mode := cur.NFTablesPersistMode
+				if mode == "" {
+					mode = "nftables.service"
+				}
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					fmt.Sprintf("检测到宿主机已启用 nftables 持久化 (%s)，为避免覆盖已有系统配置，WebOps 不再介入", mode),
+					fmt.Sprintf("Host already has nftables persistence enabled (%s); WebOps refuses to overwrite existing config", mode)))
+			}
+			hasManagedNFT := cur.DockerRunning || cur.K8sDetected || cur.FirewalldActive || HasManagedIPTablesChains(cur.IPTablesChains)
+			if !hasManagedNFT {
+				for _, t := range cur.NFTablesTables {
+					if t.ManagedBy != "" {
+						hasManagedNFT = true
+						break
+					}
+				}
+			}
+			bakCmd := `[ -f /etc/nftables.conf ] && [ ! -f /etc/nftables.conf.webops.bak ] && ! grep -q 'webops-managed-nftables-persist' /etc/nftables.conf 2>/dev/null && cp -a /etc/nftables.conf /etc/nftables.conf.webops.bak || true`
+			if hasManagedNFT {
+				safeNFT := BuildSafeNFTUserTableRestore(cur.RawNFTablesRuleset, cur.NFTablesTables)
+				if strings.TrimSpace(safeNFT) == "" {
+					return "", "", fmt.Errorf("%s", i18n.L(lang,
+						"当前没有可持久化的用户自建 nftables 表（Docker/K8s/firewalld 托管表不写入 /etc/nftables.conf）",
+						"No user-managed nftables tables to persist (Docker/K8s/firewalld managed tables are excluded)"))
+				}
+				b64 := base64.StdEncoding.EncodeToString([]byte("#!/usr/sbin/nft -f\n# webops-managed-nftables-persist\n" + safeNFT + "\n"))
+				script := fmt.Sprintf(`%s
+printf '%%s' %s | base64 -d > /etc/nftables.conf
+chmod 644 /etc/nftables.conf
+if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/null || true; fi`, bakCmd, shellQuote(b64))
+				return script, "nftables persist user tables to /etc/nftables.conf", nil
+			}
+			script := fmt.Sprintf(`%s
+printf '#!/usr/sbin/nft -f\n# webops-managed-nftables-persist\nflush ruleset\n' > /etc/nftables.conf
 nft list ruleset >> /etc/nftables.conf
-if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/null || true; fi`
+if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/null || true; fi`, bakCmd)
 			return script, "nftables persist /etc/nftables.conf", nil
+
+		case "disable_nft_persist":
+			if cur.NFTablesPersistEnabled && cur.NFTablesPersistMode != "webops" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					fmt.Sprintf("当前 nftables 持久化由系统配置 (%s) 管理，WebOps 不会关闭用户已有系统配置", cur.NFTablesPersistMode),
+					fmt.Sprintf("Current nftables persistence is managed by host system (%s); WebOps refuses to disable existing system config", cur.NFTablesPersistMode)))
+			}
+			script := `if command -v systemctl >/dev/null 2>&1; then systemctl disable nftables 2>/dev/null || true; fi
+if [ -f /etc/nftables.conf.webops.bak ]; then
+  mv -f /etc/nftables.conf.webops.bak /etc/nftables.conf
+elif [ -f /etc/nftables.conf ] && grep -q 'webops-managed-nftables-persist' /etc/nftables.conf 2>/dev/null; then
+  rm -f /etc/nftables.conf
+fi`
+			return script, "nftables disable persistence", nil
 
 		case "add_rule":
 			fam, err := validateNFTFamily(req.Family)
@@ -995,6 +1119,54 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 		}
 
 	case "iptables":
+		if req.Action == "disable_iptables_persist" {
+			if cur.IPTablesPersistEnabled && cur.IPTablesPersistMode != "webops" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					fmt.Sprintf("当前宿主机持久化由系统服务 (%s) 管理，WebOps 不会关闭用户已有系统配置", cur.IPTablesPersistMode),
+					fmt.Sprintf("Host iptables persistence is managed by system service (%s); WebOps refuses to disable existing system config", cur.IPTablesPersistMode)))
+			}
+			script := `if command -v systemctl >/dev/null 2>&1; then systemctl disable --now webops-iptables-firewall.service 2>/dev/null || true; fi
+rm -f /etc/systemd/system/webops-iptables-firewall.service /etc/webops/iptables-user.sh
+if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi`
+			return script, "host iptables disable systemd persistence", nil
+		}
+		if req.Action == "install_iptables_persist" {
+			if !cur.IPTablesAvailable {
+				return "", "", fmt.Errorf("iptables is not available on this host")
+			}
+			if cur.IPTablesPersistEnabled && cur.IPTablesPersistMode != "webops" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					fmt.Sprintf("检测到宿主机已启用防火墙持久化 (%s)，为避免冲突，WebOps 不再介入", cur.IPTablesPersistMode),
+					fmt.Sprintf("Host already has firewall persistence enabled (%s); WebOps will not override existing config", cur.IPTablesPersistMode)))
+			}
+			safeLines := BuildSafeIPTablesUserRestore(cur.RawIPTablesSave, cur.IPTablesChains, cur.DockerUserRules, cur.DockerRunning)
+			if len(safeLines) == 0 {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					"未能生成可持久化的宿主机用户策略规则，请先刷新防火墙状态",
+					"Unable to build user-policy iptables restore script; please refresh firewall state first"))
+			}
+			restoreBody := "#!/bin/sh\nset -e\n" + strings.Join(safeLines, "\n") + "\n"
+			b64 := base64.StdEncoding.EncodeToString([]byte(restoreBody))
+			script := fmt.Sprintf(`mkdir -p /etc/webops
+printf '%%s' %s | base64 -d > /etc/webops/iptables-user.sh
+chmod 755 /etc/webops/iptables-user.sh
+cat > /etc/systemd/system/webops-iptables-firewall.service << 'EOF'
+[Unit]
+Description=WebOps Host iptables User-Policy Persistence
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/webops/iptables-user.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload && systemctl reenable webops-iptables-firewall.service && systemctl restart webops-iptables-firewall.service`, shellQuote(b64))
+			return script, "host iptables systemd persistence", nil
+		}
 		table, err := validateTable(req.Table)
 		if err != nil {
 			return "", "", err
@@ -1149,6 +1321,11 @@ if command -v systemctl >/dev/null 2>&1; then systemctl enable nftables 2>/dev/n
 			return strings.Join(cmds, " && "), fmt.Sprintf("DOCKER-USER restrict %s/%s", req.Port, proto), nil
 
 		case "install_docker_persist":
+			if cur.DockerPersistMode == "system" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					"检测到宿主机已通过系统服务持久化 DOCKER-USER 规则，为避免冲突，WebOps 不再介入",
+					"Host already persists DOCKER-USER via system service; WebOps will not override existing config"))
+			}
 			script := `mkdir -p /etc/webops
 iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules
 cat > /usr/local/sbin/webops-restore-docker-user.sh << 'EOF'
@@ -1173,6 +1350,7 @@ cat > /etc/systemd/system/webops-docker-firewall.service << 'EOF'
 Description=WebOps DOCKER-USER Firewall Persistence
 After=docker.service network-online.target
 Requires=docker.service
+PartOf=docker.service
 
 [Service]
 Type=oneshot
@@ -1180,10 +1358,21 @@ ExecStart=/usr/local/sbin/webops-restore-docker-user.sh
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target docker.service
 EOF
-systemctl daemon-reload && systemctl enable webops-docker-firewall.service`
+systemctl daemon-reload && systemctl reenable webops-docker-firewall.service && systemctl restart webops-docker-firewall.service`
 			return script, "DOCKER-USER systemd persistence", nil
+
+		case "disable_docker_persist":
+			if cur.DockerPersistMode == "system" && !req.ForceOverride {
+				return "", "", fmt.Errorf("%s", i18n.L(lang,
+					"当前 DOCKER-USER 持久化由系统服务管理，WebOps 不会关闭用户已有系统配置",
+					"DOCKER-USER persistence is managed by host system service; WebOps refuses to disable existing system config"))
+			}
+			script := `if command -v systemctl >/dev/null 2>&1; then systemctl disable --now webops-docker-firewall.service 2>/dev/null || true; fi
+rm -f /etc/systemd/system/webops-docker-firewall.service /usr/local/sbin/webops-restore-docker-user.sh /etc/webops/docker-user.rules
+if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi`
+			return script, "DOCKER-USER disable systemd persistence", nil
 
 		default:
 			return "", "", fmt.Errorf("unsupported docker_user action: %s", req.Action)
@@ -1460,22 +1649,69 @@ func (m *Manager) executeWithCommitConfirm(
 	if confirmTimeoutSec > 0 {
 		token = uuid.NewString()[:12]
 		remoteDir = "/tmp/.webops-fw-" + token
-		// Backup current state on host, arm background auto-rollback watchdog, then apply change
+		hasManagedIPT := curState.DockerRunning || curState.K8sDetected || HasManagedIPTablesChains(curState.IPTablesChains)
+		// Backup current user-policy state on host, arm background auto-rollback watchdog, then apply change
 		backupCmd := "iptables-save > \"$DIR/iptables.bak\" 2>/dev/null || true"
 		restoreCmd := "if [ -s \"$DIR/iptables.bak\" ]; then iptables-restore < \"$DIR/iptables.bak\" 2>/dev/null || true; fi"
 		if curState.FirewalldActive {
-			restoreCmd = "firewall-cmd --reload 2>/dev/null || true; " + restoreCmd
+			// On firewalld hosts, reload reverts runtime zone edits; only restore DOCKER-USER without touching Docker nat/DOCKER chains
+			duRestore := []string{
+				"firewall-cmd --reload 2>/dev/null || true",
+			}
+			if curState.DockerRunning || len(curState.DockerUserRules) > 0 {
+				duRestore = append(duRestore,
+					"iptables -t filter -N DOCKER-USER 2>/dev/null || true",
+					"(iptables -t filter -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -t filter -I FORWARD 1 -j DOCKER-USER)",
+					"iptables -t filter -F DOCKER-USER",
+				)
+				for _, r := range curState.DockerUserRules {
+					if spec := strings.TrimSpace(r.RawSpec); spec != "" {
+						duRestore = append(duRestore, "iptables -t filter -A DOCKER-USER "+spec)
+					}
+				}
+				duRestore = append(duRestore, "(iptables -t filter -C DOCKER-USER -j RETURN 2>/dev/null || iptables -t filter -A DOCKER-USER -j RETURN)")
+			}
+			backupCmd = ":"
+			restoreCmd = strings.Join(duRestore, "\n  ")
 		} else if curState.PrimaryEngine == "nftables" && curState.NFTablesAvailable {
-			if curState.DockerRunning || curState.K8sDetected {
+			if hasManagedIPT {
 				safeBak := BuildSafeNFTUserTableRestore(curState.RawNFTablesRuleset, curState.NFTablesTables)
+				var nftRbParts []string
 				if safeBak != "" {
 					b64 := base64.StdEncoding.EncodeToString([]byte(safeBak + "\n"))
 					backupCmd = fmt.Sprintf("printf '%%s' %s | base64 -d > \"$DIR/nft.bak\"", shellQuote(b64))
-					restoreCmd = "if [ -s \"$DIR/nft.bak\" ]; then nft -f \"$DIR/nft.bak\" 2>/dev/null || true; fi"
+					nftRbParts = append(nftRbParts, "if [ -s \"$DIR/nft.bak\" ]; then nft -f \"$DIR/nft.bak\" 2>/dev/null || true; fi")
+				} else {
+					backupCmd = ":"
+				}
+				if curState.DockerRunning || len(curState.DockerUserRules) > 0 {
+					nftRbParts = append(nftRbParts,
+						"iptables -t filter -N DOCKER-USER 2>/dev/null || true",
+						"(iptables -t filter -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -t filter -I FORWARD 1 -j DOCKER-USER)",
+						"iptables -t filter -F DOCKER-USER",
+					)
+					for _, r := range curState.DockerUserRules {
+						if spec := strings.TrimSpace(r.RawSpec); spec != "" {
+							nftRbParts = append(nftRbParts, "iptables -t filter -A DOCKER-USER "+spec)
+						}
+					}
+					nftRbParts = append(nftRbParts, "(iptables -t filter -C DOCKER-USER -j RETURN 2>/dev/null || iptables -t filter -A DOCKER-USER -j RETURN)")
+				}
+				if len(nftRbParts) > 0 {
+					restoreCmd = strings.Join(nftRbParts, "\n  ")
 				}
 			} else {
 				backupCmd = "printf 'flush ruleset\\n' > \"$DIR/nft.bak\" && nft -s list ruleset >> \"$DIR/nft.bak\" 2>/dev/null || true"
 				restoreCmd = "if [ -s \"$DIR/nft.bak\" ]; then nft -f \"$DIR/nft.bak\" 2>/dev/null || true; fi"
+			}
+		} else if hasManagedIPT && curState.RawIPTablesSave != "" {
+			// Docker/K8s-safe iptables rollback: restore only user-managed chains (INPUT, OUTPUT, DOCKER-USER, custom & manual nat)
+			// so containers started during the 60s confirmation window are never disrupted.
+			safeIPTRestore := BuildSafeIPTablesUserRestore(curState.RawIPTablesSave, curState.IPTablesChains, curState.DockerUserRules, curState.DockerRunning)
+			if len(safeIPTRestore) > 0 {
+				b64 := base64.StdEncoding.EncodeToString([]byte(strings.Join(safeIPTRestore, "\n") + "\n"))
+				backupCmd = fmt.Sprintf("printf '%%s' %s | base64 -d > \"$DIR/ipt-restore.sh\" && chmod 700 \"$DIR/ipt-restore.sh\"", shellQuote(b64))
+				restoreCmd = "if [ -x \"$DIR/ipt-restore.sh\" ]; then sh \"$DIR/ipt-restore.sh\" 2>/dev/null || true; fi"
 			}
 		}
 		script = fmt.Sprintf(`set -e
@@ -1554,6 +1790,7 @@ echo "__WEBOPS_APPLIED__"`,
 	}
 
 	// Immediate mode (confirmTimeoutSec == 0):
+	m.syncWebOpsPersistenceIfInstalled(ctx, host, newState, useSudo)
 	var snap *model.FirewallSnapshot
 	if targetSnapshotID != "" {
 		// Switching to an existing version: move ACTIVE pointer directly without creating a duplicate copy!
@@ -1618,11 +1855,8 @@ func (m *Manager) ConfirmPending(ctx context.Context, host *model.Host, token, l
 	}
 
 	useSudo := resolveUseSudo(useSudoOverride, job.UseSudo)
-	// Remove remote pending marker & persist DOCKER-USER rules if persistence unit exists
-	cmd := fmt.Sprintf(`rm -rf %s
-if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
-  iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules 2>/dev/null || true
-fi`, shellQuote(job.RemoteDir))
+	// Remove remote pending marker
+	cmd := fmt.Sprintf(`rm -rf %s`, shellQuote(job.RemoteDir))
 	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(ctx, host, cmd, useSudo)
 
 	if job.TargetSnapshotID != "" {
@@ -1632,6 +1866,7 @@ fi`, shellQuote(job.RemoteDir))
 		if err != nil {
 			return nil, err
 		}
+		m.syncWebOpsPersistenceIfInstalled(ctx, host, st, useSudo)
 		st.Drifted = false
 		return st, nil
 	}
@@ -1641,6 +1876,7 @@ fi`, shellQuote(job.RemoteDir))
 	if err != nil {
 		return nil, err
 	}
+	m.syncWebOpsPersistenceIfInstalled(ctx, host, st, useSudo)
 	if activeSnap, aerr := m.store.GetActiveFirewallSnapshot(host.ID); aerr == nil && activeSnap != nil {
 		activeHash := activeSnap.ConfigHash
 		if activeSnap.RawBackup != "" {
@@ -1660,6 +1896,65 @@ fi`, shellQuote(job.RemoteDir))
 		st.Drifted = false
 	}
 	return st, nil
+}
+
+// syncWebOpsPersistenceIfInstalled refreshes ONLY WebOps's own systemd persistence files
+// (/etc/webops/docker-user.rules and /etc/webops/iptables-user.sh) when the user has
+// explicitly opted into WebOps-managed persistence units. It never modifies OS/user configs
+// such as /etc/iptables/rules.v4, /etc/sysconfig/iptables, /etc/nftables.conf, or firewalld XMLs.
+func (m *Manager) syncWebOpsPersistenceIfInstalled(ctx context.Context, host *model.Host, state *model.FirewallState, useSudo bool) {
+	if state == nil || m.sshMgr == nil {
+		return
+	}
+	var cmds []string
+	if state.DockerPersistMode == "webops" {
+		cmds = append(cmds, `if [ -f /etc/systemd/system/webops-docker-firewall.service ]; then
+  mkdir -p /etc/webops
+  iptables-save -t filter | awk '/^:DOCKER-USER/ || /^-A DOCKER-USER /' > /etc/webops/docker-user.rules 2>/dev/null || true
+fi`)
+	}
+	if state.IPTablesPersistMode == "webops" && strings.TrimSpace(state.RawIPTablesSave) != "" {
+		safeLines := BuildSafeIPTablesUserRestore(state.RawIPTablesSave, state.IPTablesChains, state.DockerUserRules, state.DockerRunning)
+		if len(safeLines) > 0 {
+			body := "#!/bin/sh\nset -e\n" + strings.Join(safeLines, "\n") + "\n"
+			b64 := base64.StdEncoding.EncodeToString([]byte(body))
+			cmds = append(cmds, fmt.Sprintf(`if [ -f /etc/systemd/system/webops-iptables-firewall.service ]; then
+  mkdir -p /etc/webops
+  printf '%%s' %s | base64 -d > /etc/webops/iptables-user.sh
+  chmod 755 /etc/webops/iptables-user.sh
+fi`, shellQuote(b64)))
+		}
+	}
+	if state.NFTablesPersistMode == "webops" {
+		hasManagedNFT := state.DockerRunning || state.K8sDetected || state.FirewalldActive || HasManagedIPTablesChains(state.IPTablesChains)
+		if !hasManagedNFT {
+			for _, t := range state.NFTablesTables {
+				if t.ManagedBy != "" {
+					hasManagedNFT = true
+					break
+				}
+			}
+		}
+		if hasManagedNFT {
+			if safeNFT := BuildSafeNFTUserTableRestore(state.RawNFTablesRuleset, state.NFTablesTables); strings.TrimSpace(safeNFT) != "" {
+				b64 := base64.StdEncoding.EncodeToString([]byte("#!/usr/sbin/nft -f\n# webops-managed-nftables-persist\n" + safeNFT + "\n"))
+				cmds = append(cmds, fmt.Sprintf(`if [ -f /etc/nftables.conf ] && grep -q 'webops-managed-nftables-persist' /etc/nftables.conf 2>/dev/null; then
+  printf '%%s' %s | base64 -d > /etc/nftables.conf
+fi`, shellQuote(b64)))
+			}
+		} else {
+			cmds = append(cmds, `if [ -f /etc/nftables.conf ] && grep -q 'webops-managed-nftables-persist' /etc/nftables.conf 2>/dev/null; then
+  printf '#!/usr/sbin/nft -f\n# webops-managed-nftables-persist\nflush ruleset\n' > /etc/nftables.conf
+  nft list ruleset >> /etc/nftables.conf 2>/dev/null || true
+fi`)
+		}
+	}
+	if len(cmds) == 0 {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, _, _, _ = m.sshMgr.ExecOutputWithSudo(sctx, host, strings.Join(cmds, "\n"), useSudo)
 }
 
 // RollbackPending immediately triggers the remote backup rollback and clears the pending change.
@@ -1792,29 +2087,9 @@ func (m *Manager) SwitchVersion(ctx context.Context, host *model.Host, snapshotI
 			restoreCmds = append(restoreCmds, "(iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)")
 		}
 	} else if !curState.FirewalldActive && strings.TrimSpace(payload.IPTablesRaw) != "" {
-		if curState.K8sDetected || curState.DockerRunning {
-			// Safe partial restore: preserve live KUBE-* / CNI / DOCKER dynamic chains and only restore user INPUT & DOCKER-USER rules
-			snapChains := ParseIPTablesSave(payload.IPTablesRaw)
-			for _, ch := range snapChains {
-				if ch.Table == "filter" && (ch.Name == "INPUT" || ch.Name == "DOCKER-USER") {
-					if ch.Name == "DOCKER-USER" {
-						restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true")
-					}
-					restoreCmds = append(restoreCmds, fmt.Sprintf("iptables -t filter -F %s", ch.Name))
-					for _, r := range ch.Rules {
-						if strings.TrimSpace(r.RawSpec) != "" {
-							restoreCmds = append(restoreCmds, fmt.Sprintf("iptables -t filter -A %s %s", ch.Name, r.RawSpec))
-						}
-					}
-					if ch.Name == "DOCKER-USER" {
-						restoreCmds = append(restoreCmds, "(iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN)")
-					}
-				}
-			}
-		} else {
-			b64 := base64.StdEncoding.EncodeToString([]byte(payload.IPTablesRaw))
-			restoreCmds = append(restoreCmds, fmt.Sprintf("printf '%%s' %s | base64 -d | iptables-restore", shellQuote(b64)))
-		}
+		// Always restore via lossless user-policy-plane builder (handles INPUT, OUTPUT, DOCKER-USER,
+		// custom user chains, and non-Docker manual nat/FORWARD rules without ever wiping Docker/K8s chains).
+		restoreCmds = append(restoreCmds, BuildSafeIPTablesUserRestore(payload.IPTablesRaw, curState.IPTablesChains, payload.DockerUser, curState.DockerRunning)...)
 	} else if curState.DockerRunning && (len(payload.DockerUser) > 0 || len(curState.DockerUserRules) > 0) {
 		restoreCmds = append(restoreCmds, "iptables -N DOCKER-USER 2>/dev/null || true", "(iptables -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -I FORWARD 1 -j DOCKER-USER)", "iptables -F DOCKER-USER")
 		for _, r := range payload.DockerUser {

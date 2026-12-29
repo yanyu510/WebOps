@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Cpu,
+  Flame,
   HardDrive,
   RefreshCw,
   Zap,
@@ -16,6 +17,7 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api/client';
+import { PerfDiagWorkbench } from '../components/monitor/PerfDiagWorkbench';
 import { useI18n } from '../i18n';
 import { useAppStore } from '../stores/appStore';
 import { useTheme } from '../stores/themeStore';
@@ -26,10 +28,17 @@ export const MonitorPage: React.FC = () => {
   const { overview, hosts } = useAppStore();
   const { locale, L } = useI18n();
   const { isDark } = useTheme();
+  const [activeTab, setActiveTab] = useState<'overview' | 'perf'>('overview');
   const [selectedHostId, setSelectedHostId] = useState<string>('');
+  const [perfTarget, setPerfTarget] = useState<{ hostId?: string; pid?: number | null; mode?: 'cpu' | 'memory' } | null>(null);
   const [minutes, setMinutes] = useState(30);
   const [history, setHistory] = useState<MetricSample[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+
+  const openPerfDiag = (hostId: string, mode: 'cpu' | 'memory' = 'cpu', pid: number | null = null) => {
+    setPerfTarget({ hostId, mode, pid });
+    setActiveTab('perf');
+  };
 
   const hostRows = overview?.hosts || hosts.map((h) => ({ host: h, metric: undefined }));
 
@@ -88,32 +97,81 @@ export const MonitorPage: React.FC = () => {
   };
 
   return (
-    <div className="ops-canvas flex-1 overflow-y-auto p-6">
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+    <div className="ops-canvas flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3.5">
         <div>
-          <h1 style={{ color: 'var(--text-primary)' }} className="text-[20px] font-bold tracking-tight">
+          <h1 style={{ color: 'var(--text-primary)' }} className="text-[18px] font-bold tracking-tight">
             {L('多机实时状态监控', 'Multi-Host Live Monitoring')}
           </h1>
-          <p style={{ color: 'var(--text-muted)' }} className="mt-0.5 text-[13.5px]">
+          <p style={{ color: 'var(--text-muted)' }} className="mt-0.5 text-[12.5px]">
             {L(
-              '无 Agent 探针采集集群 CPU、内存、磁盘、网络吞吐、负载、进程与 NVIDIA GPU 状态',
-              'Agentless SSH probes for CPU, memory, disk, network throughput, load, processes, and NVIDIA GPUs'
+              '无 Agent 集群监控与线上高 CPU（火焰图）/ 高内存泄漏深度排查工作台',
+              'Agentless cluster monitoring with online High-CPU (Flame Graph) & Memory Leak profiling'
             )}
           </p>
         </div>
-        <button
-          onClick={handleRefresh}
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text-secondary)',
-          }}
-          className="flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-[13px] font-medium hover:border-sky-500/50"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
-          {L('立即采样', 'Sample Now')}
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5 text-[13px]">
+            <button
+              type="button"
+              onClick={() => setActiveTab('overview')}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+                activeTab === 'overview'
+                  ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-sm'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              {L('集群监控总览', 'Cluster Overview')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedHostId && !perfTarget) {
+                  setPerfTarget({ hostId: selectedHostId, mode: 'cpu' });
+                }
+                setActiveTab('perf');
+              }}
+              className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition ${
+                activeTab === 'perf'
+                  ? 'bg-[var(--bg-surface)] text-orange-400 shadow-sm'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Flame className="h-3.5 w-3.5" />
+              {L('高 CPU / 内存排查', 'CPU & Memory Profiler')}
+            </button>
+          </div>
+
+          {activeTab === 'overview' && (
+            <button
+              onClick={handleRefresh}
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-secondary)',
+              }}
+              className="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium hover:border-sky-500/50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-sky-400' : ''}`} />
+              {L('立即采样', 'Sample Now')}
+            </button>
+          )}
+        </div>
       </div>
+
+      {activeTab === 'perf' ? (
+        <div className="flex min-h-0 flex-1 overflow-hidden p-4">
+          <PerfDiagWorkbench
+            initialHostId={perfTarget?.hostId || selectedHostId}
+            initialPid={perfTarget?.pid ?? null}
+            initialMode={perfTarget?.mode}
+            onConsumeInitialTarget={() => setPerfTarget(null)}
+          />
+        </div>
+      ) : (
+        <div className="flex-1 overflow-y-auto p-6">
 
       {/* All Hosts Real-Time Table */}
       <div className="ops-card mb-6 overflow-hidden rounded-xl">
@@ -129,6 +187,7 @@ export const MonitorPage: React.FC = () => {
                 <th className="px-3 py-2.5">Load (1/5/15)</th>
                 <th className="px-3 py-2.5">GPU</th>
                 <th className="px-3 py-2.5">{L('运行时长', 'Uptime')}</th>
+                <th className="px-3 py-2.5 text-right">{L('排查', 'Diagnose')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
@@ -183,6 +242,24 @@ export const MonitorPage: React.FC = () => {
                     </td>
                     <td className="px-3 py-2.5 font-mono" style={{ color: 'var(--text-muted)' }}>
                       {metric ? formatUptime(metric.uptimeSeconds) : '-'}
+                    </td>
+                    <td className="px-3 py-2.5 text-right" onClick={(ev) => ev.stopPropagation()}>
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openPerfDiag(host.id, 'cpu')}
+                          className="rounded border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-400 hover:bg-sky-500/20"
+                        >
+                          CPU
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPerfDiag(host.id, 'memory')}
+                          className="rounded border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-400 hover:bg-indigo-500/20"
+                        >
+                          {L('内存', 'Mem')}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -353,6 +430,7 @@ export const MonitorPage: React.FC = () => {
                       <th className="py-1.5 pr-2">CPU%</th>
                       <th className="py-1.5 pr-2">MEM%</th>
                       <th className="py-1.5">CMD</th>
+                      <th className="py-1.5 text-right">{L('下钻', 'Inspect')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/50">
@@ -362,7 +440,16 @@ export const MonitorPage: React.FC = () => {
                         <td className="py-1.5 pr-2" style={{ color: 'var(--text-secondary)' }}>{p.user}</td>
                         <td className="py-1.5 pr-2 text-sky-400">{p.cpuPct.toFixed(1)}</td>
                         <td className="py-1.5 pr-2" style={{ color: 'var(--text-secondary)' }}>{p.memPct.toFixed(1)}</td>
-                        <td className="max-w-[180px] truncate py-1.5" style={{ color: 'var(--text-primary)' }}>{p.command}</td>
+                        <td className="max-w-[160px] truncate py-1.5" style={{ color: 'var(--text-primary)' }}>{p.command}</td>
+                        <td className="py-1.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => openPerfDiag(selectedEntry.host.id, p.memPct > p.cpuPct ? 'memory' : 'cpu', p.pid)}
+                            className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 font-sans text-[11px] text-orange-400 hover:border-orange-500/50 hover:bg-orange-500/10"
+                          >
+                            {L('深挖', 'Profile')}
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -370,6 +457,8 @@ export const MonitorPage: React.FC = () => {
               </div>
             </div>
           </div>
+        </div>
+      )}
         </div>
       )}
     </div>

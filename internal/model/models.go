@@ -429,10 +429,15 @@ type FirewallState struct {
 	NFTablesActive     bool                 `json:"nftablesActive"`
 	IPTablesAvailable  bool                 `json:"iptablesAvailable"`
 	IPTablesVariant    string               `json:"iptablesVariant,omitempty"` // nf_tables, legacy
-	UFWActive          bool                 `json:"ufwActive"`
-	DockerRunning      bool                 `json:"dockerRunning"`
-	DockerPersistUnit  bool                 `json:"dockerPersistUnit"`
-	K8sDetected        bool                 `json:"k8sDetected"`
+	UFWActive              bool                 `json:"ufwActive"`
+	DockerRunning          bool                 `json:"dockerRunning"`
+	DockerPersistUnit      bool                 `json:"dockerPersistUnit"`
+	DockerPersistMode      string               `json:"dockerPersistMode,omitempty"` // webops, system, none
+	IPTablesPersistEnabled bool                 `json:"iptablesPersistEnabled"`
+	IPTablesPersistMode    string               `json:"iptablesPersistMode,omitempty"` // firewalld, ufw, netfilter-persistent, iptables-service, webops, none
+	NFTablesPersistEnabled bool                 `json:"nftablesPersistEnabled"`
+	NFTablesPersistMode    string               `json:"nftablesPersistMode,omitempty"` // webops, nftables.service, none
+	K8sDetected            bool                 `json:"k8sDetected"`
 	Zones              []FirewalldZone      `json:"zones"`
 	NFTablesTables     []NFTablesTable      `json:"nftablesTables"`
 	IPTablesChains     []IPTablesChain      `json:"iptablesChains"`

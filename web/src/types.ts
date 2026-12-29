@@ -491,6 +491,11 @@ export interface FirewallState {
   ufwActive: boolean;
   dockerRunning: boolean;
   dockerPersistUnit: boolean;
+  dockerPersistMode?: 'webops' | 'system' | 'none' | string;
+  iptablesPersistEnabled?: boolean;
+  iptablesPersistMode?: 'firewalld' | 'ufw' | 'netfilter-persistent' | 'iptables-service' | 'webops' | 'none' | string;
+  nftablesPersistEnabled?: boolean;
+  nftablesPersistMode?: 'webops' | 'nftables.service' | 'none' | string;
   k8sDetected: boolean;
   zones: FirewalldZone[];
   nftablesTables: NFTablesTable[];
@@ -1475,6 +1480,208 @@ export interface NetDebugProtoServerSession {
   realm?: string;
   requireAuth?: boolean;
   responseCode?: number;
+}
+
+// ---------- Online High-CPU, Flame Graph & High-Memory / Leak Diagnostics ----------
+
+export interface CPUBreakdown {
+  totalPct: number;
+  userPct: number;
+  sysPct: number;
+  iowaitPct: number;
+  irqPct: number;
+  softirqPct: number;
+  stealPct: number;
+  idlePct: number;
+}
+
+export interface CoreCPUStat {
+  core: number;
+  totalPct: number;
+  userPct: number;
+  sysPct: number;
+  iowaitPct: number;
+}
+
+export interface MemoryBreakdown {
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  anonBytes: number;
+  cacheBytes: number;
+  buffersBytes: number;
+  slabBytes: number;
+  sReclaimableBytes: number;
+  sUnreclaimBytes: number;
+  shmemBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+}
+
+export interface OOMEvent {
+  timestamp?: string;
+  process?: string;
+  pid?: number;
+  rawLine: string;
+}
+
+export interface PerfProcess {
+  pid: number;
+  ppid: number;
+  user: string;
+  comm: string;
+  state: string;
+  cpuPct: number;
+  userCpuPct: number;
+  sysCpuPct: number;
+  memPct: number;
+  rssBytes: number;
+  vszBytes: number;
+  swapBytes: number;
+  oomScore: number;
+  threads: number;
+  nice: number;
+  runtime: 'java' | 'go' | 'python' | 'node' | 'mysql' | 'redis' | 'nginx' | 'postgres' | 'native' | string;
+  containerId?: string;
+  containerName?: string;
+  cmdline: string;
+}
+
+export interface ProfilerToolsAvailability {
+  perf: boolean;
+  strace: boolean;
+  jstack: boolean;
+  jstat: boolean;
+  jcmd: boolean;
+  jmap: boolean;
+  asprof: boolean;
+  pyspy: boolean;
+  curl: boolean;
+  docker: boolean;
+}
+
+export interface HostPerfOverview {
+  hostId: string;
+  hostName: string;
+  os: string;
+  cpuCores: number;
+  sampleSec: number;
+  cpu: CPUBreakdown;
+  perCore: CoreCPUStat[];
+  contextSwSec: number;
+  procsRunning: number;
+  procsBlocked: number;
+  load1: number;
+  load5: number;
+  load15: number;
+  memory: MemoryBreakdown;
+  oomEvents: OOMEvent[];
+  processes: PerfProcess[];
+  tools: ProfilerToolsAvailability;
+  warnings: string[];
+  collectedAt: string;
+}
+
+export interface PerfThread {
+  tid: number;
+  hexTid: string;
+  name: string;
+  state: string;
+  cpuPct: number;
+  userCpuPct: number;
+  sysCpuPct: number;
+  volCtx: number;
+  nonVolCtx: number;
+}
+
+export interface ProcessMemRegion {
+  name: string;
+  kind: 'heap' | 'anon' | 'stack' | 'lib' | 'deleted' | 'file' | string;
+  rssKb: number;
+  pssKb: number;
+  privateDirtyKb: number;
+  swapKb: number;
+  count: number;
+}
+
+export interface ProcessMemoryDetail {
+  rssKb: number;
+  pssKb: number;
+  privateDirtyKb: number;
+  privateCleanKb: number;
+  sharedDirtyKb: number;
+  anonKb: number;
+  shmemKb: number;
+  swapKb: number;
+  vmPeakKb: number;
+  vmSizeKb: number;
+  vmHwmKb: number;
+  regions: ProcessMemRegion[];
+}
+
+export interface ProcessCgroupStats {
+  cpuThrottledCount: number;
+  cpuThrottledUsec: number;
+  memCurrentBytes: number;
+  memMaxBytes: number;
+  memOomKills: number;
+}
+
+export interface ProcessDetailResult {
+  hostId: string;
+  pid: number;
+  ppid: number;
+  user: string;
+  comm: string;
+  state: string;
+  nice: number;
+  exe?: string;
+  cwd?: string;
+  cmdline: string;
+  runtime: string;
+  containerId?: string;
+  containerName?: string;
+  wchan?: string;
+  threadCount: number;
+  oomScore: number;
+  readBytes: number;
+  writeBytes: number;
+  fdCount: number;
+  fdLimit?: string;
+  fdByType: Record<string, number>;
+  deletedFiles: string[];
+  threads: PerfThread[];
+  memory: ProcessMemoryDetail;
+  cgroup: ProcessCgroupStats;
+  warnings: string[];
+  collectedAt: string;
+}
+
+export interface FoldedStack {
+  stack: string;
+  samples: number;
+}
+
+export interface FlameHotspot {
+  frame: string;
+  selfSamples: number;
+  selfPct: number;
+  totalSamples: number;
+  totalPct: number;
+}
+
+export interface ProcessProfileResult {
+  kind: string;
+  pid: number;
+  engine: string;
+  durationMs: number;
+  totalSamples?: number;
+  stacks?: FoldedStack[];
+  hotspots?: FlameHotspot[];
+  output: string;
+  truncated?: boolean;
+  warnings?: string[];
+  collectedAt: string;
 }
 
 
