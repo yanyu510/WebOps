@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { buildWsUrl } from './api/client';
+import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { buildWsUrl, refreshSession } from './api/client';
 import { getBasePath } from './utils/basePath';
+import { getIdleTimeoutMs, startSessionActivityMonitor } from './utils/sessionActivity';
 import { GlobalFeedback } from './components/GlobalFeedback';
 import { Layout } from './components/Layout';
+import { toast } from './stores/feedbackStore';
 import { AuditLogsPage } from './pages/AuditLogs';
 import { Dashboard } from './pages/Dashboard';
 import { FilesPage } from './pages/Files';
@@ -66,6 +68,34 @@ const MonitorStreamBridge: React.FC = () => {
   return null;
 };
 
+const SessionIdleGuard: React.FC = () => {
+  const user = useAppStore((s) => s.user);
+  const logout = useAppStore((s) => s.logout);
+  const navigate = useNavigate();
+  const { L } = useI18n();
+
+  useEffect(() => {
+    if (!user) return;
+    return startSessionActivityMonitor({
+      onIdleTimeout: () => {
+        const mins = Math.max(1, Math.round(getIdleTimeoutMs() / 60000));
+        toast.warning(
+          L(
+            `已连续 ${mins} 分钟无前台操作，为保障安全已自动退出登录`,
+            `Signed out automatically after ${mins} minutes of inactivity`
+          ),
+          7000
+        );
+        logout();
+        navigate('/login', { replace: true });
+      },
+      onSilentKeepalive: () => refreshSession(),
+    });
+  }, [user, logout, navigate, L]);
+
+  return null;
+};
+
 export const App: React.FC = () => {
   const { initialized, user, loadingAuth, checkAuth } = useAppStore();
   const { t } = useI18n();
@@ -85,6 +115,7 @@ export const App: React.FC = () => {
   return (
     <BrowserRouter basename={getBasePath() || undefined}>
       <GlobalFeedback />
+      <SessionIdleGuard />
       <MonitorStreamBridge />
       <Routes>
         <Route
@@ -121,6 +152,7 @@ export const App: React.FC = () => {
           <Route path="terminal" element={null} />
           <Route path="files" element={<FilesPage />} />
           <Route path="monitor" element={<MonitorPage />} />
+          <Route path="docker" element={null} />
           <Route path="network" element={<NetworkPage />} />
           <Route path="netdebug" element={null} />
           <Route path="middleware" element={null} />

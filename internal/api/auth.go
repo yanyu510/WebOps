@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -116,7 +117,24 @@ func (s *Server) handleSetupStatus(c *gin.Context) {
 	})
 }
 
+var (
+	dummyBcryptOnce sync.Once
+	dummyBcryptHash string
+)
+
+func getDummyBcryptHash() string {
+	dummyBcryptOnce.Do(func() {
+		if h, err := crypto.HashPassword("W3bOps!DummyTimingGuard#2026"); err == nil {
+			dummyBcryptHash = h
+		}
+	})
+	return dummyBcryptHash
+}
+
 func (s *Server) handleSetupInit(c *gin.Context) {
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+
 	n, err := s.store.CountUsers()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -264,7 +282,40 @@ func (s *Server) handleLogin(c *gin.Context) {
 	}
 
 	user, err := s.store.GetUserByUsername(username)
-	if err == nil && user.PasskeyOnly {
+	if err != nil {
+		// Equalize response timing with a dummy bcrypt check so missing usernames cannot be enumerated
+		_ = crypto.CheckPassword(getDummyBcryptHash(), req.Password)
+		s.recordAuthFailure(clientIP, username)
+		_ = s.store.InsertAuditLog(&model.AuditLog{
+			Username:      username,
+			Action:        "auth.login",
+			TargetType:    "user",
+			TargetSummary: username,
+			ClientIP:      clientIP,
+			Status:        "failed",
+			CreatedAt:     time.Now().UTC(),
+		})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_credentials")})
+		return
+	}
+	if !crypto.CheckPassword(user.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, username)
+		_ = s.store.InsertAuditLog(&model.AuditLog{
+			UserID:        user.ID,
+			Username:      user.Username,
+			Action:        "auth.login",
+			TargetType:    "user",
+			TargetSummary: user.Username,
+			ClientIP:      clientIP,
+			Status:        "failed",
+			CreatedAt:     time.Now().UTC(),
+		})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_credentials")})
+		return
+	}
+	// Only reveal passkey-only policy AFTER verifying password so unauthenticated callers cannot enumerate passkeyOnly users
+	if user.PasskeyOnly {
+		s.recordAuthFailure(clientIP, username)
 		_ = s.store.InsertAuditLog(&model.AuditLog{
 			UserID:        user.ID,
 			Username:      user.Username,
@@ -280,20 +331,6 @@ func (s *Server) handleLogin(c *gin.Context) {
 			"error":       tr(c, "auth.passkey_only_required"),
 			"passkeyOnly": true,
 		})
-		return
-	}
-	if err != nil || !crypto.CheckPassword(user.PasswordHash, req.Password) {
-		s.recordAuthFailure(clientIP, username)
-		_ = s.store.InsertAuditLog(&model.AuditLog{
-			Username:      username,
-			Action:        "auth.login",
-			TargetType:    "user",
-			TargetSummary: username,
-			ClientIP:      clientIP,
-			Status:        "failed",
-			CreatedAt:     time.Now().UTC(),
-		})
-		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.invalid_credentials")})
 		return
 	}
 
@@ -455,7 +492,15 @@ func (s *Server) handleMe(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": tr(c, "auth.user_not_found")})
 		return
 	}
-	c.JSON(http.StatusOK, u)
+	c.JSON(http.StatusOK, struct {
+		*model.User
+		IdleTimeoutSec    int `json:"idleTimeoutSec"`
+		AccessTokenTTLSec int `json:"accessTokenTtlSec"`
+	}{
+		User:              u,
+		IdleTimeoutSec:    int(s.refreshTokenTTL().Seconds()),
+		AccessTokenTTLSec: int(s.accessTokenTTL().Seconds()),
+	})
 }
 
 func (s *Server) handleIssueTicket(c *gin.Context) {
@@ -665,6 +710,12 @@ func (s *Server) handleLogoutAll(c *gin.Context) {
 }
 
 func (s *Server) handleChangePassword(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
 	var req struct {
 		OldPassword string `json:"oldPassword" binding:"required"`
 		NewPassword string `json:"newPassword" binding:"required"`
@@ -675,9 +726,11 @@ func (s *Server) handleChangePassword(c *gin.Context) {
 	}
 	u, err := s.store.GetUserByID(c.GetString("userId"))
 	if err != nil || !crypto.CheckPassword(u.PasswordHash, req.OldPassword) {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
 		return
 	}
+	s.resetAuthLimit(clientIP, actorName)
 	if pwErr := validatePasswordOrError(c, req.NewPassword, u.Username); pwErr != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": pwErr})
 		return
@@ -736,6 +789,12 @@ func (s *Server) handle2FASetup(c *gin.Context) {
 }
 
 func (s *Server) handle2FAEnable(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
 	var req struct {
 		Password string `json:"password" binding:"required"`
 		Code     string `json:"code" binding:"required"`
@@ -754,6 +813,7 @@ func (s *Server) handle2FAEnable(c *gin.Context) {
 		return
 	}
 	if !crypto.CheckPassword(u.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
 		return
 	}
@@ -764,9 +824,11 @@ func (s *Server) handle2FAEnable(c *gin.Context) {
 	}
 	step, valid := crypto.VerifyTOTPCode(secret, req.Code, time.Now())
 	if !valid {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.mfa_invalid_code")})
 		return
 	}
+	s.resetAuthLimit(clientIP, actorName)
 	secretEnc, err := s.vault.Encrypt(secret)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -811,6 +873,12 @@ func (s *Server) handle2FAEnable(c *gin.Context) {
 }
 
 func (s *Server) handle2FADisable(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
 	var req struct {
 		Password string `json:"password" binding:"required"`
 		Code     string `json:"code" binding:"required"`
@@ -829,14 +897,17 @@ func (s *Server) handle2FADisable(c *gin.Context) {
 		return
 	}
 	if !crypto.CheckPassword(u.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
 		return
 	}
 	verified, _, err := s.verifyUser2FACode(u, req.Code, true)
 	if err != nil || !verified {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.mfa_invalid_code")})
 		return
 	}
+	s.resetAuthLimit(clientIP, actorName)
 	newVer, err := s.store.DisableUserTOTP(u.ID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -868,6 +939,12 @@ func (s *Server) handle2FADisable(c *gin.Context) {
 }
 
 func (s *Server) handle2FARegenerateRecovery(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
 	var req struct {
 		Password string `json:"password" binding:"required"`
 		Code     string `json:"code" binding:"required"`
@@ -886,15 +963,18 @@ func (s *Server) handle2FARegenerateRecovery(c *gin.Context) {
 		return
 	}
 	if !crypto.CheckPassword(u.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
 		return
 	}
 	// Require live TOTP code (not a recovery code) to regenerate recovery codes
 	verified, _, err := s.verifyUser2FACode(u, req.Code, false)
 	if err != nil || !verified {
+		s.recordAuthFailure(clientIP, actorName)
 		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.mfa_invalid_code")})
 		return
 	}
+	s.resetAuthLimit(clientIP, actorName)
 	plainCodes, hashes, err := crypto.GenerateRecoveryCodes(crypto.RecoveryCodeCount)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

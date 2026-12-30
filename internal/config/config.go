@@ -93,20 +93,30 @@ func Load(listenAddr, dataDir string, devMode bool) (*Config, error) {
 		}
 	}
 
-	// Short-lived Access Token TTL (default 15m; configurable via WEBOPS_ACCESS_TTL_MIN, 5..120m)
+	// Idle session / rotating HttpOnly Refresh Token TTL
+	// Default: 30 minutes of inactivity (configurable via WEBOPS_IDLE_TTL_MIN, 5..10080m;
+	// legacy WEBOPS_REFRESH_TTL_DAYS 1..30d is still honored when WEBOPS_IDLE_TTL_MIN is unset).
+	refreshTTL := 30 * time.Minute
+	if rawMin := strings.TrimSpace(os.Getenv("WEBOPS_IDLE_TTL_MIN")); rawMin != "" {
+		if m, err := strconv.Atoi(rawMin); err == nil && m >= 5 && m <= 10080 {
+			refreshTTL = time.Duration(m) * time.Minute
+		}
+	} else if rawDays := strings.TrimSpace(os.Getenv("WEBOPS_REFRESH_TTL_DAYS")); rawDays != "" {
+		if d, err := strconv.Atoi(rawDays); err == nil && d >= 1 && d <= 30 {
+			refreshTTL = time.Duration(d) * 24 * time.Hour
+		}
+	}
+
+	// Short-lived Access Token TTL (default 15m; configurable via WEBOPS_ACCESS_TTL_MIN, 5..120m;
+	// never exceeds refreshTTL so an access token cannot outlive the idle timeout).
 	jwtTTL := 15 * time.Minute
 	if rawMin := strings.TrimSpace(os.Getenv("WEBOPS_ACCESS_TTL_MIN")); rawMin != "" {
 		if m, err := strconv.Atoi(rawMin); err == nil && m >= 5 && m <= 120 {
 			jwtTTL = time.Duration(m) * time.Minute
 		}
 	}
-
-	// Rotating HttpOnly Refresh Token TTL (default 7d; configurable via WEBOPS_REFRESH_TTL_DAYS, 1..30d)
-	refreshTTL := 7 * 24 * time.Hour
-	if rawDays := strings.TrimSpace(os.Getenv("WEBOPS_REFRESH_TTL_DAYS")); rawDays != "" {
-		if d, err := strconv.Atoi(rawDays); err == nil && d >= 1 && d <= 30 {
-			refreshTTL = time.Duration(d) * 24 * time.Hour
-		}
+	if jwtTTL > refreshTTL {
+		jwtTTL = refreshTTL
 	}
 
 	return &Config{

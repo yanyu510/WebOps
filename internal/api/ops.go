@@ -33,6 +33,7 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 	cols, _ := strconv.Atoi(c.DefaultQuery("cols", "100"))
 	rows, _ := strconv.Atoi(c.DefaultQuery("rows", "30"))
 	mwConnID := strings.TrimSpace(c.Query("mwConnId"))
+	dockerContainer := strings.TrimSpace(c.Query("dockerContainer"))
 
 	var startCmd, banner string
 	var cleanupCLI func()
@@ -58,6 +59,19 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 		startCmd = scmd
 		banner = bnr
 		cleanupCLI = cln
+	} else if dockerContainer != "" {
+		shell := strings.TrimSpace(c.DefaultQuery("dockerShell", "auto"))
+		user := strings.TrimSpace(c.Query("dockerUser"))
+		workdir := strings.TrimSpace(c.Query("dockerWorkdir"))
+		useSudo := parseDockerUseSudo(c)
+		scmd, bnr, cln, perr := s.dockerMgr.PrepareExecTerminal(c.Request.Context(), host, dockerContainer, shell, user, workdir, useSudo)
+		if perr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": perr.Error()})
+			return
+		}
+		startCmd = scmd
+		banner = bnr
+		cleanupCLI = cln
 	}
 
 	ws, err := s.upgrader.Upgrade(c.Writer, c.Request, nil)
@@ -67,10 +81,18 @@ func (s *Server) handleTerminalWS(c *gin.Context) {
 		}
 		return
 	}
+	if cleanupCLI != nil {
+		defer cleanupCLI()
+	}
 	defer ws.Close()
 
 	if mwConnID != "" {
 		s.recordAudit(c, "middleware.cli.open", "middleware", fmt.Sprintf("%s (%s)", host.Name, banner), nil, "success")
+		_ = s.sshMgr.ServeTerminalCommand(c.Request.Context(), host, ws, cols, rows, startCmd, banner)
+		return
+	}
+	if dockerContainer != "" {
+		s.recordAudit(c, "docker.container.exec", "docker", fmt.Sprintf("%s (%s)", host.Name, dockerContainer), nil, "success")
 		_ = s.sshMgr.ServeTerminalCommand(c.Request.Context(), host, ws, cols, rows, startCmd, banner)
 		return
 	}
@@ -122,12 +144,17 @@ func (s *Server) handleWriteFile(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": tr(c, "host.not_found")})
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20)
 	var req struct {
 		Path    string `json:"path" binding:"required"`
 		Content string `json:"content"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if len(req.Content) > 2<<20 {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "file content exceeds 2 MiB online edit limit"})
 		return
 	}
 	if err := s.sshMgr.WriteTextFile(c.Request.Context(), host, req.Path, req.Content); err != nil {

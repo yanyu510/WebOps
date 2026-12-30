@@ -945,7 +945,7 @@ OS_NAME=$(uname -s 2>/dev/null || echo Linux)
 echo "===META==="
 echo "OS=$OS_NAME"
 if [ "$OS_NAME" != "Linux" ]; then
-  ps -p "$PID" -o pid=,ppid=,user=,state=,nice=,rss=,vsz=,command= 2>/dev/null || true
+  ps -ww -p "$PID" -o pid=,ppid=,user=,state=,nice=,rss=,vsz=,command= 2>/dev/null || true
   exit 0
 fi
 if [ ! -d "/proc/$PID" ]; then
@@ -958,7 +958,7 @@ echo "CWD=$(readlink -f "/proc/$PID/cwd" 2>/dev/null || true)"
 echo "WCHAN=$(cat "/proc/$PID/wchan" 2>/dev/null || true)"
 echo "OOM_SCORE=$(cat "/proc/$PID/oom_score" 2>/dev/null || echo 0)"
 echo "USER=$(ps -o user= -p "$PID" 2>/dev/null | tr -d ' ')"
-echo "CMDLINE=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | cut -c1-1000)"
+echo "CMDLINE=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | head -c 32768)"
 echo "COMM=$(cat "/proc/$PID/comm" 2>/dev/null || true)"
 CG=$(grep -m1 -oE '(docker-|docker/|containerd-|cri-containerd-|libpod-)[0-9a-f]{12,64}' "/proc/$PID/cgroup" 2>/dev/null | head -n1)
 echo "CG_MATCH=$CG"

@@ -33,7 +33,6 @@ import { useTransferStore } from '../stores/transferStore';
 import type { FileEntry, TransferJob } from '../types';
 import {
   FOLDER_INPUT_ATTRS,
-  buildUploadFormData,
   extractDroppedFiles,
   filterReadableFiles,
   getFileRelativePath,
@@ -59,6 +58,8 @@ export const FilesPage: React.FC = () => {
   const [loadingDir, setLoadingDir] = useState(false);
   const [sftpErr, setSftpErr] = useState('');
   const [uploadingSingle, setUploadingSingle] = useState(false);
+  const [sftpChunkedJobId, setSftpChunkedJobId] = useState<string | null>(null);
+  const sftpChunkedRefreshedRef = useRef<string | null>(null);
   const [sftpDragOver, setSftpDragOver] = useState(false);
   const sftpDragDepthRef = useRef(0);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
@@ -104,6 +105,8 @@ export const FilesPage: React.FC = () => {
 
   const activeJob: TransferJob | null =
     jobHistory.find((j) => j.id === activeJobId) || jobHistory[0] || null;
+  const sftpChunkedJob: TransferJob | null =
+    sftpChunkedJobId ? jobHistory.find((j) => j.id === sftpChunkedJobId) || null : null;
 
   // ---- Tab 3: Multi-Host Batch Download state ----
   const [dlHostIds, setDlHostIds] = useState<string[]>([]);
@@ -155,7 +158,25 @@ export const FilesPage: React.FC = () => {
     }
   }, [activeTab, fetchJobs]);
 
-  // Single-host actions (supports both files and recursive folders)
+  // Auto-refresh SFTP directory when a single-host >4MB chunked upload completes
+  useEffect(() => {
+    if (!sftpChunkedJob || !sftpHostId) return;
+    if (
+      (sftpChunkedJob.status === 'completed' || sftpChunkedJob.status === 'partial_failed') &&
+      sftpChunkedRefreshedRef.current !== sftpChunkedJob.id
+    ) {
+      sftpChunkedRefreshedRef.current = sftpChunkedJob.id;
+      void loadDirectory(sftpHostId, curPath);
+      toast.success(
+        L(
+          `分片上传完成（${sftpChunkedJob.files.length} 个文件）至 ${sftpChunkedJob.targetDir}`,
+          `Chunked upload finished (${sftpChunkedJob.files.length} file(s)) to ${sftpChunkedJob.targetDir}`
+        )
+      );
+    }
+  }, [sftpChunkedJob?.id, sftpChunkedJob?.status, sftpHostId, curPath]);
+
+  // Single-host actions (supports both files and recursive folders; always uses adaptive resumable chunked upload)
   const handleSingleUpload = async (fileList: FileList | File[] | null) => {
     if (!fileList || !sftpHostId) return;
     const rawFiles = Array.isArray(fileList) ? fileList : Array.from(fileList);
@@ -177,10 +198,24 @@ export const FilesPage: React.FC = () => {
         toast.warning(L('没有可上传的有效文件', 'No readable files to upload'));
         return;
       }
-      const fd = buildUploadFormData(files, curPath);
-      await api.post(`/api/files/${sftpHostId}/upload`, fd);
-      await loadDirectory(sftpHostId, curPath);
-      toast.success(L(`已上传 ${files.length} 个文件至 ${curPath}`, `Uploaded ${files.length} file(s) to ${curPath}`));
+      const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+      const job = await startResumableUpload({
+        hostIds: [sftpHostId],
+        files,
+        targetDir: curPath,
+        conflictPolicy: 'overwrite',
+        relayMode: 'direct',
+        concurrency: 1,
+      });
+      setSftpChunkedJobId(job.id);
+      sftpChunkedRefreshedRef.current = null;
+      toast.info(
+        L(
+          `开始分片上传 ${files.length} 个文件（${formatBytes(totalBytes)}）至 ${curPath}`,
+          `Started chunked upload of ${files.length} file(s) (${formatBytes(totalBytes)}) to ${curPath}`
+        ),
+        4000
+      );
     } catch (err: any) {
       toast.error(`${L('上传失败', 'Upload failed')}: ${err.message}`);
     } finally {
@@ -656,6 +691,111 @@ export const FilesPage: React.FC = () => {
               <button onClick={() => setSftpErr('')} className="text-rose-300 hover:text-white">
                 <X className="h-3.5 w-3.5" />
               </button>
+            </div>
+          )}
+
+          {/* Inline 4MB Chunked Upload Progress Banner for >4MB Single-Host Uploads */}
+          {sftpChunkedJob && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-cyan-500/30 bg-cyan-500/10 px-4 py-2.5 text-xs">
+              {(() => {
+                const hr = (sftpChunkedJob.hostResults || [])[0];
+                const total = Math.max(1, sftpChunkedJob.totalBytes || 1);
+                const isClientStage = sftpChunkedJob.status === 'uploading_client';
+                const sent = isClientStage
+                  ? sftpChunkedJob.uploadedBytes || 0
+                  : hr?.sentBytes ?? sftpChunkedJob.uploadedBytes ?? 0;
+                const pct =
+                  sftpChunkedJob.status === 'completed'
+                    ? 100
+                    : Math.min(99, Math.round((sent / total) * 100));
+                const speed = isClientStage ? clientSpeedBps[sftpChunkedJob.id] || 0 : hr?.speedBps || 0;
+                const errText = clientError[sftpChunkedJob.id] || hr?.error;
+                return (
+                  <>
+                    <div className="min-w-[240px] flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-cyan-200">
+                          {isClientStage
+                            ? L('分片上传中（阶段 1/2：浏览器 → 控制节点）', 'Chunked Upload (1/2: Browser → Control)')
+                            : sftpChunkedJob.status === 'running'
+                            ? L('分发中（阶段 2/2：控制节点 → 宿主机 SFTP）', 'Transferring (2/2: Control → Host SFTP)')
+                            : sftpChunkedJob.status === 'paused'
+                            ? L('分片上传已暂停', 'Chunked Upload Paused')
+                            : sftpChunkedJob.status === 'completed'
+                            ? L('分片上传已完成', 'Chunked Upload Completed')
+                            : L(`分片上传状态：${sftpChunkedJob.status}`, `Chunked Upload: ${sftpChunkedJob.status}`)}
+                        </span>
+                        <span className="font-mono text-[11px] text-cyan-300">
+                          {pct}% ({formatBytes(sent)} / {formatBytes(sftpChunkedJob.totalBytes)})
+                          {speed > 0 ? ` · ${formatBytes(speed)}/s` : ''}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            sftpChunkedJob.status === 'completed'
+                              ? 'bg-emerald-400'
+                              : sftpChunkedJob.status === 'failed'
+                              ? 'bg-rose-400'
+                              : 'bg-cyan-400'
+                          }`}
+                          style={{ width: `${Math.max(2, pct)}%` }}
+                        />
+                      </div>
+                      {errText && <div className="mt-1 text-[11px] text-rose-300">{errText}</div>}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(sftpChunkedJob.status === 'uploading_client' || sftpChunkedJob.status === 'running') && (
+                        <button
+                          type="button"
+                          onClick={() => void pauseJob(sftpChunkedJob.id)}
+                          className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] text-amber-300 hover:bg-amber-500/25"
+                        >
+                          {L('暂停', 'Pause')}
+                        </button>
+                      )}
+                      {sftpChunkedJob.status === 'paused' && (
+                        <button
+                          type="button"
+                          onClick={() => void resumeJob(sftpChunkedJob.id)}
+                          className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-500/25"
+                        >
+                          {L('继续', 'Resume')}
+                        </button>
+                      )}
+                      {(sftpChunkedJob.status === 'uploading_client' ||
+                        sftpChunkedJob.status === 'running' ||
+                        sftpChunkedJob.status === 'paused') && (
+                        <button
+                          type="button"
+                          onClick={() => void stopJob(sftpChunkedJob.id)}
+                          className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/25"
+                        >
+                          {L('停止', 'Stop')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveJobId(sftpChunkedJob.id);
+                          setActiveTab('sync');
+                          setSearchParams({ tab: 'sync' });
+                        }}
+                        className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+                      >
+                        {L('任务详情', 'Details')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSftpChunkedJobId(null)}
+                        className="rounded p-1 text-slate-400 hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           )}
 

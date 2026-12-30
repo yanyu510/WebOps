@@ -1,5 +1,11 @@
 import { getLocale } from '../i18n';
 import { getBasePath, stripBasePath, withBasePath } from '../utils/basePath';
+import {
+  isSessionRefreshDueForUpload,
+  markSessionRefreshed,
+  recordActiveUploadProgress,
+  shouldBlockRefreshForIdle,
+} from '../utils/sessionActivity';
 
 // Clean up any legacy JWT previously stored in localStorage.
 // Sessions are now carried strictly in HttpOnly SameSite=Strict cookies so JS/XSS cannot read tokens.
@@ -24,11 +30,21 @@ function isNoRefreshPath(url: string): boolean {
   );
 }
 
+function isUploadRequest(url: string, options: RequestInit): boolean {
+  if (options.body instanceof FormData) return true;
+  const appPath = stripBasePath(url).split('?')[0];
+  return appPath.endsWith('/upload') || appPath.endsWith('/chunk');
+}
+
 /**
  * Deduplicated silent refresh using the HttpOnly rotating refresh cookie (/api/auth/refresh).
  * Concurrent 401 responses share a single in-flight refresh so token rotation never races.
  */
-export async function refreshSession(): Promise<boolean> {
+export async function refreshSession(forceForUpload = false): Promise<boolean> {
+  // Never let background polling silently extend an already-idle session
+  if (!forceForUpload && shouldBlockRefreshForIdle()) {
+    return false;
+  }
   if (inFlightRefresh) {
     return inFlightRefresh;
   }
@@ -45,6 +61,9 @@ export async function refreshSession(): Promise<boolean> {
         credentials: 'same-origin',
         headers,
       });
+      if (res.ok) {
+        markSessionRefreshed();
+      }
       return res.ok;
     } catch {
       return false;
@@ -53,6 +72,17 @@ export async function refreshSession(): Promise<boolean> {
     }
   })();
   return inFlightRefresh;
+}
+
+/**
+ * Proactively refreshes the Access Token before large file uploads or chunk PUTs
+ * so Go's authMiddleware never closes the socket early with 401 + TCP RST (ERR_CONNECTION_RESET).
+ */
+export async function ensureFreshSessionForUpload(force = false): Promise<void> {
+  recordActiveUploadProgress();
+  if (force || isSessionRefreshDueForUpload()) {
+    await refreshSession(true);
+  }
 }
 
 /**
@@ -66,6 +96,11 @@ export async function fetchWithAuth(
   const locale = getLocale();
   const targetUrl = withBasePath(url);
   const bp = getBasePath();
+  const uploadReq = isUploadRequest(url, options);
+  if (uploadReq && !isNoRefreshPath(url)) {
+    await ensureFreshSessionForUpload(false);
+  }
+
   const buildHeaders = () => {
     const h = new Headers(options.headers || {});
     h.set('Accept-Language', locale);
@@ -81,7 +116,7 @@ export async function fetchWithAuth(
   });
 
   if (res.status === 401 && !isNoRefreshPath(url)) {
-    const refreshed = await refreshSession();
+    const refreshed = await refreshSession(uploadReq);
     if (refreshed) {
       res = await fetch(targetUrl, {
         ...options,

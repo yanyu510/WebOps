@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -25,6 +26,7 @@ import (
 	"webops/internal/config"
 	"webops/internal/crypto"
 	"webops/internal/db"
+	"webops/internal/docker"
 	"webops/internal/embed"
 	"webops/internal/firewall"
 	"webops/internal/i18n"
@@ -100,6 +102,7 @@ type Server struct {
 	fwMgr        *firewall.Manager
 	mwMgr        *middleware.Manager
 	netDebug     *netdebug.Manager
+	dockerMgr    *docker.Manager
 	monitor      *monitor.Scheduler
 	perfDiag     *monitor.PerfDiagnostics
 	aiEngine     *ai.Engine
@@ -112,6 +115,11 @@ type Server struct {
 	mfaState     *mfaStateStore
 	webauthn     *webauthnStateStore
 	upgrader     websocket.Upgrader
+
+	setupMu          sync.Mutex
+	dockerLogMu      sync.Mutex
+	dockerLogPerUser map[string]int
+	dockerLogTotal   int
 }
 
 func NewServer(
@@ -130,6 +138,7 @@ func NewServer(
 		fwMgr:        firewall.NewManager(store, sshMgr),
 		mwMgr:        middleware.NewManager(store, vault, sshMgr),
 		netDebug:     netdebug.NewManager(store, sshMgr, cfg.DataDir),
+		dockerMgr:    docker.NewManager(sshMgr, vault),
 		monitor:      mon,
 		perfDiag:     monitor.NewPerfDiagnostics(sshMgr),
 		aiEngine:     ai.NewEngine(store, cfg.DataDir),
@@ -139,8 +148,9 @@ func NewServer(
 		tokenVers:    newTokenVersionCache(5 * time.Second),
 		jtiRevoked:   newJTIBlacklist(initialRevoked),
 		tickets:      newOneTimeTicketStore(30 * time.Second),
-		mfaState:     newMFAStateStore(),
-		webauthn:     newWebAuthnStateStore(),
+		mfaState:         newMFAStateStore(),
+		webauthn:         newWebAuthnStateStore(),
+		dockerLogPerUser: make(map[string]int),
 	}
 	s.fwMgr.SetHelperRunner(s.netDebug)
 	s.upgrader = websocket.Upgrader{
@@ -177,14 +187,52 @@ func SanitizeBasePath(raw string) string {
 	return p
 }
 
+// isTrustedProxyPeer returns true only if the direct TCP peer of r is an explicitly configured
+// TrustedProxy (IP/CIDR), or — when TrustedProxies is empty — strictly loopback (local same-host
+// reverse proxy such as Nginx on 127.0.0.1 / ::1). External untrusted clients can never spoof
+// X-Forwarded-* or X-WebOps-Base-Path headers.
+func (s *Server) isTrustedProxyPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	peerIP := net.ParseIP(host)
+	if peerIP == nil {
+		return false
+	}
+	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 {
+		for _, entry := range s.cfg.TrustedProxies {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			if strings.Contains(entry, "/") {
+				if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(peerIP) {
+					return true
+				}
+			} else if ip := net.ParseIP(entry); ip != nil && ip.Equal(peerIP) {
+				return true
+			}
+		}
+		return false
+	}
+	return peerIP.IsLoopback()
+}
+
 func (s *Server) effectiveHTMLBasePath(c *gin.Context) string {
 	if s.cfg != nil {
 		if bp := SanitizeBasePath(s.cfg.BasePath); bp != "" {
 			return bp
 		}
 	}
-	if xfp := SanitizeBasePath(c.GetHeader("X-Forwarded-Prefix")); xfp != "" {
-		return xfp
+	if s.isTrustedProxyPeer(c.Request) {
+		if xfp := SanitizeBasePath(c.GetHeader("X-Forwarded-Prefix")); xfp != "" {
+			return xfp
+		}
 	}
 	return ""
 }
@@ -193,8 +241,10 @@ func (s *Server) effectiveBasePath(c *gin.Context) string {
 	if bp := s.effectiveHTMLBasePath(c); bp != "" {
 		return bp
 	}
-	if wbp := SanitizeBasePath(c.GetHeader("X-WebOps-Base-Path")); wbp != "" {
-		return wbp
+	if s.isTrustedProxyPeer(c.Request) {
+		if wbp := SanitizeBasePath(c.GetHeader("X-WebOps-Base-Path")); wbp != "" {
+			return wbp
+		}
 	}
 	return ""
 }
@@ -203,7 +253,7 @@ func (s *Server) matchesRequestHost(r *http.Request, candidateHost string) bool 
 	if strings.EqualFold(candidateHost, r.Host) {
 		return true
 	}
-	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 {
+	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 && s.isTrustedProxyPeer(r) {
 		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
 			first := strings.TrimSpace(strings.Split(xfh, ",")[0])
 			if first != "" && strings.EqualFold(candidateHost, first) {
@@ -343,7 +393,7 @@ func (s *Server) Router() *gin.Engine {
 			authed.POST("/auth/passkeys/register/finish", s.handlePasskeyRegisterFinish)
 			authed.PATCH("/auth/passkeys/:id", s.handleRenamePasskey)
 			authed.DELETE("/auth/passkeys/:id", s.handleDeletePasskey)
-			authed.GET("/users", s.handleListUsers)
+			adminOnly.GET("/users", s.handleListUsers)
 			adminOnly.POST("/users", s.handleCreateUser)
 			adminOnly.POST("/users/:id/reset-2fa", s.handleAdminResetUser2FA)
 
@@ -375,8 +425,8 @@ func (s *Server) Router() *gin.Engine {
 			adminOnly.POST("/ssh-keys/:id/distribute", s.handleDistributeSSHKey)
 			adminOnly.POST("/ssh-keys/cluster-mesh", s.handleClusterMesh)
 
-			// Terminal WS & Command History
-			authed.GET("/terminal/history", s.handleListTerminalHistory)
+			// Terminal WS & Command History (operator/admin only; remote history may include sensitive commands)
+			op.GET("/terminal/history", s.handleListTerminalHistory)
 			op.GET("/ws/terminal/:hostId", s.handleTerminalWS)
 			op.POST("/terminal/history", s.handleAddTerminalHistory)
 			op.DELETE("/terminal/history/:id", s.handleDeleteTerminalHistory)
@@ -390,11 +440,11 @@ func (s *Server) Router() *gin.Engine {
 			adminOnly.POST("/ai/pull", s.handleAIPullModel)
 			adminOnly.POST("/ai/bootstrap", s.handleAIBootstrap)
 
-			// Single-host SFTP Files (read/download for authed; mutations for operator/admin)
-			authed.GET("/files/:hostId/list", s.handleListFiles)
-			authed.GET("/files/:hostId/read", s.handleReadFile)
-			authed.GET("/files/:hostId/download", s.handleDownloadFile)
-			authed.POST("/files/:hostId/download-archive", s.handleDownloadArchive)
+			// Single-host SFTP Files (operator/admin only to prevent viewer reading host secrets)
+			op.GET("/files/:hostId/list", s.handleListFiles)
+			op.GET("/files/:hostId/read", s.handleReadFile)
+			op.GET("/files/:hostId/download", s.handleDownloadFile)
+			op.POST("/files/:hostId/download-archive", s.handleDownloadArchive)
 			op.PUT("/files/:hostId/write", s.handleWriteFile)
 			op.POST("/files/:hostId/upload", s.handleUploadSingleFile)
 			op.POST("/files/:hostId/mkdir", s.handleMkdir)
@@ -407,7 +457,7 @@ func (s *Server) Router() *gin.Engine {
 			authed.GET("/transfers/:id", s.handleGetTransfer)
 			authed.GET("/transfers/:id/upload-state", s.handleGetTransferUploadState)
 			authed.GET("/ws/transfers/:id", s.handleTransferWS)
-			authed.POST("/transfers/download", s.handleMultiHostDownload)
+			op.POST("/transfers/download", s.handleMultiHostDownload)
 			op.POST("/transfers/init", s.handleInitResumableTransfer)
 			op.PUT("/transfers/:id/chunk", s.handleUploadTransferChunk)
 			op.POST("/transfers/:id/start", s.handleStartTransfer)
@@ -441,8 +491,28 @@ func (s *Server) Router() *gin.Engine {
 			op.DELETE("/tasks", s.handleClearTasks)
 			op.DELETE("/tasks/:id", s.handleDeleteTask)
 
-			// Audit Logs
-			authed.GET("/audit-logs", s.handleListAuditLogs)
+			// Audit Logs (admin only)
+			adminOnly.GET("/audit-logs", s.handleListAuditLogs)
+
+			// Docker Container & Network Management (Docker Studio)
+			authed.GET("/docker/:hostId/overview", s.handleDockerOverview)
+			authed.GET("/docker/:hostId/stats", s.handleDockerStats)
+			authed.GET("/docker/:hostId/containers/:id/inspect", s.handleDockerInspectContainer)
+			authed.GET("/ws/docker/:hostId/containers/:id/logs", s.handleDockerContainerLogsWS)
+			authed.GET("/docker/:hostId/networks", s.handleDockerListNetworks)
+			op.GET("/docker/:hostId/containers/:id/files/list", s.handleDockerListFiles)
+			op.GET("/docker/:hostId/containers/:id/files/read", s.handleDockerReadFile)
+			op.GET("/docker/:hostId/containers/:id/files/download", s.handleDockerDownloadFile)
+			op.POST("/docker/:hostId/containers/action", s.handleDockerContainerAction)
+			op.PUT("/docker/:hostId/containers/:id/files/write", s.handleDockerWriteFile)
+			op.POST("/docker/:hostId/containers/:id/files/upload", s.handleDockerUploadFile)
+			op.POST("/docker/:hostId/containers/:id/files/mkdir", s.handleDockerMkdir)
+			op.DELETE("/docker/:hostId/containers/:id/files/remove", s.handleDockerRemoveFile)
+			op.POST("/docker/:hostId/networks", s.handleDockerCreateNetwork)
+			op.DELETE("/docker/:hostId/networks/:name", s.handleDockerRemoveNetwork)
+			op.POST("/docker/:hostId/networks/prune", s.handleDockerPruneNetworks)
+			op.POST("/docker/:hostId/networks/:name/connect", s.handleDockerConnectNetwork)
+			op.POST("/docker/:hostId/networks/:name/disconnect", s.handleDockerDisconnectNetwork)
 
 			// Network & Firewall Management
 			authed.GET("/network/:hostId/overview", s.handleNetworkOverview)
@@ -796,7 +866,7 @@ func (s *Server) refreshTokenTTL() time.Duration {
 	if s.cfg != nil && s.cfg.RefreshTTL > 0 {
 		return s.cfg.RefreshTTL
 	}
-	return 7 * 24 * time.Hour
+	return 30 * time.Minute
 }
 
 func (s *Server) isSecureCookie(c *gin.Context) bool {
@@ -806,7 +876,10 @@ func (s *Server) isSecureCookie(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	if s.isTrustedProxyPeer(c.Request) {
+		return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	}
+	return false
 }
 
 func (s *Server) cookiePaths(c *gin.Context) (accessPath, refreshPath string) {

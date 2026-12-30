@@ -15,11 +15,11 @@ import (
 
 func (s *Server) resolveRequestRP(c *gin.Context) (rpID, origin string, err error) {
 	scheme := "http"
-	if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+	if c.Request.TLS != nil || (s.isTrustedProxyPeer(c.Request) && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
 	host := c.Request.Host
-	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 {
+	if s.cfg != nil && len(s.cfg.TrustedProxies) > 0 && s.isTrustedProxyPeer(c.Request) {
 		if xfh := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); xfh != "" {
 			if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); first != "" {
 				host = first
@@ -214,8 +214,15 @@ func (s *Server) handleRenamePasskey(c *gin.Context) {
 }
 
 func (s *Server) handleUpdatePasskeyPolicy(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
 	var req struct {
-		PasskeyOnly bool `json:"passkeyOnly"`
+		PasskeyOnly bool   `json:"passkeyOnly"`
+		Password    string `json:"password" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -223,6 +230,14 @@ func (s *Server) handleUpdatePasskeyPolicy(c *gin.Context) {
 	}
 
 	uid := c.GetString("userId")
+	curUser, err := s.store.GetUserByID(uid)
+	if err != nil || !crypto.CheckPassword(curUser.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, actorName)
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
+		return
+	}
+	s.resetAuthLimit(clientIP, actorName)
+
 	if req.PasskeyOnly {
 		cnt, err := s.store.CountPasskeysByUser(uid)
 		if err != nil {
@@ -263,9 +278,29 @@ func (s *Server) handleUpdatePasskeyPolicy(c *gin.Context) {
 }
 
 func (s *Server) handleDeletePasskey(c *gin.Context) {
+	clientIP := c.ClientIP()
+	actorName := c.GetString("username")
+	if !s.allowAuthAttempt(clientIP, actorName) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": tr(c, "auth.rate_limited")})
+		return
+	}
+	var req struct {
+		Password string `json:"password" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	id := c.Param("id")
 	uid := c.GetString("userId")
-	if u, err := s.store.GetUserByID(uid); err == nil && u.PasskeyOnly {
+	u, err := s.store.GetUserByID(uid)
+	if err != nil || !crypto.CheckPassword(u.PasswordHash, req.Password) {
+		s.recordAuthFailure(clientIP, actorName)
+		c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.old_password_wrong")})
+		return
+	}
+	s.resetAuthLimit(clientIP, actorName)
+	if u.PasskeyOnly {
 		if cnt, err := s.store.CountPasskeysByUser(uid); err == nil && cnt <= 1 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": tr(c, "auth.passkey_delete_last")})
 			return
@@ -304,24 +339,9 @@ func (s *Server) handlePasskeyLoginBegin(c *gin.Context) {
 		return
 	}
 
-	boundUserID := ""
-	var allowCreds []gin.H
-	if username != "" {
-		if u, err := s.store.GetUserByUsername(username); err == nil {
-			if pks, err := s.store.ListPasskeysByUser(u.ID); err == nil && len(pks) > 0 {
-				boundUserID = u.ID
-				for _, p := range pks {
-					item := gin.H{"type": "public-key", "id": p.CredentialID}
-					if len(p.Transports) > 0 {
-						item["transports"] = p.Transports
-					}
-					allowCreds = append(allowCreds, item)
-				}
-			}
-		}
-	}
-
-	challengeID, err := s.webauthn.Create("login", boundUserID, challengeB64, rpID, origin, 5*time.Minute)
+	// Always use discoverable-credential flow without returning allowCredentials so unauthenticated
+	// callers cannot enumerate which usernames exist or have Passkeys enrolled.
+	challengeID, err := s.webauthn.Create("login", "", challengeB64, rpID, origin, 5*time.Minute)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -332,9 +352,6 @@ func (s *Server) handlePasskeyLoginBegin(c *gin.Context) {
 		"rpId":             rpID,
 		"timeout":          60000,
 		"userVerification": "preferred",
-	}
-	if len(allowCreds) > 0 {
-		pubKeyOpts["allowCredentials"] = allowCreds
 	}
 
 	c.JSON(http.StatusOK, gin.H{

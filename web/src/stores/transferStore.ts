@@ -1,7 +1,8 @@
 import { create } from 'zustand';
-import { api, buildWsUrl, fetchWithAuth } from '../api/client';
+import { api, buildWsUrl, ensureFreshSessionForUpload, fetchWithAuth } from '../api/client';
 import type { TransferHostResult, TransferJob } from '../types';
-import { filterReadableFiles, getFileRelativePath } from '../utils/fileUpload';
+import { filterReadableFiles, getFileRelativePath, refreshFileHandle } from '../utils/fileUpload';
+import { recordActiveUploadProgress } from '../utils/sessionActivity';
 import { toast } from './feedbackStore';
 
 export interface StartResumableUploadParams {
@@ -155,6 +156,7 @@ export const useTransferStore = create<TransferState>((set, get) => {
     });
 
     try {
+      await ensureFreshSessionForUpload(true);
       // Query exact on-disk upload offsets so pause/resume or reconnect never duplicates bytes.
       const stateRes = await api.get<{ job: TransferJob; complete: boolean; chunkSize: number }>(
         `/api/transfers/${jobId}/upload-state`
@@ -166,9 +168,17 @@ export const useTransferStore = create<TransferState>((set, get) => {
       if (!stateRes.complete) {
         const startTs = performance.now();
         let newlySent = 0;
+        // Start at 4 MiB and dynamically scale chunk size (256 KiB .. 16 MiB) based on real throughput:
+        // - Fast links scale up (4 MiB -> 8 MiB -> 16 MiB) to minimize HTTP RTT overhead
+        // - Slow links proactively scale down when a chunk takes >12s to avoid gateway timeouts
+        // - 413 Payload Too Large caps maxSafeChunkSize below the rejected size (e.g. 768 KiB for Nginx default 1m)
+        const MIN_CHUNK_SIZE = 256 * 1024;
+        const MAX_CHUNK_SIZE = 16 * 1024 * 1024;
+        let maxSafeChunkSize = MAX_CHUNK_SIZE;
+        let curChunkSize = Math.min(Math.max(chunkSize, 4 * 1024 * 1024), MAX_CHUNK_SIZE);
 
         for (let fi = 0; fi < rt.files.length; fi++) {
-          const file = rt.files[fi];
+          let file = rt.files[fi];
           let offset = serverJob.files[fi]?.uploadedBytes || 0;
           if (offset > file.size) offset = file.size;
 
@@ -192,8 +202,28 @@ export const useTransferStore = create<TransferState>((set, get) => {
             if (abort.signal.aborted) {
               return;
             }
-            const end = Math.min(file.size, offset + chunkSize);
-            const slice = file.slice(offset, end);
+
+            // Read the chunk into an in-memory ArrayBuffer BEFORE calling fetch().
+            // Passing a File-backed Blob directly to fetch() uses Chromium's UploadFileElementReader,
+            // which fails with net::ERR_UPLOAD_FILE_CHANGED whenever OS/Finder/build metadata changes
+            // or a drag-and-drop FileEntry snapshot drifts across retries.
+            const readEnd = Math.min(file.size, offset + curChunkSize);
+            let chunkBuf: ArrayBuffer;
+            try {
+              chunkBuf = await file.slice(offset, readEnd).arrayBuffer();
+            } catch (readErr: any) {
+              const refreshed = await refreshFileHandle(file);
+              if (refreshed && refreshed.size === file.size) {
+                file = refreshed;
+                rt.files[fi] = refreshed;
+                chunkBuf = await file.slice(offset, readEnd).arrayBuffer();
+              } else {
+                const fileLabel = getFileRelativePath(file);
+                throw new Error(
+                  `${fileLabel}: Local file changed or became unreadable during upload (${readErr?.message || 'NotReadableError'}). Please re-select or drop the file again.`
+                );
+              }
+            }
 
             let respData: {
               uploadedBytes: number;
@@ -201,8 +231,27 @@ export const useTransferStore = create<TransferState>((set, get) => {
               totalBytes: number;
             } | null = null;
             let lastErr: any = null;
+            let sentLen = 0;
+            let lastChunkElapsedMs = 0;
 
-            for (let attempt = 0; attempt < 3; attempt++) {
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const attemptLen = Math.min(chunkBuf.byteLength, curChunkSize);
+              const payload = attemptLen === chunkBuf.byteLength ? chunkBuf : chunkBuf.slice(0, attemptLen);
+              sentLen = payload.byteLength;
+
+              const chunkAbort = new AbortController();
+              const onParentAbort = () => chunkAbort.abort();
+              if (abort.signal.aborted) {
+                return;
+              }
+              abort.signal.addEventListener('abort', onParentAbort, { once: true });
+              let timedOut = false;
+              const chunkTimer = window.setTimeout(() => {
+                timedOut = true;
+                chunkAbort.abort();
+              }, 45_000);
+              const chunkStartTs = performance.now();
+
               try {
                 const res = await fetchWithAuth(
                   `/api/transfers/${jobId}/chunk?fileIndex=${fi}&offset=${offset}`,
@@ -211,8 +260,8 @@ export const useTransferStore = create<TransferState>((set, get) => {
                     headers: {
                       'Content-Type': 'application/octet-stream',
                     },
-                    body: slice,
-                    signal: abort.signal,
+                    body: payload,
+                    signal: chunkAbort.signal,
                   }
                 );
                 if (!res.ok) {
@@ -228,18 +277,42 @@ export const useTransferStore = create<TransferState>((set, get) => {
                   if (res.status === 409) {
                     return;
                   }
+                  // Hard ceiling on proxy payload limit (413): cap permanently for this upload
+                  if (res.status === 413 && curChunkSize > MIN_CHUNK_SIZE) {
+                    const nextSize = sentLen > 768 * 1024 ? 768 * 1024 : Math.max(MIN_CHUNK_SIZE, Math.floor(sentLen / 2));
+                    maxSafeChunkSize = Math.min(maxSafeChunkSize, nextSize);
+                    curChunkSize = nextSize;
+                  } else if ((res.status === 502 || res.status === 504) && curChunkSize > MIN_CHUNK_SIZE) {
+                    curChunkSize = Math.max(MIN_CHUNK_SIZE, Math.floor(curChunkSize / 2));
+                  }
                   throw new Error(msg);
                 }
                 respData = await res.json();
+                lastChunkElapsedMs = performance.now() - chunkStartTs;
                 lastErr = null;
                 break;
               } catch (err: any) {
-                if (err?.name === 'AbortError' || abort.signal.aborted) {
+                if (abort.signal.aborted || (!timedOut && err?.name === 'AbortError')) {
                   return;
                 }
+                const failElapsedMs = performance.now() - chunkStartTs;
+                if (curChunkSize > MIN_CHUNK_SIZE) {
+                  if (!timedOut && failElapsedMs < 2000 && sentLen > 768 * 1024) {
+                    // Fast connection reset/close on >768 KiB usually means a reverse-proxy body limit (e.g. Nginx 1m)
+                    const nextSize = 768 * 1024;
+                    maxSafeChunkSize = Math.min(maxSafeChunkSize, nextSize);
+                    curChunkSize = nextSize;
+                  } else {
+                    curChunkSize = Math.max(MIN_CHUNK_SIZE, Math.floor(curChunkSize / 2));
+                  }
+                }
                 const fileLabel = getFileRelativePath(file);
-                lastErr = new Error(`${fileLabel}: ${err?.message || 'Chunk upload failed'}`);
+                const reason = timedOut ? 'Chunk upload timed out (>45s)' : (err?.message || 'Chunk upload failed');
+                lastErr = new Error(`${fileLabel}: ${reason}`);
                 await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+              } finally {
+                window.clearTimeout(chunkTimer);
+                abort.signal.removeEventListener('abort', onParentAbort);
               }
             }
 
@@ -247,9 +320,18 @@ export const useTransferStore = create<TransferState>((set, get) => {
               throw lastErr;
             }
 
-            const chunkLen = end - offset;
-            offset = end;
-            newlySent += chunkLen;
+            // Dynamic chunk sizing based on observed chunk latency (target ~2.5s - 12s per chunk)
+            if (sentLen >= curChunkSize) {
+              if (lastChunkElapsedMs < 2500 && curChunkSize < maxSafeChunkSize) {
+                curChunkSize = Math.min(maxSafeChunkSize, curChunkSize * 2);
+              } else if (lastChunkElapsedMs > 12000 && curChunkSize > 512 * 1024) {
+                curChunkSize = Math.max(512 * 1024, Math.floor(curChunkSize / 2));
+              }
+            }
+
+            offset += sentLen;
+            newlySent += sentLen;
+            recordActiveUploadProgress();
             const elapsedSec = Math.max(0.05, (performance.now() - startTs) / 1000);
             const speed = newlySent / elapsedSec;
 

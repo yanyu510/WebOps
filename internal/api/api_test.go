@@ -475,6 +475,11 @@ func TestSecurityHardening(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/hosts", map[string]any{"name": "h1", "host": "10.0.0.1", "username": "root", "authType": "password", "password": "pw"}},
 		{http.MethodPost, "/api/tasks/exec", map[string]any{"hostIds": []string{"x"}, "command": "id"}},
+		{http.MethodGet, "/api/users", nil},
+		{http.MethodGet, "/api/audit-logs", nil},
+		{http.MethodGet, "/api/terminal/history", nil},
+		{http.MethodGet, "/api/files/h1/read?path=/etc/passwd", nil},
+		{http.MethodGet, "/api/docker/h1/containers/c1/files/read?path=/etc/passwd", nil},
 		{http.MethodPost, "/api/users", map[string]any{"username": "u2", "password": "Str0ngPass!99", "role": "viewer"}},
 		{http.MethodPut, "/api/ai/config", map[string]any{"provider": "ollama", "baseUrl": "http://127.0.0.1:11434"}},
 		{http.MethodPost, "/api/ssh-keys/generate", map[string]any{"name": "k1", "keyType": "ed25519"}},
@@ -874,23 +879,35 @@ func TestReverseProxyBasePathAndRelativeAssets(t *testing.T) {
 		t.Fatalf("unexpected cookie paths under BasePath=/webops: access=%q refresh=%q", gotAccessPath, gotRefreshPath)
 	}
 
-	// 3. Zero-config proxy mode (BasePath="" on server, prefix conveyed by X-Forwarded-Prefix or X-WebOps-Base-Path)
+	// 3. Proxy header trust: untrusted external peer must NOT spoof X-Forwarded-Prefix or X-WebOps-Base-Path
 	srv2, _ := setupTestServer(t)
 	srv2.cfg.DevMode = false
 	h2 := srv2.Handler()
 
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqUntrusted.RemoteAddr = "203.0.113.55:44444"
+	reqUntrusted.Header.Set("X-Forwarded-Prefix", "/spoofed/")
+	w = httptest.NewRecorder()
+	h2.ServeHTTP(w, reqUntrusted)
+	if w.Code != http.StatusOK || bytes.Contains(w.Body.Bytes(), []byte(`/spoofed/`)) {
+		t.Fatalf("untrusted external peer must NOT inject X-Forwarded-Prefix base tag: %d %s", w.Code, w.Body.String())
+	}
+
+	// Trusted local reverse proxy (127.0.0.1) works cleanly in zero-config mode
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
 	req.Header.Set("X-Forwarded-Prefix", "/proxy/ops/")
 	w = httptest.NewRecorder()
 	h2.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`<base href="/proxy/ops/" />`)) {
-		t.Fatalf("expected X-Forwarded-Prefix base tag injection, got %d %s", w.Code, w.Body.String())
+		t.Fatalf("expected X-Forwarded-Prefix base tag injection from trusted loopback proxy, got %d %s", w.Code, w.Body.String())
 	}
 	if !strings.Contains(w.Header().Get("Vary"), "X-Forwarded-Prefix") || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("expected Vary: X-Forwarded-Prefix and Cache-Control: no-store on index.html, got Vary=%q Cache-Control=%q", w.Header().Get("Vary"), w.Header().Get("Cache-Control"))
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/setup/init", bytes.NewBufferString(setupBody))
+	req.RemoteAddr = "127.0.0.1:54322"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-WebOps-Base-Path", "/nginx-sub")
 	w = httptest.NewRecorder()

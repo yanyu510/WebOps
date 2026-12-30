@@ -4,6 +4,7 @@ import {
   Activity,
   ChevronLeft,
   ChevronRight,
+  Container,
   Cpu,
   Database,
   FolderUp,
@@ -30,6 +31,7 @@ import { useAppStore } from '../stores/appStore';
 import { useQuickOpsStore } from '../stores/quickOpsStore';
 import { useTheme } from '../stores/themeStore';
 import { useTransferStore } from '../stores/transferStore';
+import { DockerPage } from '../pages/Docker';
 import { MiddlewarePage } from '../pages/Middleware';
 import { NetDebugPage } from '../pages/NetDebug';
 import { TerminalPage } from '../pages/Terminal';
@@ -43,6 +45,7 @@ const navItems: { to: string; key: TranslationKey; icon: React.ComponentType<any
   { to: '/terminal', key: 'nav.terminal', icon: TerminalIcon },
   { to: '/files', key: 'nav.files', icon: FolderUp },
   { to: '/monitor', key: 'nav.monitor', icon: Activity },
+  { to: '/docker', key: 'nav.docker', icon: Container },
   { to: '/network', key: 'nav.network', icon: Shield },
   { to: '/netdebug', key: 'nav.netdebug', icon: Radar },
   { to: '/middleware', key: 'nav.middleware', icon: Database },
@@ -80,11 +83,14 @@ export const Layout: React.FC = () => {
     location.pathname === '/middleware' || location.pathname.startsWith('/middleware/');
   const isNetDebugRoute =
     location.pathname === '/netdebug' || location.pathname.startsWith('/netdebug/');
+  const isDockerRoute =
+    location.pathname === '/docker' || location.pathname.startsWith('/docker/');
   const [terminalMounted, setTerminalMounted] = useState<boolean>(
     isTerminalRoute || terminalPanes.length > 0
   );
   const [middlewareMounted, setMiddlewareMounted] = useState<boolean>(isMiddlewareRoute);
   const [netDebugMounted, setNetDebugMounted] = useState<boolean>(isNetDebugRoute);
+  const [dockerMounted, setDockerMounted] = useState<boolean>(isDockerRoute);
 
   useEffect(() => {
     if (isTerminalRoute || terminalPanes.length > 0) {
@@ -103,6 +109,12 @@ export const Layout: React.FC = () => {
       setNetDebugMounted(true);
     }
   }, [isNetDebugRoute]);
+
+  useEffect(() => {
+    if (isDockerRoute) {
+      setDockerMounted(true);
+    }
+  }, [isDockerRoute]);
 
   useEffect(() => {
     void fetchTransfers();
@@ -528,7 +540,13 @@ export const Layout: React.FC = () => {
             <NetDebugPage />
           </div>
         )}
-        {!isTerminalRoute && !isMiddlewareRoute && !isNetDebugRoute && <Outlet />}
+        {/* Keep /docker mounted across route switches to preserve container logs, files, and inline exec state */}
+        {dockerMounted && (
+          <div className={isDockerRoute ? 'flex min-h-0 flex-1 flex-col overflow-hidden' : 'hidden'}>
+            <DockerPage />
+          </div>
+        )}
+        {!isTerminalRoute && !isMiddlewareRoute && !isNetDebugRoute && !isDockerRoute && <Outlet />}
       </main>
 
       {/* Global Floating Quick-Ops Dock (Terminal / Files / AI) */}

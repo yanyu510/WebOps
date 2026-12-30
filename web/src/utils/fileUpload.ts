@@ -4,11 +4,48 @@
  */
 
 const REL_PATH_SYMBOL = '__webopsRelPath';
+const FILE_ENTRY_SYMBOL = '__webopsFileEntry';
 
 type FileWithRelPath = File & {
   [REL_PATH_SYMBOL]?: string;
+  [FILE_ENTRY_SYMBOL]?: WebkitFileSystemEntry;
   webkitRelativePath?: string;
 };
+
+function attachFileEntry(file: File, entry: WebkitFileSystemEntry): File {
+  try {
+    Object.defineProperty(file, FILE_ENTRY_SYMBOL, {
+      value: entry,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+    });
+  } catch {
+    (file as FileWithRelPath)[FILE_ENTRY_SYMBOL] = entry;
+  }
+  return file;
+}
+
+/**
+ * Re-acquire a fresh File snapshot from its underlying FileSystemFileEntry (drag-and-drop).
+ * Useful when the OS / Finder / build tool updates mtime metadata mid-upload so the previous File handle
+ * becomes unreadable in Chromium.
+ */
+export async function refreshFileHandle(file: File): Promise<File | null> {
+  const entry = (file as FileWithRelPath)[FILE_ENTRY_SYMBOL];
+  if (!entry || !entry.isFile || !entry.file) return null;
+  const relPath = getFileRelativePath(file);
+  return new Promise((resolve) => {
+    entry.file!(
+      (fresh) => {
+        attachRelativePath(fresh, relPath);
+        attachFileEntry(fresh, entry);
+        resolve(fresh);
+      },
+      () => resolve(null)
+    );
+  });
+}
 
 /**
  * Attach a normalized relative path (e.g. "my-folder/sub/app.yaml") onto a native File object.
@@ -159,7 +196,9 @@ async function traverseEntry(entry: WebkitFileSystemEntry, prefix = ''): Promise
             /^\/+/,
             ''
           );
-          resolve([attachRelativePath(file, full || file.name)]);
+          attachRelativePath(file, full || file.name);
+          attachFileEntry(file, entry);
+          resolve([file]);
         },
         () => resolve([])
       );

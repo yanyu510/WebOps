@@ -99,6 +99,7 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 	// Enabling passkeyOnly with 0 passkeys must fail (400)
 	rr = doJSONWithOrigin(t, router, http.MethodPut, "/api/auth/passkeys/policy", token, origin, map[string]any{
 		"passkeyOnly": true,
+		"password":    "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when enabling passkeyOnly with 0 passkeys, got %d %s", rr.Code, rr.Body.String())
@@ -270,9 +271,26 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 		t.Fatalf("passkey-issued JWT failed /api/auth/me: %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 6. Enable passkeyOnly policy -> old token revoked, password login blocked (403), deleting last passkey blocked (400)
+	// 6. Step-up verification: changing passkeyOnly without password must fail (400)
 	rr = doJSONWithOrigin(t, router, http.MethodPut, "/api/auth/passkeys/policy", loginDone.Token, origin, map[string]any{
 		"passkeyOnly": true,
+	})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when changing passkeyOnly without password, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Passkey login begin with username must NOT leak allowCredentials (anti-enumeration)
+	rr = doJSONWithOrigin(t, router, http.MethodPost, "/api/auth/passkey/login/begin", "", origin, map[string]any{
+		"username": "admin",
+	})
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), "allowCredentials") {
+		t.Fatalf("passkey login begin must not leak allowCredentials: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Enable passkeyOnly policy -> old token revoked, password login blocked (403), deleting last passkey blocked (400)
+	rr = doJSONWithOrigin(t, router, http.MethodPut, "/api/auth/passkeys/policy", loginDone.Token, origin, map[string]any{
+		"passkeyOnly": true,
+		"password":    "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"passkeyOnly":true`) {
 		t.Fatalf("enable passkeyOnly failed: %d %s", rr.Code, rr.Body.String())
@@ -283,7 +301,16 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 	_ = json.Unmarshal(rr.Body.Bytes(), &policyResp)
 	pkOnlyToken := policyResp.Token
 
-	// Password login must now be rejected with 403
+	// Wrong password under passkeyOnly must return 401 (NOT 403 passkeyOnly) to prevent username enumeration
+	rr = doJSONWithOrigin(t, router, http.MethodPost, "/api/auth/login", "", origin, map[string]any{
+		"username": "admin",
+		"password": "WrongPassword!123",
+	})
+	if rr.Code != http.StatusUnauthorized || strings.Contains(rr.Body.String(), `"passkeyOnly":true`) {
+		t.Fatalf("expected 401 without passkeyOnly leak for wrong password, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Valid password login must now be rejected with 403 passkeyOnly
 	rr = doJSONWithOrigin(t, router, http.MethodPost, "/api/auth/login", "", origin, map[string]any{
 		"username": "admin",
 		"password": "Str0ngPass!99",
@@ -293,7 +320,9 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 	}
 
 	// Deleting the last passkey while passkeyOnly=true must fail (400)
-	rr = doJSONWithOrigin(t, router, http.MethodDelete, "/api/auth/passkeys/"+createdPK.ID, pkOnlyToken, origin, nil)
+	rr = doJSONWithOrigin(t, router, http.MethodDelete, "/api/auth/passkeys/"+createdPK.ID, pkOnlyToken, origin, map[string]any{
+		"password": "Str0ngPass!99",
+	})
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when deleting last passkey under passkeyOnly, got %d %s", rr.Code, rr.Body.String())
 	}
@@ -308,6 +337,7 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 
 	rr = doJSONWithOrigin(t, router, http.MethodPut, "/api/auth/passkeys/policy", pkOnlyToken, origin, map[string]any{
 		"passkeyOnly": false,
+		"password":    "Str0ngPass!99",
 	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("disable passkeyOnly failed: %d %s", rr.Code, rr.Body.String())
@@ -322,7 +352,15 @@ func TestPasskeyRegistrationLoginRenameAndDelete(t *testing.T) {
 		t.Fatalf("expected password login to work after disabling passkeyOnly, got %d %s", rr.Code, rr.Body.String())
 	}
 
+	// Deleting passkey without password must fail (400)
 	rr = doJSONWithOrigin(t, router, http.MethodDelete, "/api/auth/passkeys/"+createdPK.ID, policyResp.Token, origin, nil)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when deleting passkey without password, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = doJSONWithOrigin(t, router, http.MethodDelete, "/api/auth/passkeys/"+createdPK.ID, policyResp.Token, origin, map[string]any{
+		"password": "Str0ngPass!99",
+	})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("delete passkey failed: %d %s", rr.Code, rr.Body.String())
 	}

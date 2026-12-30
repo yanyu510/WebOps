@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Container,
   Copy,
   Cpu,
@@ -120,6 +121,7 @@ export const PerfDiagWorkbench: React.FC<Props> = ({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailErr, setDetailErr] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
+  const [cmdExpanded, setCmdExpanded] = useState(false);
 
   // Memory leak baseline comparison
   const [memBaseline, setMemBaseline] = useState<MemBaseline | null>(null);
@@ -197,6 +199,7 @@ export const PerfDiagWorkbench: React.FC<Props> = ({
   const loadDetail = useCallback(
     async (pid: number) => {
       if (!hostId || !pid) return;
+      setCmdExpanded(false);
       setLoadingDetail(true);
       setDetailErr('');
       try {
@@ -993,88 +996,206 @@ export const PerfDiagWorkbench: React.FC<Props> = ({
             ) : (
               <>
                 {/* Selected Process Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
-                      <span className="font-mono font-bold text-sky-400">PID {selectedPid}</span>
-                      {detail && (
-                        <>
-                          <span className="font-semibold text-[var(--text-primary)]">{detail.comm}</span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                              RUNTIME_BADGE[detail.runtime] || RUNTIME_BADGE.native
-                            }`}
-                          >
-                            {detail.runtime}
-                          </span>
-                          {detail.containerName && (
-                            <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] text-sky-400">
-                              <Container className="h-3 w-3" />
-                              {detail.containerName}
+                <div className="space-y-2 border-b border-[var(--border-subtle)] px-4 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
+                        <span className="font-mono font-bold text-sky-400">PID {selectedPid}</span>
+                        {detail && (
+                          <>
+                            <span className="font-semibold text-[var(--text-primary)]">{detail.comm}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                RUNTIME_BADGE[detail.runtime] || RUNTIME_BADGE.native
+                              }`}
+                            >
+                              {detail.runtime}
                             </span>
-                          )}
-                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                            nice={detail.nice} · FD {detail.fdCount}
-                            {detail.wchan && detail.wchan !== '0' ? ` · wchan:${detail.wchan}` : ''}
-                          </span>
+                            {detail.containerName && (
+                              <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] text-sky-400">
+                                <Container className="h-3 w-3" />
+                                {detail.containerName}
+                              </span>
+                            )}
+                            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                              nice={detail.nice} · FD {detail.fdCount}
+                              {detail.wchan && detail.wchan !== '0' ? ` · wchan:${detail.wchan}` : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={loadingDetail}
+                        onClick={() => void loadDetail(selectedPid)}
+                        className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-sky-500/40"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${loadingDetail ? 'animate-spin' : ''}`} />
+                        {L('刷新详情', 'Refresh')}
+                      </button>
+                      {canEdit && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleProcessAction('renice', { nice: 10 })}
+                            title={L('温和降权：调高 nice 值让出 CPU 给核心业务', 'Lower scheduling priority (nice +10)')}
+                            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400 hover:bg-amber-500/20 disabled:opacity-40"
+                          >
+                            renice +10
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleProcessAction('signal', { signal: 'TERM' })}
+                            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40"
+                          >
+                            SIGTERM
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handleProcessAction('signal', { signal: 'KILL' })}
+                            className="rounded-lg bg-rose-600/90 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
+                          >
+                            KILL -9
+                          </button>
                         </>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => setMaximizedPanel((m) => (m === 'detail' ? 'none' : 'detail'))}
+                        title={maximizedPanel === 'detail' ? L('还原分栏视图', 'Restore split view') : L('放大明细与火焰图面板', 'Maximize detail & flamegraph panel')}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-1.5 text-[var(--text-muted)] hover:border-sky-500/40 hover:text-sky-400"
+                      >
+                        {maximizedPanel === 'detail' ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                      </button>
                     </div>
-                    {detail && (
-                      <div className="mt-0.5 max-w-2xl truncate font-mono text-[10.5px] text-[var(--text-muted)]" title={detail.cmdline}>
-                        {detail.cmdline}
-                      </div>
-                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={loadingDetail}
-                      onClick={() => void loadDetail(selectedPid)}
-                      className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-sky-500/40"
-                    >
-                      <RefreshCw className={`h-3 w-3 ${loadingDetail ? 'animate-spin' : ''}`} />
-                      {L('刷新详情', 'Refresh')}
-                    </button>
-                    {canEdit && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleProcessAction('renice', { nice: 10 })}
-                          title={L('温和降权：调高 nice 值让出 CPU 给核心业务', 'Lower scheduling priority (nice +10)')}
-                          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-400 hover:bg-amber-500/20 disabled:opacity-40"
-                        >
-                          renice +10
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleProcessAction('signal', { signal: 'TERM' })}
-                          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-400 hover:bg-rose-500/20 disabled:opacity-40"
-                        >
-                          SIGTERM
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleProcessAction('signal', { signal: 'KILL' })}
-                          className="rounded-lg bg-rose-600/90 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 disabled:opacity-40"
-                        >
-                          KILL -9
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setMaximizedPanel((m) => (m === 'detail' ? 'none' : 'detail'))}
-                      title={maximizedPanel === 'detail' ? L('还原分栏视图', 'Restore split view') : L('放大明细与火焰图面板', 'Maximize detail & flamegraph panel')}
-                      className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-1.5 text-[var(--text-muted)] hover:border-sky-500/40 hover:text-sky-400"
-                    >
-                      {maximizedPanel === 'detail' ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                    </button>
-                  </div>
+                  {/* Full Command & Executable/Working Directory Paths (collapsible when long) */}
+                  {detail && (detail.cmdline || detail.exe || detail.cwd) && (() => {
+                    const hasLongMeta =
+                      (detail.cmdline?.length || 0) > 85 ||
+                      (detail.exe?.length || 0) > 55 ||
+                      (detail.cwd?.length || 0) > 55 ||
+                      Boolean(detail.exe && detail.cwd);
+                    return (
+                      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-2 font-mono text-[11px]">
+                        <div className="flex items-start justify-between gap-2">
+                          <div
+                            onClick={() => hasLongMeta && setCmdExpanded((v) => !v)}
+                            className={`min-w-0 flex-1 space-y-1 ${hasLongMeta ? 'cursor-pointer' : ''} ${
+                              cmdExpanded ? 'max-h-52 overflow-y-auto pr-1' : ''
+                            }`}
+                            title={hasLongMeta ? (cmdExpanded ? L('点击收起', 'Click to collapse') : L('点击展开完整命令与路径', 'Click to expand full command & paths')) : undefined}
+                          >
+                            {detail.cmdline && (
+                              <div className="flex items-start gap-1.5">
+                                <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 text-[10px] font-semibold text-[var(--text-muted)]">
+                                  CMD
+                                </span>
+                                <span
+                                  className={
+                                    cmdExpanded
+                                      ? 'whitespace-pre-wrap break-all text-[var(--text-primary)]'
+                                      : 'line-clamp-1 break-all text-[var(--text-secondary)]'
+                                  }
+                                >
+                                  {detail.cmdline}
+                                </span>
+                              </div>
+                            )}
+                            {(detail.exe || detail.cwd) && (
+                              <div
+                                className={
+                                  cmdExpanded
+                                    ? 'space-y-1'
+                                    : 'flex flex-wrap items-center gap-x-3 gap-y-0.5'
+                                }
+                              >
+                                {detail.exe && (
+                                  <div className="flex min-w-0 items-start gap-1.5">
+                                    <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 text-[10px] font-semibold text-[var(--text-muted)]">
+                                      EXE
+                                    </span>
+                                    <span
+                                      className={
+                                        cmdExpanded
+                                          ? 'break-all text-[var(--text-primary)]'
+                                          : 'truncate text-[var(--text-muted)]'
+                                      }
+                                    >
+                                      {detail.exe}
+                                    </span>
+                                  </div>
+                                )}
+                                {detail.cwd && (
+                                  <div className="flex min-w-0 items-start gap-1.5">
+                                    <span className="shrink-0 rounded bg-[var(--bg-elevated)] px-1 py-0.2 text-[10px] font-semibold text-[var(--text-muted)]">
+                                      CWD
+                                    </span>
+                                    <span
+                                      className={
+                                        cmdExpanded
+                                          ? 'break-all text-[var(--text-primary)]'
+                                          : 'truncate text-[var(--text-muted)]'
+                                      }
+                                    >
+                                      {detail.cwd}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-1 font-sans">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const text = [
+                                  detail.cmdline ? `CMD: ${detail.cmdline}` : '',
+                                  detail.exe ? `EXE: ${detail.exe}` : '',
+                                  detail.cwd ? `CWD: ${detail.cwd}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join('\n');
+                                void navigator.clipboard.writeText(text);
+                                toast.success(L('已复制完整命令与路径', 'Copied full command & paths'));
+                              }}
+                              title={L('复制命令与路径', 'Copy command & paths')}
+                              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                            {hasLongMeta && (
+                              <button
+                                type="button"
+                                onClick={() => setCmdExpanded((v) => !v)}
+                                className="inline-flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:border-[var(--accent-border)]"
+                              >
+                                {cmdExpanded ? (
+                                  <>
+                                    <ChevronUp className="h-3 w-3" />
+                                    {L('收起', 'Collapse')}
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronDown className="h-3 w-3" />
+                                    {L('展开', 'Expand')}
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Detail Sub-tabs */}

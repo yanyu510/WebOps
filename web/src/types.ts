@@ -5,6 +5,8 @@ export interface User {
   totpEnabled?: boolean;
   recoveryCodesRemaining?: number;
   passkeyOnly?: boolean;
+  idleTimeoutSec?: number;
+  accessTokenTtlSec?: number;
   createdAt: string;
 }
 
@@ -1683,6 +1685,195 @@ export interface ProcessProfileResult {
   warnings?: string[];
   collectedAt: string;
 }
+
+// ---- Docker Studio (Phase 1) ----
+
+export interface DockerPortBinding {
+  hostIp?: string;
+  hostPort?: string;
+  containerPort: string;
+  protocol: string;
+}
+
+export interface DockerContainerSummary {
+  id: string;
+  fullId: string;
+  name: string;
+  image: string;
+  state: 'running' | 'exited' | 'paused' | 'restarting' | 'created' | 'dead' | string;
+  status: string;
+  health?: 'healthy' | 'unhealthy' | 'starting' | '' | string;
+  createdAt: string;
+  ports?: string;
+  portBindings: DockerPortBinding[];
+  networks: string[];
+  composeProject?: string;
+  composeService?: string;
+  command?: string;
+  size?: string;
+}
+
+export interface DockerOverview {
+  hostId: string;
+  hostName: string;
+  available: boolean;
+  running: boolean;
+  engineVersion?: string;
+  apiVersion?: string;
+  serverOs?: string;
+  arch?: string;
+  storageDriver?: string;
+  containersTotal: number;
+  containersRunning: number;
+  containersPaused: number;
+  containersStopped: number;
+  containersUnhealthy: number;
+  imagesCount: number;
+  networksCount: number;
+  volumesCount: number;
+  containers: DockerContainerSummary[];
+  error?: string;
+  collectedAt: string;
+}
+
+export interface DockerContainerStatsItem {
+  id: string;
+  name: string;
+  cpuPerc: number;
+  memUsageBytes: number;
+  memLimitBytes: number;
+  memPerc: number;
+  memUsageStr: string;
+  netRxBytes: number;
+  netTxBytes: number;
+  netIoStr: string;
+  blockReadBytes: number;
+  blockWriteBytes: number;
+  blockIoStr: string;
+  pids: number;
+}
+
+export interface DockerEnvVar {
+  key: string;
+  value: string;
+  sensitive: boolean;
+}
+
+export interface DockerContainerMount {
+  type: string;
+  source: string;
+  destination: string;
+  mode?: string;
+  rw: boolean;
+}
+
+export interface DockerContainerNetAttachment {
+  name: string;
+  networkId?: string;
+  ipAddress?: string;
+  gateway?: string;
+  macAddress?: string;
+  aliases?: string[];
+}
+
+export interface DockerHealthLogEntry {
+  start: string;
+  end: string;
+  exitCode: number;
+  output: string;
+}
+
+export interface DockerContainerDetail {
+  id: string;
+  fullId: string;
+  name: string;
+  image: string;
+  imageId?: string;
+  created: string;
+  state: string;
+  status: string;
+  running: boolean;
+  paused: boolean;
+  restarting: boolean;
+  oomKilled: boolean;
+  dead: boolean;
+  pid: number;
+  exitCode: number;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  restartCount: number;
+  healthStatus?: string;
+  healthLogs?: DockerHealthLogEntry[];
+  restartPolicy?: string;
+  restartMaxRetry?: number;
+  hostname?: string;
+  workingDir?: string;
+  user?: string;
+  entrypoint?: string[];
+  cmd?: string[];
+  env: DockerEnvVar[];
+  labels: Record<string, string>;
+  mounts: DockerContainerMount[];
+  ports: DockerPortBinding[];
+  networks: DockerContainerNetAttachment[];
+  memoryLimit: number;
+  nanoCpus: number;
+  privileged: boolean;
+  networkMode?: string;
+  rawJson?: string;
+}
+
+export interface DockerContainerActionResponse {
+  action: string;
+  total: number;
+  success: number;
+  failed: number;
+  results: {
+    id: string;
+    success: boolean;
+    output?: string;
+    error?: string;
+  }[];
+}
+
+export interface DockerContainerFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  linkTarget?: string;
+  size: number;
+  mode: string;
+  modTime: string;
+}
+
+export interface DockerNetworkContainerEndpoint {
+  containerId: string;
+  name: string;
+  ipv4Address?: string;
+  ipv6Address?: string;
+  macAddress?: string;
+}
+
+export interface DockerNetwork {
+  id: string;
+  shortId: string;
+  name: string;
+  driver: string;
+  scope: string;
+  internal: boolean;
+  attachable: boolean;
+  enableIpv6: boolean;
+  created?: string;
+  subnet?: string;
+  gateway?: string;
+  ipRange?: string;
+  containers: DockerNetworkContainerEndpoint[];
+  labels?: Record<string, string>;
+  isBuiltin: boolean;
+}
+
 
 
 

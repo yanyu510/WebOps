@@ -238,7 +238,12 @@ export const TerminalPane = React.forwardRef<TerminalPaneHandle, Props>(
       setStatus('connecting');
       let disposed = false;
       const mwParam = pane.mwConnId ? `&mwConnId=${encodeURIComponent(pane.mwConnId)}` : '';
-      const wsPath = `/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}${mwParam}`;
+      const dkParam = pane.dockerContainer
+        ? `&dockerContainer=${encodeURIComponent(pane.dockerContainer)}&dockerShell=${encodeURIComponent(pane.dockerShell || 'auto')}${
+            pane.dockerUser ? `&dockerUser=${encodeURIComponent(pane.dockerUser)}` : ''
+          }&useSudo=${pane.dockerUseSudo ? '1' : '0'}`
+        : '';
+      const wsPath = `/api/ws/terminal/${pane.hostId}?cols=${term.cols}&rows=${term.rows}${mwParam}${dkParam}`;
 
       void buildWsUrl(wsPath)
         .then((wsUrl) => {

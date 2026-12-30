@@ -297,14 +297,17 @@ func TestHttpOnlyCookieCSRFSingleLogoutAndRefreshReuseDetection(t *testing.T) {
 	if refreshCk1 == nil || !refreshCk1.HttpOnly || refreshCk1.SameSite != http.SameSiteStrictMode || refreshCk1.Path != "/api/auth" {
 		t.Fatalf("expected HttpOnly SameSite=Strict Path=/api/auth refresh cookie, got %+v", refreshCk1)
 	}
+	if refreshCk1.MaxAge != 1800 {
+		t.Fatalf("expected default 30-minute (1800s) idle refresh cookie MaxAge, got %d", refreshCk1.MaxAge)
+	}
 
-	// 1. Cookie-authenticated GET /api/auth/me succeeds without Authorization header
+	// 1. Cookie-authenticated GET /api/auth/me succeeds without Authorization header and exposes idleTimeoutSec
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
 	req.AddCookie(accessCk)
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("cookie GET /api/auth/me failed: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"idleTimeoutSec":1800`) {
+		t.Fatalf("cookie GET /api/auth/me failed or missing idleTimeoutSec=1800: %d %s", w.Code, w.Body.String())
 	}
 
 	// 2. Cookie-authenticated mutating POST WITHOUT X-Requested-With must be blocked (403 CSRF)

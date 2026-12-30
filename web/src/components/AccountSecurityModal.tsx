@@ -77,6 +77,10 @@ export const AccountSecurityModal: React.FC<Props> = ({ open, onClose }) => {
   const [registeringPasskey, setRegisteringPasskey] = useState(false);
   const [deletingPasskeyId, setDeletingPasskeyId] = useState<string | null>(null);
   const [updatingPasskeyPolicy, setUpdatingPasskeyPolicy] = useState(false);
+  const [passkeyStepUp, setPasskeyStepUp] = useState<
+    { kind: 'policy'; next: boolean } | { kind: 'delete'; pk: Passkey } | null
+  >(null);
+  const [passkeyConfirmPassword, setPasskeyConfirmPassword] = useState('');
   const passkeyEnv = checkPasskeyEnvironment();
 
   // Sessions state
@@ -109,6 +113,8 @@ export const AccountSecurityModal: React.FC<Props> = ({ open, onClose }) => {
       setCopiedSecret(false);
       setCopiedCodes(false);
       setNewPasskeyName(suggestPasskeyName());
+      setPasskeyStepUp(null);
+      setPasskeyConfirmPassword('');
     }
   }, [open]);
 
@@ -314,60 +320,58 @@ export const AccountSecurityModal: React.FC<Props> = ({ open, onClose }) => {
     }
   };
 
-  const handleDeletePasskey = async (pk: Passkey) => {
-    const ok = await confirmDialog({
-      title: L('移除通行密钥？', 'Remove Passkey?'),
-      message: L(
-        `确定删除通行密钥「${pk.name}」吗？删除后该设备将无法通过 Passkey 免密登录。`,
-        `Remove Passkey "${pk.name}"? This device will no longer be able to sign in with it.`
-      ),
-      confirmText: L('删除', 'Remove'),
-      danger: true,
-    });
-    if (!ok) return;
-    setDeletingPasskeyId(pk.id);
-    try {
-      await api.del(`/api/auth/passkeys/${pk.id}`);
-      setPasskeys((prev) => prev.filter((item) => item.id !== pk.id));
-      toast.success(L('通行密钥已移除', 'Passkey removed'));
-    } catch (err: any) {
-      toast.error(err.message);
-    } finally {
-      setDeletingPasskeyId(null);
-    }
+  const handleDeletePasskey = (pk: Passkey) => {
+    setPasskeyStepUp({ kind: 'delete', pk });
+    setPasskeyConfirmPassword('');
   };
 
-  const handleTogglePasskeyOnly = async (next: boolean) => {
+  const handleTogglePasskeyOnly = (next: boolean) => {
     if (next && passkeys.length === 0) {
       toast.warning(L('请先至少绑定 1 个 Passkey 后再开启仅 Passkey 登录', 'Register at least one Passkey first'));
       return;
     }
-    if (next) {
-      const ok = await confirmDialog({
-        title: L('开启「仅支持 Passkey 登录」？', 'Enable Passkey-Only Sign-In?'),
-        message: L(
-          `开启后，账号「${user.username}」将无法再使用密码登录，仅允许通过已绑定的 Passkey 登录（其他设备旧会话将立即失效）。如所有设备丢失，可在控制节点本机执行 ./webops --reset-mfa ${user.username} 恢复密码登录。`,
-          `Account "${user.username}" will only allow Passkey sign-in and reject password login (older sessions on other devices will be revoked). You can recover locally on the control node with ./webops --reset-mfa ${user.username}.`
-        ),
-        confirmText: L('确认开启', 'Enable Passkey-Only'),
-      });
-      if (!ok) return;
-    }
-    setUpdatingPasskeyPolicy(true);
-    try {
-      const res = await api.put<{ ok: boolean; token: string; user: User }>('/api/auth/passkeys/policy', {
-        passkeyOnly: next,
-      });
-      await refreshMe(res.token, res.user);
-      toast.success(
-        next
-          ? L('已开启「仅支持 Passkey 登录」，密码登录已禁用', 'Passkey-only sign-in enabled; password login is now disabled')
-          : L('已关闭「仅支持 Passkey 登录」，密码登录已重新启用', 'Passkey-only sign-in disabled; password login re-enabled')
-      );
-    } catch (err: any) {
-      toast.error(err.message);
-    } finally {
-      setUpdatingPasskeyPolicy(false);
+    setPasskeyStepUp({ kind: 'policy', next });
+    setPasskeyConfirmPassword('');
+  };
+
+  const handleConfirmPasskeyStepUp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passkeyStepUp || !passkeyConfirmPassword) return;
+    if (passkeyStepUp.kind === 'delete') {
+      const pk = passkeyStepUp.pk;
+      setDeletingPasskeyId(pk.id);
+      try {
+        await api.delete(`/api/auth/passkeys/${pk.id}`, { password: passkeyConfirmPassword });
+        setPasskeys((prev) => prev.filter((item) => item.id !== pk.id));
+        setPasskeyStepUp(null);
+        setPasskeyConfirmPassword('');
+        toast.success(L('通行密钥已移除', 'Passkey removed'));
+      } catch (err: any) {
+        toast.error(err.message);
+      } finally {
+        setDeletingPasskeyId(null);
+      }
+    } else {
+      const next = passkeyStepUp.next;
+      setUpdatingPasskeyPolicy(true);
+      try {
+        const res = await api.put<{ ok: boolean; token: string; user: User }>('/api/auth/passkeys/policy', {
+          passkeyOnly: next,
+          password: passkeyConfirmPassword,
+        });
+        await refreshMe(res.token, res.user);
+        setPasskeyStepUp(null);
+        setPasskeyConfirmPassword('');
+        toast.success(
+          next
+            ? L('已开启「仅支持 Passkey 登录」，密码登录已禁用', 'Passkey-only sign-in enabled; password login is now disabled')
+            : L('已关闭「仅支持 Passkey 登录」，密码登录已重新启用', 'Passkey-only sign-in disabled; password login re-enabled')
+        );
+      } catch (err: any) {
+        toast.error(err.message);
+      } finally {
+        setUpdatingPasskeyPolicy(false);
+      }
     }
   };
 
@@ -830,6 +834,57 @@ export const AccountSecurityModal: React.FC<Props> = ({ open, onClose }) => {
                   </p>
                 </div>
               </label>
+
+              {/* Step-up password verification for Passkey policy change / deletion */}
+              {passkeyStepUp && (
+                <form
+                  onSubmit={handleConfirmPasskeyStepUp}
+                  className="space-y-3 rounded-xl border border-amber-500/40 bg-[var(--status-warn-soft)] p-4"
+                >
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {passkeyStepUp.kind === 'delete'
+                      ? L(`安全确认：移除通行密钥「${passkeyStepUp.pk.name}」`, `Confirm Removal: "${passkeyStepUp.pk.name}"`)
+                      : passkeyStepUp.next
+                      ? L('安全确认：开启「仅支持 Passkey 登录」', 'Confirm: Enable Passkey-Only Sign-In')
+                      : L('安全确认：关闭「仅支持 Passkey 登录」', 'Confirm: Disable Passkey-Only Sign-In')}
+                  </div>
+                  <p className="text-[12px] text-[var(--text-secondary)]">
+                    {L('为防止会话劫持篡改认证策略，请输入当前账号密码以完成二次身份校验。', 'Enter your current account password to verify this security change.')}
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="password"
+                      autoFocus
+                      required
+                      value={passkeyConfirmPassword}
+                      onChange={(e) => setPasskeyConfirmPassword(e.target.value)}
+                      placeholder={L('请输入当前登录密码', 'Current password')}
+                      className="ops-input flex-1 rounded-lg px-3 py-1.5 text-[13px]"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasskeyStepUp(null);
+                          setPasskeyConfirmPassword('');
+                        }}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)]"
+                      >
+                        {L('取消', 'Cancel')}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={updatingPasskeyPolicy || deletingPasskeyId !== null}
+                        className={`keep-white rounded-lg px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50 ${
+                          passkeyStepUp.kind === 'delete' ? 'bg-rose-600 hover:bg-rose-500' : 'ops-btn-primary'
+                        }`}
+                      >
+                        {L('确认', 'Confirm')}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
 
               {/* Registered passkeys list */}
               <div className="space-y-2">

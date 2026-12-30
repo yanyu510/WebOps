@@ -20,7 +20,8 @@ import { useI18n } from '../i18n';
 import { useAppStore, type TerminalPaneConfig } from '../stores/appStore';
 import { toast } from '../stores/feedbackStore';
 import { useQuickOpsStore, type QuickOpsTab } from '../stores/quickOpsStore';
-import { buildUploadFormData, filterReadableFiles } from '../utils/fileUpload';
+import { useTransferStore } from '../stores/transferStore';
+import { filterReadableFiles } from '../utils/fileUpload';
 import { TerminalAssistantPanel } from './TerminalAssistantPanel';
 import { TerminalPane, type TerminalPaneHandle } from './TerminalPane';
 
@@ -58,6 +59,18 @@ export const GlobalQuickOpsDock: React.FC = () => {
   const [paneNonce, setPaneNonce] = useState(1);
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   const [uploadingQuick, setUploadingQuick] = useState(false);
+  const [quickUploadJobId, setQuickUploadJobId] = useState<string | null>(null);
+  const quickUploadJob = useTransferStore((s) =>
+    quickUploadJobId ? s.jobs.find((j) => j.id === quickUploadJobId) || null : null
+  );
+
+  useEffect(() => {
+    if (!quickUploadJob) return;
+    if (quickUploadJob.status === 'completed' || quickUploadJob.status === 'partial_failed') {
+      setFilesRefreshKey((k) => k + 1);
+      setQuickUploadJobId(null);
+    }
+  }, [quickUploadJob?.id, quickUploadJob?.status]);
 
   const termRef = useRef<TerminalPaneHandle | null>(null);
   const lastCmdRef = useRef<{ cmd: string; ts: number }>({ cmd: '', ts: 0 });
@@ -315,14 +328,21 @@ export const GlobalQuickOpsDock: React.FC = () => {
           );
         }
         if (files.length === 0) return;
-        const fd = buildUploadFormData(files, targetDir || '~');
-        await api.post(`/api/files/${selectedHost.id}/upload`, fd);
-        setFilesRefreshKey((k) => k + 1);
-        toast.success(
+        const job = await useTransferStore.getState().startResumableUpload({
+          hostIds: [selectedHost.id],
+          files,
+          targetDir: targetDir || '~',
+          conflictPolicy: 'overwrite',
+          relayMode: 'direct',
+          concurrency: 1,
+        });
+        setQuickUploadJobId(job.id);
+        toast.info(
           L(
-            `已上传 ${files.length} 个文件至 ${selectedHost.name}:${targetDir || '~'}`,
-            `Uploaded ${files.length} file(s) to ${selectedHost.name}:${targetDir || '~'}`
-          )
+            `已启动分片上传（${files.length} 个文件）至 ${selectedHost.name}:${targetDir || '~'}`,
+            `Started chunked upload (${files.length} file(s)) to ${selectedHost.name}:${targetDir || '~'}`
+          ),
+          5000
         );
       } catch (err: any) {
         toast.error(`${L('上传失败', 'Upload failed')}: ${err.message}`);
