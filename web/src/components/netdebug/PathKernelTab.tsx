@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Cpu,
   Gauge,
@@ -9,6 +10,7 @@ import {
   RefreshCw,
   Route,
   Sparkles,
+  XCircle,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useI18n } from '../../i18n';
@@ -280,36 +282,161 @@ export const PathKernelTab: React.FC<Props> = ({ hostId, hosts, useSudo, canEdit
                 </button>
               </div>
 
-              {pathRes.hops && pathRes.hops.length > 0 && (
-                <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
-                  <table className="w-full text-left font-mono text-[12px]">
-                    <thead className="ops-table-head border-b">
-                      <tr>
-                        <th className="w-14 px-3 py-1.5">Hop</th>
-                        <th className="px-3 py-1.5">Host</th>
-                        <th className="w-20 px-3 py-1.5 text-right">Loss%</th>
-                        <th className="w-20 px-3 py-1.5 text-right">Avg</th>
-                        <th className="w-20 px-3 py-1.5 text-right">Best</th>
-                        <th className="w-20 px-3 py-1.5 text-right">Worst</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[var(--border-subtle)]">
-                      {pathRes.hops.map((h) => (
-                        <tr key={h.hop} className="hover:bg-[var(--bg-surface-subtle)]">
-                          <td className="px-3 py-1.5 text-[var(--text-muted)]">{h.hop}</td>
-                          <td className="px-3 py-1.5 text-[var(--text-primary)]">{h.host}</td>
-                          <td className={`px-3 py-1.5 text-right ${h.lossPct > 0 ? 'font-semibold text-[var(--status-danger-text)]' : 'text-[var(--status-ok-text)]'}`}>
-                            {h.lossPct.toFixed(1)}%
-                          </td>
-                          <td className="px-3 py-1.5 text-right text-[var(--text-primary)]">{h.avgMs.toFixed(1)} ms</td>
-                          <td className="px-3 py-1.5 text-right text-[var(--text-muted)]">{h.bestMs.toFixed(1)} ms</td>
-                          <td className="px-3 py-1.5 text-right text-[var(--text-muted)]">{h.worstMs.toFixed(1)} ms</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              {pathRes.hops && pathRes.hops.length > 0 && (() => {
+                // Static hop-by-hop visual request path diagram (highlights packet loss, timeouts & latency spikes)
+                let prevValidMs = 0;
+                const hopNodes = pathRes.hops.map((h) => {
+                  const isTimeout =
+                    !h.host || h.host === '*' || h.host === '???' || h.host.toLowerCase().includes('waiting');
+                  const deltaMs = !isTimeout && prevValidMs > 0 ? h.avgMs - prevValidMs : 0;
+                  if (!isTimeout && h.avgMs > 0) prevValidMs = h.avgMs;
+
+                  let status: 'ok' | 'warn' | 'error' = 'ok';
+                  let issueLabel = '';
+                  if (isTimeout || h.lossPct >= 20) {
+                    status = 'error';
+                    issueLabel = isTimeout
+                      ? L('超时无响应 (*)', 'Timeout (*)')
+                      : `${L('丢包', 'Loss')} ${h.lossPct.toFixed(0)}%`;
+                  } else if (h.lossPct > 0) {
+                    status = 'warn';
+                    issueLabel = `${L('丢包', 'Loss')} ${h.lossPct.toFixed(1)}%`;
+                  } else if (h.avgMs >= 120 || deltaMs >= 60) {
+                    status = 'warn';
+                    issueLabel =
+                      deltaMs >= 60
+                        ? `${L('延迟激增', 'Spike')} +${deltaMs.toFixed(0)}ms`
+                        : `${L('高延迟', 'High RTT')} ${h.avgMs.toFixed(0)}ms`;
+                  }
+                  return { hop: h, isTimeout, status, issueLabel };
+                });
+
+                const problemHops = hopNodes.filter((n) => n.status !== 'ok');
+
+                return (
+                  <>
+                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {L('逐跳请求路径图', 'Hop-by-Hop Request Path')}
+                        </span>
+                        {problemHops.length > 0 ? (
+                          <span className="flex items-center gap-1 font-medium text-rose-600 dark:text-rose-300">
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                            {L(
+                              `标出 ${problemHops.length} 个异常/告警跃点：${problemHops.slice(0, 3).map((n) => `Hop ${n.hop.hop} (${n.issueLabel})`).join('、')}`,
+                              `${problemHops.length} problematic hop(s): ${problemHops.slice(0, 3).map((n) => `Hop ${n.hop.hop} (${n.issueLabel})`).join(', ')}`
+                            )}
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            {L('全路径跃点正常，无丢包或明显延迟突增', 'All hops healthy (no loss or latency spike)')}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-2">
+                        {/* Source Node */}
+                        <div className="shrink-0 rounded-lg border border-sky-500/40 bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11.5px]">
+                          <div className="text-[10px] font-semibold text-sky-500">SRC</div>
+                          <div className="mt-0.5 font-semibold text-[var(--text-primary)]">
+                            {hosts.find((x) => x.id === hostId)?.name || L('本机', 'Local')}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">0.0 ms</div>
+                        </div>
+
+                        {hopNodes.map(({ hop, isTimeout, status, issueLabel }) => (
+                          <React.Fragment key={hop.hop}>
+                            <div className="flex shrink-0 flex-col items-center">
+                              <ArrowRight
+                                className={`h-4 w-4 ${
+                                  status === 'error'
+                                    ? 'text-rose-500'
+                                    : status === 'warn'
+                                    ? 'text-amber-500'
+                                    : 'text-emerald-500/80'
+                                }`}
+                              />
+                            </div>
+                            <div
+                              className={`min-w-[126px] shrink-0 rounded-lg border px-2.5 py-2 font-mono text-[11.5px] ${
+                                status === 'error'
+                                  ? 'border-rose-500/60 bg-rose-500/10'
+                                  : status === 'warn'
+                                  ? 'border-amber-500/60 bg-amber-500/10'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[10px]">
+                                <span className="font-semibold text-[var(--text-muted)]">HOP {hop.hop}</span>
+                                {status === 'error' ? (
+                                  <XCircle className="h-3.5 w-3.5 text-rose-500" />
+                                ) : status === 'warn' ? (
+                                  <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                                ) : (
+                                  <CheckCircle2 className="h-3 w-3 text-emerald-500" />
+                                )}
+                              </div>
+                              <div
+                                className="mt-0.5 max-w-[150px] truncate font-semibold text-[var(--text-primary)]"
+                                title={hop.host}
+                              >
+                                {hop.host || '*'}
+                              </div>
+                              <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px]">
+                                <span className="text-[var(--text-secondary)]">
+                                  {isTimeout ? '—' : `${hop.avgMs.toFixed(1)} ms`}
+                                </span>
+                                {issueLabel && (
+                                  <span
+                                    className={`rounded px-1 py-0.2 text-[10px] font-semibold ${
+                                      status === 'error'
+                                        ? 'bg-rose-500/20 text-rose-600 dark:text-rose-300'
+                                        : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    {issueLabel}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)]">
+                      <table className="w-full text-left font-mono text-[12px]">
+                        <thead className="ops-table-head border-b">
+                          <tr>
+                            <th className="w-14 px-3 py-1.5">Hop</th>
+                            <th className="px-3 py-1.5">Host</th>
+                            <th className="w-20 px-3 py-1.5 text-right">Loss%</th>
+                            <th className="w-20 px-3 py-1.5 text-right">Avg</th>
+                            <th className="w-20 px-3 py-1.5 text-right">Best</th>
+                            <th className="w-20 px-3 py-1.5 text-right">Worst</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border-subtle)]">
+                          {pathRes.hops.map((h) => (
+                            <tr key={h.hop} className="hover:bg-[var(--bg-surface-subtle)]">
+                              <td className="px-3 py-1.5 text-[var(--text-muted)]">{h.hop}</td>
+                              <td className="px-3 py-1.5 text-[var(--text-primary)]">{h.host}</td>
+                              <td className={`px-3 py-1.5 text-right ${h.lossPct > 0 ? 'font-semibold text-[var(--status-danger-text)]' : 'text-[var(--status-ok-text)]'}`}>
+                                {h.lossPct.toFixed(1)}%
+                              </td>
+                              <td className="px-3 py-1.5 text-right text-[var(--text-primary)]">{h.avgMs.toFixed(1)} ms</td>
+                              <td className="px-3 py-1.5 text-right text-[var(--text-muted)]">{h.bestMs.toFixed(1)} ms</td>
+                              <td className="px-3 py-1.5 text-right text-[var(--text-muted)]">{h.worstMs.toFixed(1)} ms</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                );
+              })()}
 
               <pre className="max-h-60 overflow-auto rounded-lg bg-[var(--bg-code)] p-3 font-mono text-[12px] text-[var(--text-secondary)]">
                 {pathRes.rawOutput}

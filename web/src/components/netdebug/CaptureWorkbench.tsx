@@ -16,6 +16,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Route,
   Sparkles,
   Square,
   Trash2,
@@ -26,6 +27,7 @@ import { api, buildDownloadUrl, buildWsUrl } from '../../api/client';
 import { useI18n } from '../../i18n';
 import { confirmDialog, toast } from '../../stores/feedbackStore';
 import type {
+  CapturePathGraph,
   CaptureStats,
   DecodedPacket,
   NetDebugBatchStartResult,
@@ -36,6 +38,7 @@ import type {
 import { formatBytes, formatTime } from '../../utils/format';
 import { CapturePane, type MultiCapturePaneState } from './CapturePane';
 import { MultiTargetPickerModal, type MultiCapturePaneSpec } from './MultiTargetPickerModal';
+import { RequestPathGraph } from './RequestPathGraph';
 
 interface Props {
   hostId: string;
@@ -113,16 +116,24 @@ export const CaptureWorkbench: React.FC<Props> = ({
   const [captures, setCaptures] = useState<NetDebugCaptureRecord[]>([]);
   const [activeId, setActiveId] = useState('');
   const [activeRecord, setActiveRecord] = useState<NetDebugCaptureRecord | null>(null);
+  const activeIdRef = useRef('');
+  activeIdRef.current = activeId;
   const wsRef = useRef<WebSocket | null>(null);
+  const livePendingPktsRef = useRef<DecodedPacket[]>([]);
+  const liveFlushTimerRef = useRef<number | null>(null);
+  const liveMaxPktNumRef = useRef<number>(0);
+  const liveCapIdRef = useRef<string>('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Analysis panes
-  const [subView, setSubView] = useState<'packets' | 'stats'>('packets');
+  const [subView, setSubView] = useState<'packets' | 'path' | 'stats'>('packets');
   const [displayFilter, setDisplayFilter] = useState('');
   const [appliedFilter, setAppliedFilter] = useState('');
   const [packets, setPackets] = useState<DecodedPacket[]>([]);
   const [matchedTotal, setMatchedTotal] = useState(0);
   const [allTotal, setAllTotal] = useState(0);
+  const [pageOffset, setPageOffset] = useState(0);
+  const [pageSize, setPageSize] = useState(1000);
   const [loadingPkts, setLoadingPkts] = useState(false);
 
   const [selectedNum, setSelectedNum] = useState<number | null>(null);
@@ -133,6 +144,10 @@ export const CaptureWorkbench: React.FC<Props> = ({
 
   const [stats, setStats] = useState<CaptureStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
+
+  const [pathGraph, setPathGraph] = useState<CapturePathGraph | null>(null);
+  const [loadingPathGraph, setLoadingPathGraph] = useState(false);
+  const pathGraphAISummaryRef = useRef<(() => string | null) | null>(null);
 
   // Follow TCP Stream modal
   const [streamData, setStreamData] = useState<TCPStreamResult | null>(null);
@@ -255,52 +270,121 @@ export const CaptureWorkbench: React.FC<Props> = ({
     }
   }, [prefillBPF, onConsumePrefillBPF]);
 
+  const syncCaptureRecord = useCallback((rec: NetDebugCaptureRecord) => {
+    setCaptures((prev) => {
+      const idx = prev.findIndex((c) => c.id === rec.id);
+      if (idx < 0) return [rec, ...prev];
+      const next = [...prev];
+      next[idx] = { ...next[idx], ...rec };
+      return next;
+    });
+    if (activeIdRef.current === rec.id) {
+      setActiveRecord(rec);
+    }
+  }, []);
+
   const loadCaptures = useCallback(async () => {
     try {
       const list = await api.get<NetDebugCaptureRecord[]>('/api/netdebug/captures?limit=100');
       setCaptures(list || []);
-      if (!activeId && list && list.length > 0) {
+      if (!activeIdRef.current && list && list.length > 0) {
         setActiveId(list[0].id);
         setActiveRecord(list[0]);
+      } else if (activeIdRef.current && list) {
+        const cur = list.find((c) => c.id === activeIdRef.current);
+        if (cur) setActiveRecord(cur);
       }
     } catch {
       // ignore
     }
-  }, [activeId]);
+  }, []);
 
   useEffect(() => {
     void loadCaptures();
   }, [loadCaptures]);
 
-  // Clean up WS on unmount
+  const clearLiveBuffer = useCallback(() => {
+    livePendingPktsRef.current = [];
+    if (liveFlushTimerRef.current !== null) {
+      window.clearTimeout(liveFlushTimerRef.current);
+      liveFlushTimerRef.current = null;
+    }
+  }, []);
+
+  const flushLivePackets = useCallback(() => {
+    liveFlushTimerRef.current = null;
+    const batch = livePendingPktsRef.current;
+    if (batch.length === 0) return;
+    livePendingPktsRef.current = [];
+
+    let maxNum = liveMaxPktNumRef.current;
+    for (let i = 0; i < batch.length; i++) {
+      if (batch[i].number > maxNum) maxNum = batch[i].number;
+    }
+    liveMaxPktNumRef.current = maxNum;
+
+    // Keep a responsive rolling window (latest 1000 rows) during live capture so React never
+    // freezes even under 20,000-packet bursts. Full packets are persisted to disk and paginated on completion.
+    setPackets((prev) => {
+      const merged = prev.concat(batch);
+      return merged.length > 1000 ? merged.slice(merged.length - 1000) : merged;
+    });
+    setAllTotal((prev) => Math.max(prev + batch.length, maxNum));
+    setMatchedTotal((prev) => Math.max(prev + batch.length, maxNum));
+
+    const capId = liveCapIdRef.current;
+    if (capId && maxNum > 0) {
+      setCaptures((prev) =>
+        prev.map((c) => (c.id === capId && maxNum > c.packetCount ? { ...c, packetCount: maxNum } : c))
+      );
+      setActiveRecord((prev) =>
+        prev && prev.id === capId && maxNum > prev.packetCount ? { ...prev, packetCount: maxNum } : prev
+      );
+    }
+  }, []);
+
+  const scheduleLiveFlush = useCallback(() => {
+    if (liveFlushTimerRef.current !== null) return;
+    liveFlushTimerRef.current = window.setTimeout(flushLivePackets, 120);
+  }, [flushLivePackets]);
+
+  // Clean up WS and live flush timer on unmount
   useEffect(() => {
     return () => {
       wsRef.current?.close();
+      clearLiveBuffer();
     };
-  }, []);
+  }, [clearLiveBuffer]);
 
-  const loadPackets = useCallback(async (capId: string, filter: string) => {
-    if (!capId) return;
-    setLoadingPkts(true);
-    try {
-      const q = new URLSearchParams({ limit: '1000' });
-      if (filter.trim()) q.set('filter', filter.trim());
-      const res = await api.get<{
-        capture: NetDebugCaptureRecord;
-        packets: DecodedPacket[];
-        matched: number;
-        total: number;
-      }>(`/api/netdebug/captures/${capId}/packets?${q.toString()}`);
-      setActiveRecord(res.capture);
-      setPackets(res.packets || []);
-      setMatchedTotal(res.matched || 0);
-      setAllTotal(res.total || 0);
-    } catch (e: any) {
-      toast.error(e?.message || L('加载数据包失败', 'Failed to load packets'));
-    } finally {
-      setLoadingPkts(false);
-    }
-  }, [L]);
+  const loadPackets = useCallback(
+    async (capId: string, filter: string, offset = 0, limit = pageSize) => {
+      if (!capId) return;
+      setLoadingPkts(true);
+      try {
+        const q = new URLSearchParams({
+          offset: String(Math.max(0, offset)),
+          limit: String(limit),
+        });
+        if (filter.trim()) q.set('filter', filter.trim());
+        const res = await api.get<{
+          capture: NetDebugCaptureRecord;
+          packets: DecodedPacket[];
+          matched: number;
+          total: number;
+        }>(`/api/netdebug/captures/${capId}/packets?${q.toString()}`);
+        syncCaptureRecord(res.capture);
+        setPackets(res.packets || []);
+        setMatchedTotal(res.matched || 0);
+        setAllTotal(res.total || 0);
+        setPageOffset(Math.max(0, offset));
+      } catch (e: any) {
+        toast.error(e?.message || L('加载数据包失败', 'Failed to load packets'));
+      } finally {
+        setLoadingPkts(false);
+      }
+    },
+    [L, pageSize, syncCaptureRecord]
+  );
 
   const loadStats = useCallback(async (capId: string, filter: string) => {
     if (!capId) return;
@@ -316,31 +400,55 @@ export const CaptureWorkbench: React.FC<Props> = ({
     }
   }, [L]);
 
+  const loadPathGraph = useCallback(async (capId: string, filter: string) => {
+    if (!capId) return;
+    setLoadingPathGraph(true);
+    try {
+      const params = new URLSearchParams();
+      if (filter.trim()) params.set('filter', filter.trim());
+      params.set('useSudo', useSudo ? '1' : '0');
+      const res = await api.get<CapturePathGraph>(`/api/netdebug/captures/${capId}/path-graph?${params.toString()}`);
+      setPathGraph(res);
+    } catch (e: any) {
+      toast.error(e?.message || L('构建请求路径图失败', 'Failed to build request path graph'));
+    } finally {
+      setLoadingPathGraph(false);
+    }
+  }, [L, useSudo]);
+
   // When activeId changes and it is not running, load packets from disk
   const selectCapture = useCallback(
     async (rec: NetDebugCaptureRecord) => {
       wsRef.current?.close();
       wsRef.current = null;
+      clearLiveBuffer();
       setActiveId(rec.id);
       setActiveRecord(rec);
       setSelectedNum(null);
       setDetail(null);
       setHighlightRange(null);
       setStats(null);
+      setPathGraph(null);
+      setPageOffset(0);
       if (rec.status === 'running') {
         void attachLiveWS(rec.id);
       } else {
-        await loadPackets(rec.id, appliedFilter);
+        await loadPackets(rec.id, appliedFilter, 0);
         if (subView === 'stats') {
           await loadStats(rec.id, appliedFilter);
+        } else if (subView === 'path') {
+          await loadPathGraph(rec.id, appliedFilter);
         }
       }
     },
-    [appliedFilter, loadPackets, loadStats, subView]
+    [appliedFilter, clearLiveBuffer, loadPackets, loadPathGraph, loadStats, subView]
   );
 
   const attachLiveWS = async (capId: string) => {
     wsRef.current?.close();
+    clearLiveBuffer();
+    liveCapIdRef.current = capId;
+    liveMaxPktNumRef.current = 0;
     try {
       const wsUrl = await buildWsUrl(`/api/ws/netdebug/capture/${capId}`);
       const ws = new WebSocket(wsUrl);
@@ -348,25 +456,40 @@ export const CaptureWorkbench: React.FC<Props> = ({
       setPackets([]);
       setMatchedTotal(0);
       setAllTotal(0);
+      setPageOffset(0);
+      let gotDone = false;
+
+      const finalizeFromRecord = (rec: NetDebugCaptureRecord) => {
+        flushLivePackets();
+        syncCaptureRecord(rec);
+        if (rec.error) {
+          toast.error(rec.error);
+        }
+        void loadCaptures();
+        void loadPackets(capId, '', 0);
+        void loadPathGraph(capId, '');
+      };
+
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'status' && msg.record) {
-            setActiveRecord(msg.record);
-          } else if (msg.type === 'packet' && msg.packet) {
-            setPackets((prev) => {
-              const next = prev.length >= 2000 ? prev.slice(prev.length - 1999) : prev;
-              return [...next, msg.packet];
-            });
-            setAllTotal((n) => n + 1);
-            setMatchedTotal((n) => n + 1);
-          } else if (msg.type === 'done' && msg.record) {
-            setActiveRecord(msg.record);
-            if (msg.record.error) {
-              toast.error(msg.record.error);
+            const rec = msg.record as NetDebugCaptureRecord;
+            if (rec.packetCount > liveMaxPktNumRef.current) {
+              liveMaxPktNumRef.current = rec.packetCount;
             }
-            void loadCaptures();
-            void loadPackets(capId, '');
+            syncCaptureRecord(rec);
+            setAllTotal((prev) => Math.max(prev, rec.packetCount));
+            setMatchedTotal((prev) => Math.max(prev, rec.packetCount));
+          } else if (msg.type === 'packet' && msg.packet) {
+            livePendingPktsRef.current.push(msg.packet);
+            scheduleLiveFlush();
+          } else if (msg.type === 'packets' && Array.isArray(msg.packets) && msg.packets.length > 0) {
+            livePendingPktsRef.current.push(...msg.packets);
+            scheduleLiveFlush();
+          } else if (msg.type === 'done' && msg.record) {
+            gotDone = true;
+            finalizeFromRecord(msg.record as NetDebugCaptureRecord);
           } else if (msg.type === 'error' && msg.message) {
             toast.error(msg.message);
           }
@@ -376,6 +499,30 @@ export const CaptureWorkbench: React.FC<Props> = ({
       };
       ws.onclose = () => {
         if (wsRef.current === ws) wsRef.current = null;
+        flushLivePackets();
+        // Recovery fallback: if WS closed before "done" arrived (e.g. proxy reset or burst backpressure),
+        // reconcile immediately with server state so dropdown & packet list never freeze at 0 pkts.
+        if (!gotDone && activeIdRef.current === capId) {
+          void (async () => {
+            try {
+              const list = await api.get<NetDebugCaptureRecord[]>('/api/netdebug/captures?limit=100');
+              setCaptures(list || []);
+              const latest = (list || []).find((c) => c.id === capId);
+              if (latest) {
+                setActiveRecord(latest);
+                if (latest.status === 'running') {
+                  // Still running on backend — seamlessly re-attach live stream
+                  void attachLiveWS(capId);
+                } else {
+                  void loadPackets(capId, '', 0);
+                  void loadPathGraph(capId, '');
+                }
+              }
+            } catch {
+              // ignore
+            }
+          })();
+        }
       };
     } catch (e: any) {
       toast.error(e?.message || L('实时抓包流连接失败', 'Live capture WebSocket failed'));
@@ -422,7 +569,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
     if (!activeId) return;
     try {
       const res = await api.post<{ capture: NetDebugCaptureRecord }>(`/api/netdebug/captures/${activeId}/stop`, {});
-      if (res.capture) setActiveRecord(res.capture);
+      if (res.capture) syncCaptureRecord(res.capture);
       toast.success(L('已停止抓包', 'Capture stopped'));
     } catch (e: any) {
       toast.error(e?.message || L('停止失败', 'Failed to stop capture'));
@@ -651,7 +798,8 @@ export const CaptureWorkbench: React.FC<Props> = ({
         engine: p.record?.engine || '',
         status: p.record?.status || 'idle',
         error: p.error || p.record?.error || '',
-        packetCount: p.record?.packetCount ?? pkts.length,
+        totalPacketCount: p.record?.packetCount ?? pkts.length,
+        filteredPacketCount: pkts.length,
         anomalies: anomalies.map((x) => ({
           no: x.number,
           t: x.relativeSec,
@@ -675,32 +823,170 @@ export const CaptureWorkbench: React.FC<Props> = ({
 
   const applyFilter = () => {
     setAppliedFilter(displayFilter);
+    setStats(null);
+    setPathGraph(null);
     if (activeId && activeRecord?.status !== 'running') {
       void loadPackets(activeId, displayFilter);
       if (subView === 'stats') void loadStats(activeId, displayFilter);
+      if (subView === 'path') void loadPathGraph(activeId, displayFilter);
+    }
+  };
+
+  const jumpToFilteredPackets = (flt: string) => {
+    setDisplayFilter(flt);
+    setAppliedFilter(flt);
+    setStats(null);
+    setPathGraph(null);
+    setSubView('packets');
+    if (activeId && activeRecord?.status !== 'running') {
+      void loadPackets(activeId, flt);
     }
   };
 
   const triggerAIDiagnose = async () => {
     if (!activeId) return;
-    let st = stats;
-    if (!st) {
+    const effectiveFilter = displayFilter.trim();
+    const filterChanged = effectiveFilter !== appliedFilter.trim();
+
+    // If user typed a filter without clicking Apply first, apply it automatically before diagnosing
+    if (filterChanged) {
+      setAppliedFilter(effectiveFilter);
+      setStats(null);
+      setPathGraph(null);
+    }
+
+    // When currently viewing Path Graph, diagnose the exact filtered Path Graph scope
+    if (subView === 'path') {
+      if (!filterChanged && pathGraphAISummaryRef.current) {
+        const graphSummary = pathGraphAISummaryRef.current();
+        if (graphSummary) {
+          onAskAI('packet-path-graph', graphSummary);
+          return;
+        }
+      }
+      if (filterChanged && activeRecord?.status !== 'running') {
+        try {
+          const params = new URLSearchParams();
+          if (effectiveFilter) params.set('filter', effectiveFilter);
+          params.set('useSudo', useSudo ? '1' : '0');
+          const freshGraph = await api.get<CapturePathGraph>(
+            `/api/netdebug/captures/${activeId}/path-graph?${params.toString()}`
+          );
+          setPathGraph(freshGraph);
+          void loadPackets(activeId, effectiveFilter);
+          const summary = JSON.stringify(
+            {
+              host: freshGraph.hostName || '',
+              scope: effectiveFilter ? 'filtered-paths' : 'all-paths',
+              filters: { displayFilter: effectiveFilter, statusFilter: 'all', searchText: '' },
+              filteredStats: {
+                nodes: freshGraph.totalNodes,
+                edges: freshGraph.totalEdges,
+                errorEdges: freshGraph.errorEdges,
+                warnEdges: freshGraph.warnEdges,
+                okEdges: freshGraph.okEdges,
+                findings: freshGraph.findings.length,
+              },
+              localIpHint: freshGraph.localIpHint,
+              findings: freshGraph.findings.slice(0, 30),
+              paths: freshGraph.edges.slice(0, 25).map((e) => ({
+                path: `${e.sourceContainer ? `${e.sourceContainer.name}(${e.source})` : e.source} -> ${e.targetContainer ? `${e.targetContainer.name}(${e.target})` : e.target}`,
+                status: e.status,
+                protocols: e.protocols,
+                ports: e.targetPorts,
+                packets: e.packets,
+                bytes: e.bytes,
+                avgHandshakeMs: e.avgHandshakeMs,
+                estHops: e.estHops,
+                issues: e.issues?.map((i) => ({ code: i.code, severity: i.severity, count: i.count, detail: i.detailZh })),
+              })),
+            },
+            null,
+            2
+          );
+          onAskAI('packet-path-graph', summary);
+          return;
+        } catch {
+          // fall through to packet-level diagnosis
+        }
+      }
+    }
+
+    let diagPackets = packets;
+    let diagMatched = matchedTotal;
+    let diagTotal = allTotal;
+    let st: CaptureStats | null = null;
+
+    if (activeRecord?.status !== 'running') {
+      if (filterChanged) {
+        try {
+          const q = new URLSearchParams({ limit: '500', offset: '0' });
+          if (effectiveFilter) q.set('filter', effectiveFilter);
+          const res = await api.get<{
+            capture: NetDebugCaptureRecord;
+            packets: DecodedPacket[];
+            matched: number;
+            total: number;
+          }>(`/api/netdebug/captures/${activeId}/packets?${q.toString()}`);
+          diagPackets = res.packets || [];
+          diagMatched = res.matched || 0;
+          diagTotal = res.total || 0;
+          setPackets(diagPackets);
+          setMatchedTotal(diagMatched);
+          setAllTotal(diagTotal);
+        } catch {
+          // keep current packets on transient error
+        }
+        if (subView === 'path') {
+          void loadPathGraph(activeId, effectiveFilter);
+        }
+      }
+      // Always fetch stats with the exact effectiveFilter so cached unfiltered stats are never reused
       try {
-        const q = appliedFilter.trim() ? `?filter=${encodeURIComponent(appliedFilter.trim())}` : '';
+        const q = effectiveFilter ? `?filter=${encodeURIComponent(effectiveFilter)}` : '';
         st = await api.get<CaptureStats>(`/api/netdebug/captures/${activeId}/stats${q}`);
         setStats(st);
       } catch {
         // fallback to visible packets
       }
     }
-    const anomalies = packets.filter((p) => p.anomaly || p.severity === 'error' || p.severity === 'warn').slice(0, 25);
-    const samplePkts = packets.slice(0, 30);
+
+    const anomalies = diagPackets
+      .filter((p) => p.anomaly || p.severity === 'error' || p.severity === 'warn')
+      .slice(0, 25);
+    const samplePkts = diagPackets.slice(0, 30);
     const summary = JSON.stringify(
       {
-        capture: activeRecord ? { name: activeRecord.name, host: activeRecord.hostName, iface: activeRecord.interface, bpf: activeRecord.bpf, engine: activeRecord.engine } : null,
+        capture: activeRecord
+          ? {
+              name: activeRecord.name,
+              host: activeRecord.hostName,
+              iface: activeRecord.interface,
+              container: activeRecord.containerName || undefined,
+              bpf: activeRecord.bpf,
+              engine: activeRecord.engine,
+            }
+          : null,
+        displayFilter: effectiveFilter || '(none)',
+        matchedPackets: diagMatched,
+        totalPackets: diagTotal,
         stats: st,
-        anomalies: anomalies.map((p) => ({ no: p.number, proto: p.protocol, src: `${p.srcIp}:${p.srcPort || ''}`, dst: `${p.dstIp}:${p.dstPort || ''}`, anomaly: p.anomaly, info: p.info })),
-        samplePackets: samplePkts.map((p) => ({ no: p.number, proto: p.protocol, src: `${p.srcIp}:${p.srcPort || ''}`, dst: `${p.dstIp}:${p.dstPort || ''}`, len: p.originalLen, info: p.info })),
+        anomalies: anomalies.map((p) => ({
+          no: p.number,
+          proto: p.protocol,
+          src: `${p.srcIp}:${p.srcPort || ''}`,
+          dst: `${p.dstIp}:${p.dstPort || ''}`,
+          anomaly: p.anomaly,
+          info: p.info,
+        })),
+        samplePackets: samplePkts.map((p) => ({
+          no: p.number,
+          proto: p.protocol,
+          src: `${p.srcIp}:${p.srcPort || ''}`,
+          dst: `${p.dstIp}:${p.dstPort || ''}`,
+          len: p.originalLen,
+          info: p.info,
+        })),
       },
       null,
       2
@@ -1280,8 +1566,8 @@ export const CaptureWorkbench: React.FC<Props> = ({
                 if (e.key === 'Enter') applyFilter();
               }}
               placeholder={L(
-                'Display Filter（如：http || dns、ip == 10.0.0.1 && tcp.port == 443、tcp.retrans、tcp.rst、anomaly）',
-                'Display Filter (e.g. http || dns, ip == 10.0.0.1 && tcp.port == 443, tcp.retrans, tcp.rst)'
+                'Display Filter（如：http || dns、ip == 10.0.0.1 && tcp.port == 443、tcp.retrans、tcp.ooo、tcp.rst、!dup）',
+                'Display Filter (e.g. http || dns, ip == 10.0.0.1 && tcp.port == 443, tcp.retrans, tcp.ooo, !dup)'
               )}
               className="ops-input w-full rounded-lg py-1.5 pl-8 pr-20 font-mono text-[13px]"
             />
@@ -1291,7 +1577,13 @@ export const CaptureWorkbench: React.FC<Props> = ({
                 onClick={() => {
                   setDisplayFilter('');
                   setAppliedFilter('');
-                  if (activeId && !isRunning) void loadPackets(activeId, '');
+                  setStats(null);
+                  setPathGraph(null);
+                  if (activeId && !isRunning) {
+                    void loadPackets(activeId, '');
+                    if (subView === 'stats') void loadStats(activeId, '');
+                    if (subView === 'path') void loadPathGraph(activeId, '');
+                  }
                 }}
                 className="absolute right-14 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
@@ -1322,6 +1614,30 @@ export const CaptureWorkbench: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
+                setSubView('path');
+                if (activeId && !isRunning) void loadPathGraph(activeId, appliedFilter);
+              }}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                subView === 'path' ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <Route className="h-3.5 w-3.5" />
+              {L('请求路径图', 'Path Graph')}
+              {pathGraph && pathGraph.errorEdges + pathGraph.warnEdges > 0 && (
+                <span
+                  className={`ml-0.5 rounded-full px-1.5 py-0.2 font-mono text-[10.5px] font-semibold ${
+                    pathGraph.errorEdges > 0
+                      ? 'bg-rose-500/20 text-rose-500 dark:text-rose-300'
+                      : 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
+                  }`}
+                >
+                  {pathGraph.errorEdges + pathGraph.warnEdges}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
                 setSubView('stats');
                 if (activeId && !isRunning) void loadStats(activeId, appliedFilter);
               }}
@@ -1337,21 +1653,27 @@ export const CaptureWorkbench: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => void triggerAIDiagnose()}
-            disabled={packets.length === 0}
+            disabled={packets.length === 0 && !displayFilter.trim() && !(subView === 'path' && pathGraph && pathGraph.totalEdges > 0)}
             className="flex items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-text)] hover:opacity-90 disabled:opacity-40"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {L('AI 诊断', 'AI Diagnose')}
+            {displayFilter.trim() || appliedFilter.trim()
+              ? L('AI 诊断（当前过滤）', 'AI Diagnose (Filtered)')
+              : L('AI 诊断', 'AI Diagnose')}
           </button>
 
           {!isRunning && (
             <button
               type="button"
-              onClick={() => void loadPackets(activeId, appliedFilter)}
+              onClick={() => {
+                void loadPackets(activeId, appliedFilter);
+                if (subView === 'stats') void loadStats(activeId, appliedFilter);
+                if (subView === 'path') void loadPathGraph(activeId, appliedFilter);
+              }}
               className="rounded-lg border border-[var(--border-subtle)] p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
               title={L('刷新', 'Refresh')}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingPkts ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingPkts || loadingPathGraph ? 'animate-spin' : ''}`} />
             </button>
           )}
         </div>
@@ -1370,6 +1692,17 @@ export const CaptureWorkbench: React.FC<Props> = ({
             )}
           </p>
         </div>
+      ) : subView === 'path' ? (
+        <RequestPathGraph
+          graph={pathGraph}
+          hostId={activeRecord?.hostId || hostId}
+          appliedDisplayFilter={appliedFilter}
+          loading={loadingPathGraph}
+          isLiveRunning={isRunning}
+          onJumpToPackets={jumpToFilteredPackets}
+          onAskAI={(summary) => onAskAI('packet-path-graph', summary)}
+          aiSummaryGetterRef={pathGraphAISummaryRef}
+        />
       ) : subView === 'stats' ? (
         <div className="ops-card flex-1 overflow-y-auto rounded-xl p-4">
           {loadingStats ? (
@@ -1482,8 +1815,8 @@ export const CaptureWorkbench: React.FC<Props> = ({
               selectedNum !== null && inspectorMaximized ? 'hidden' : ''
             }`}
           >
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
-              <div className="flex items-center gap-2 font-mono">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[12px] text-[var(--text-muted)]">
+              <div className="flex flex-wrap items-center gap-2 font-mono">
                 <span className="font-semibold text-[var(--text-primary)]">{activeRecord.name}</span>
                 <span>·</span>
                 <span>{activeRecord.engine}</span>
@@ -1491,7 +1824,7 @@ export const CaptureWorkbench: React.FC<Props> = ({
                 <span>{formatBytes(activeRecord.byteCount)}</span>
                 {activeRecord.status === 'running' && (
                   <span className="rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--status-ok-text)]">
-                    CAPTURING
+                    {L(`实时抓包中（列表展示最新 ${packets.length} / 共 ${allTotal} 包）`, `CAPTURING (latest ${packets.length} / ${allTotal} pkts)`)}
                   </span>
                 )}
                 {activeRecord.error && (
@@ -1500,7 +1833,45 @@ export const CaptureWorkbench: React.FC<Props> = ({
                   </span>
                 )}
               </div>
-              <span className="font-mono">{formatTime(activeRecord.createdAt)}</span>
+              <div className="flex items-center gap-2 font-mono">
+                {!isRunning && matchedTotal > pageSize && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11.5px]">
+                      {pageOffset + 1}–{Math.min(pageOffset + packets.length, matchedTotal)} / {matchedTotal}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingPkts || pageOffset <= 0}
+                      onClick={() => void loadPackets(activeId, appliedFilter, Math.max(0, pageOffset - pageSize), pageSize)}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-40"
+                    >
+                      {L('上一页', 'Prev')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingPkts || pageOffset + pageSize >= matchedTotal}
+                      onClick={() => void loadPackets(activeId, appliedFilter, pageOffset + pageSize, pageSize)}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-40"
+                    >
+                      {L('下一页', 'Next')}
+                    </button>
+                    <select
+                      value={pageSize}
+                      onChange={(e) => {
+                        const sz = Number(e.target.value) || 1000;
+                        setPageSize(sz);
+                        void loadPackets(activeId, appliedFilter, 0, sz);
+                      }}
+                      className="ops-input rounded px-1.5 py-0.5 text-[11px]"
+                    >
+                      <option value={500}>500/页</option>
+                      <option value={1000}>1000/页</option>
+                      <option value={2000}>2000/页</option>
+                    </select>
+                  </div>
+                )}
+                <span>{formatTime(activeRecord.createdAt)}</span>
+              </div>
             </div>
 
             <div className="flex-1 overflow-auto">
@@ -1549,6 +1920,14 @@ export const CaptureWorkbench: React.FC<Props> = ({
                         </td>
                         <td className="px-2.5 py-1 text-right text-[var(--text-muted)]">{p.originalLen}</td>
                         <td className="max-w-[420px] truncate px-2.5 py-1 text-[var(--text-secondary)]" title={p.info}>
+                          {p.duplicate && (
+                            <span
+                              title={L('-i any 跨接口转发/GSO 拆包副本（路径图与统计已自动去重）', 'Cross-interface -i any / GSO copy (auto-deduped in Path Graph & Stats)')}
+                              className="mr-1.5 inline-block rounded bg-slate-500/20 px-1 py-0.2 font-mono text-[10px] font-semibold text-[var(--text-muted)]"
+                            >
+                              DUP
+                            </span>
+                          )}
                           {p.info}
                         </td>
                         <td className="px-2.5 py-1 text-right">

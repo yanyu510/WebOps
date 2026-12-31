@@ -111,19 +111,21 @@ export const CapturePane: React.FC<Props> = ({
 
   const effectiveFilter = syncFilter.trim() || localFilter.trim();
 
-  const flushPending = useCallback(() => {
+    const flushPending = useCallback(() => {
     flushTimerRef.current = null;
     const batch = pendingPktsRef.current;
     if (batch.length === 0) return;
     pendingPktsRef.current = [];
+    let maxNum = 0;
+    for (let i = 0; i < batch.length; i++) {
+      if (batch[i].number > maxNum) maxNum = batch[i].number;
+    }
     setPackets((prev) => {
       const merged = prev.concat(batch);
-      const next = merged.length > 1500 ? merged.slice(merged.length - 1500) : merged;
-      onPacketsSnapshot?.(spec.paneId, next);
-      return next;
+      return merged.length > 1000 ? merged.slice(merged.length - 1000) : merged;
     });
-    setTotalCount((n) => n + batch.length);
-  }, [onPacketsSnapshot, spec.paneId]);
+    setTotalCount((n) => Math.max(n + batch.length, maxNum));
+  }, []);
 
   const scheduleFlush = useCallback(() => {
     if (flushTimerRef.current !== null) return;
@@ -133,7 +135,7 @@ export const CapturePane: React.FC<Props> = ({
   const loadCompletedPackets = useCallback(
     async (capId: string, filter: string) => {
       try {
-        const q = new URLSearchParams({ limit: '800' });
+        const q = new URLSearchParams({ limit: '1000' });
         if (filter.trim()) q.set('filter', filter.trim());
         const res = await api.get<{
           capture: NetDebugCaptureRecord;
@@ -144,12 +146,11 @@ export const CapturePane: React.FC<Props> = ({
         onUpdatePane(spec.paneId, { record: res.capture, error: res.capture.error || undefined });
         setPackets(res.packets || []);
         setTotalCount(res.total || 0);
-        onPacketsSnapshot?.(spec.paneId, res.packets || []);
       } catch {
         // ignore transient error
       }
     },
-    [onPacketsSnapshot, onUpdatePane, spec.paneId]
+    [onUpdatePane, spec.paneId]
   );
 
   // Attach WebSocket automatically whenever a new running capture record is assigned to this pane
@@ -179,6 +180,7 @@ export const CapturePane: React.FC<Props> = ({
     setTotalCount(0);
 
     let cancelled = false;
+    let gotDone = false;
     void (async () => {
       try {
         const wsUrl = await buildWsUrl(`/api/ws/netdebug/capture/${capId}`);
@@ -190,11 +192,17 @@ export const CapturePane: React.FC<Props> = ({
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === 'status' && msg.record) {
-              onUpdatePane(spec.paneId, { record: msg.record, error: msg.record.error || undefined });
+              const rec = msg.record as NetDebugCaptureRecord;
+              onUpdatePane(spec.paneId, { record: rec, error: rec.error || undefined });
+              setTotalCount((n) => Math.max(n, rec.packetCount || 0));
             } else if (msg.type === 'packet' && msg.packet) {
               pendingPktsRef.current.push(msg.packet);
               scheduleFlush();
+            } else if (msg.type === 'packets' && Array.isArray(msg.packets) && msg.packets.length > 0) {
+              pendingPktsRef.current.push(...msg.packets);
+              scheduleFlush();
             } else if (msg.type === 'done' && msg.record) {
+              gotDone = true;
               flushPending();
               onUpdatePane(spec.paneId, { record: msg.record, error: msg.record.error || undefined });
               if (!msg.record.error) {
@@ -209,6 +217,10 @@ export const CapturePane: React.FC<Props> = ({
         };
         ws.onclose = () => {
           if (wsRef.current === ws) wsRef.current = null;
+          flushPending();
+          if (!gotDone && !cancelled) {
+            void loadCompletedPackets(capId, '');
+          }
         };
       } catch (e: any) {
         onUpdatePane(spec.paneId, { error: e?.message || 'WebSocket connect failed' });
@@ -286,6 +298,11 @@ export const CapturePane: React.FC<Props> = ({
     if (!effectiveFilter) return packets;
     return packets.filter((p) => matchClientQuickFilter(p, effectiveFilter));
   }, [packets, effectiveFilter]);
+
+  // Always keep parent AI diagnosis snapshot strictly synced with the filtered visiblePackets
+  useEffect(() => {
+    onPacketsSnapshot?.(spec.paneId, visiblePackets);
+  }, [onPacketsSnapshot, spec.paneId, visiblePackets]);
 
   const isRunning = record?.status === 'running';
 

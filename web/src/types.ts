@@ -1166,6 +1166,7 @@ export interface DecodedPacket {
   streamId: number;
   anomaly?: string;
   severity?: 'normal' | 'warn' | 'error' | string;
+  duplicate?: boolean;
   layers?: PacketLayer[];
   rawHex?: string;
   payloadText?: string;
@@ -1185,6 +1186,120 @@ export interface CaptureStats {
     avgHandshakeMs: number;
     handshakeCount: number;
   };
+}
+
+export interface PathGraphContainerInfo {
+  id?: string;
+  name: string;
+  image?: string;
+  status?: string;
+  network?: string;
+  runtime?: string;
+  ports?: string[];
+}
+
+export interface PathGraphNATInfo {
+  type: 'dnat' | 'snat' | string;
+  viaHostIp?: string;
+  hostPort?: number;
+  targetPort?: number;
+  targetIp?: string;
+  targetName?: string;
+  origSources?: string[];
+  bridgeNetwork?: string;
+}
+
+export interface PathGraphNode {
+  id: string;
+  label: string;
+  zone: 'local' | 'gateway' | 'docker' | 'lan' | 'external' | string;
+  role: 'client' | 'hub' | 'server' | string;
+  status: 'ok' | 'warn' | 'error' | string;
+  inPackets: number;
+  outPackets: number;
+  inBytes: number;
+  outBytes: number;
+  services?: string[];
+  errorCount: number;
+  warnCount: number;
+  estHops: number;
+  container?: PathGraphContainerInfo;
+  bridgeNetwork?: string;
+}
+
+export interface PathGraphIssue {
+  code: string;
+  severity: 'error' | 'warn' | string;
+  count: number;
+  titleZh: string;
+  titleEn: string;
+  detailZh: string;
+  detailEn: string;
+  samplePackets?: number[];
+  displayFilter: string;
+}
+
+export interface PathGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceContainer?: PathGraphContainerInfo;
+  targetContainer?: PathGraphContainerInfo;
+  bidirectional: boolean;
+  packets: number;
+  bytes: number;
+  protocols: string[];
+  targetPorts?: number[];
+  streamCount: number;
+  status: 'ok' | 'warn' | 'error' | string;
+  avgHandshakeMs?: number;
+  estHops: number;
+  retransCount?: number;
+  retransPct?: number;
+  outOfOrderCount?: number;
+  outOfOrderPct?: number;
+  outOfOrderSamples?: number[];
+  rstCount?: number;
+  unansweredSyns?: number;
+  issues?: PathGraphIssue[];
+  nat?: PathGraphNATInfo;
+  displayFilter: string;
+  problemFilter?: string;
+}
+
+export interface PathGraphFinding {
+  edgeId: string;
+  source: string;
+  target: string;
+  sourceContainer?: string;
+  targetContainer?: string;
+  code: string;
+  severity: 'error' | 'warn' | string;
+  count: number;
+  titleZh: string;
+  titleEn: string;
+  detailZh: string;
+  detailEn: string;
+  displayFilter: string;
+  samplePackets?: number[];
+}
+
+export interface CapturePathGraph {
+  hostId?: string;
+  hostName?: string;
+  totalPackets: number;
+  dedupedDuplicates?: number;
+  totalNodes: number;
+  totalEdges: number;
+  dockerNodes?: number;
+  errorEdges: number;
+  warnEdges: number;
+  okEdges: number;
+  localIpHint?: string;
+  truncated?: boolean;
+  nodes: PathGraphNode[];
+  edges: PathGraphEdge[];
+  findings: PathGraphFinding[];
 }
 
 export interface TCPStreamResult {

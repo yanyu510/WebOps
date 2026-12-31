@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
   Check,
@@ -38,10 +39,11 @@ interface AIDiagMsg {
 export const NetDebugPage: React.FC = () => {
   const { hosts, user, refreshInventory } = useAppStore();
   const { L } = useI18n();
+  const [searchParams, setSearchParams] = useSearchParams();
   const canEdit = user?.role === 'admin' || user?.role === 'operator';
   const isAdmin = user?.role === 'admin';
 
-  const [selectedHostId, setSelectedHostId] = useState('');
+  const [selectedHostId, setSelectedHostId] = useState(() => searchParams.get('hostId') || '');
   const [sudoOverrides, setSudoOverrides] = useState<Record<string, boolean>>({});
   const [tab, setTab] = useState<NetDebugTab>('capture');
   const [prefillBPF, setPrefillBPF] = useState('');
@@ -64,6 +66,14 @@ export const NetDebugPage: React.FC = () => {
   const [aiErr, setAiErr] = useState('');
   const aiScrollRef = useRef<HTMLDivElement | null>(null);
   const aiInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const qHost = searchParams.get('hostId');
+    if (qHost && hosts.some((h) => h.id === qHost)) {
+      setSelectedHostId(qHost);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, hosts, setSearchParams]);
 
   useEffect(() => {
     if (!selectedHostId && hosts.length > 0) {

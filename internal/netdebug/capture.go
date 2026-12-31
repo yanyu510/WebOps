@@ -21,10 +21,11 @@ import (
 
 // CaptureEvent is pushed over WebSocket to live capture subscribers.
 type CaptureEvent struct {
-	Type    string         `json:"type"` // "packet" | "status" | "error" | "done"
-	Packet  *DecodedPacket `json:"packet,omitempty"`
-	Record  *CaptureRecord `json:"record,omitempty"`
-	Message string         `json:"message,omitempty"`
+	Type    string           `json:"type"` // "packet" | "packets" | "status" | "error" | "done"
+	Packet  *DecodedPacket   `json:"packet,omitempty"`
+	Packets []*DecodedPacket `json:"packets,omitempty"`
+	Record  *CaptureRecord   `json:"record,omitempty"`
+	Message string           `json:"message,omitempty"`
 }
 
 type liveCapture struct {
@@ -59,7 +60,7 @@ func (lc *liveCapture) Stop() {
 }
 
 func (lc *liveCapture) Subscribe() (chan CaptureEvent, []*DecodedPacket, CaptureRecord, bool) {
-	ch := make(chan CaptureEvent, 256)
+	ch := make(chan CaptureEvent, 1024)
 	lc.mu.Lock()
 	defer lc.mu.Unlock()
 	snap := make([]*DecodedPacket, len(lc.recent))
@@ -71,6 +72,13 @@ func (lc *liveCapture) Subscribe() (chan CaptureEvent, []*DecodedPacket, Capture
 		close(ch)
 	}
 	return ch, snap, recCopy, lc.done
+}
+
+func (lc *liveCapture) RecordCopy() CaptureRecord {
+	lc.mu.RLock()
+	cp := *lc.record
+	lc.mu.RUnlock()
+	return cp
 }
 
 func (lc *liveCapture) Unsubscribe(ch chan CaptureEvent) {
@@ -105,7 +113,7 @@ func (lc *liveCapture) publish(ev CaptureEvent) {
 	lc.mu.Unlock()
 }
 
-func (lc *liveCapture) finish(status, errMsg string) {
+func (lc *liveCapture) finish(status, errMsg string, onPersist func(*CaptureRecord)) {
 	lc.mu.Lock()
 	if lc.done {
 		lc.mu.Unlock()
@@ -117,15 +125,34 @@ func (lc *liveCapture) finish(status, errMsg string) {
 	lc.record.FinishedAt = time.Now().UTC()
 	lc.record.DurationMs = lc.record.FinishedAt.Sub(lc.record.CreatedAt).Milliseconds()
 	recCopy := *lc.record
+	lc.mu.Unlock()
+
+	// Persist final record to SQLite BEFORE notifying subscribers so immediate GET /captures
+	// and GET /packets calls always see the final packetCount and flushed file.
+	if onPersist != nil {
+		onPersist(&recCopy)
+	}
+
 	ev := CaptureEvent{
 		Type:    "done",
 		Record:  &recCopy,
 		Message: errMsg,
 	}
+	lc.mu.Lock()
 	for ch := range lc.subs {
+		// Never drop the terminal "done" event when a slow subscriber's buffer is full:
+		// evict one queued packet to guarantee delivery.
 		select {
 		case ch <- ev:
 		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- ev:
+			default:
+			}
 		}
 		close(ch)
 		delete(lc.subs, ch)
@@ -171,10 +198,19 @@ func (m *Manager) StartCapture(ctx context.Context, host *model.Host, req StartC
 	}
 	maxBytesMB := req.MaxBytesMB
 	if maxBytesMB <= 0 {
-		maxBytesMB = 25
+		// Auto-scale default byte cap with maxPackets & snaplen so high packet limits (e.g. 20000)
+		// are not prematurely cut off at 25 MB before reaching maxPackets.
+		needMB := (maxPackets*(snaplen+64))/(1024*1024) + 10
+		if needMB < 25 {
+			needMB = 25
+		}
+		if needMB > 128 {
+			needMB = 128
+		}
+		maxBytesMB = needMB
 	}
-	if maxBytesMB > 100 {
-		maxBytesMB = 100
+	if maxBytesMB > 128 {
+		maxBytesMB = 128
 	}
 	maxBytes := int64(maxBytesMB) * 1024 * 1024
 
@@ -435,16 +471,25 @@ func (m *Manager) runCaptureLoop(
 	maxPackets int,
 	maxBytes int64,
 ) {
-	defer func() {
+	persistFinal := func(rec *CaptureRecord) {
+		_ = m.updateCaptureMeta(rec)
 		m.mu.Lock()
-		delete(m.activeCaps, lc.record.ID)
+		delete(m.activeCaps, rec.ID)
 		m.mu.Unlock()
-		_ = m.updateCaptureMeta(lc.record)
+	}
+	defer func() {
+		// Safety net if runCaptureLoop exits without calling lc.finish
+		recCopy := lc.RecordCopy()
+		if recCopy.Status == "running" {
+			lc.finish("stopped", "", persistFinal)
+		} else {
+			persistFinal(&recCopy)
+		}
 	}()
 
 	client, err := m.sshMgr.GetClient(ctx, host)
 	if err != nil {
-		lc.finish("error", fmt.Sprintf("SSH connect failed: %v", err))
+		lc.finish("error", fmt.Sprintf("SSH connect failed: %v", err), persistFinal)
 		return
 	}
 	sess, err := client.NewSession()
@@ -452,12 +497,12 @@ func (m *Manager) runCaptureLoop(
 		m.sshMgr.Invalidate(host.ID)
 		client, err = m.sshMgr.GetClient(ctx, host)
 		if err != nil {
-			lc.finish("error", fmt.Sprintf("SSH reconnect failed: %v", err))
+			lc.finish("error", fmt.Sprintf("SSH reconnect failed: %v", err), persistFinal)
 			return
 		}
 		sess, err = client.NewSession()
 		if err != nil {
-			lc.finish("error", fmt.Sprintf("open SSH session: %v", err))
+			lc.finish("error", fmt.Sprintf("open SSH session: %v", err), persistFinal)
 			return
 		}
 	}
@@ -468,14 +513,14 @@ func (m *Manager) runCaptureLoop(
 	}
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		lc.finish("error", fmt.Sprintf("stdout pipe: %v", err))
+		lc.finish("error", fmt.Sprintf("stdout pipe: %v", err), persistFinal)
 		return
 	}
 	var stderrBuf bytes.Buffer
 	sess.Stderr = &stderrBuf
 
 	if err := sess.Start(wrappedCmd); err != nil {
-		lc.finish("error", fmt.Sprintf("start capture process: %v", err))
+		lc.finish("error", fmt.Sprintf("start capture process: %v", err), persistFinal)
 		return
 	}
 
@@ -484,13 +529,15 @@ func (m *Manager) runCaptureLoop(
 	go func() {
 		select {
 		case <-lc.stopCh:
+			_ = sess.Signal(ssh.SIGINT)
 			_ = sess.Signal(ssh.SIGTERM)
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			_ = sess.Signal(ssh.SIGKILL)
 			_ = sess.Close()
 		case <-ctx.Done():
+			_ = sess.Signal(ssh.SIGINT)
 			_ = sess.Signal(ssh.SIGTERM)
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 			_ = sess.Signal(ssh.SIGKILL)
 			_ = sess.Close()
 		case <-stopWatchDone:
@@ -501,26 +548,36 @@ func (m *Manager) runCaptureLoop(
 	// Open local .pcap file for Wireshark-compatible persistence
 	outFile, err := os.OpenFile(lc.record.FilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		lc.finish("error", fmt.Sprintf("create pcap file: %v", err))
+		lc.finish("error", fmt.Sprintf("create pcap file: %v", err), persistFinal)
 		return
 	}
-	defer outFile.Close()
+	outFileClosed := false
+	closeOutFile := func() {
+		if !outFileClosed {
+			outFileClosed = true
+			_ = outFile.Sync()
+			_ = outFile.Close()
+		}
+	}
+	defer closeOutFile()
 
 	pr, err := NewPacketReader(stdout)
 	if err != nil {
 		_ = sess.Wait()
+		closeOutFile()
 		errTxt := strings.TrimSpace(stderrBuf.String())
 		if errTxt != "" {
-			lc.finish("error", fmt.Sprintf("%s (%v)", errTxt, err))
+			lc.finish("error", fmt.Sprintf("%s (%v)", errTxt, err), persistFinal)
 		} else {
-			lc.finish("error", fmt.Sprintf("failed to read capture stream: %v", err))
+			lc.finish("error", fmt.Sprintf("failed to read capture stream: %v", err), persistFinal)
 		}
 		return
 	}
 
 	pw := NewPCAPWriter(outFile, pr.Snaplen(), pr.LinkType())
 	if err := pw.WriteHeader(); err != nil {
-		lc.finish("error", fmt.Sprintf("write pcap header: %v", err))
+		closeOutFile()
+		lc.finish("error", fmt.Sprintf("write pcap header: %v", err), persistFinal)
 		return
 	}
 
@@ -532,6 +589,7 @@ func (m *Manager) runCaptureLoop(
 	var totalBytes int64 = 24
 	count := 0
 	stoppedManually := false
+	lastStatusPush := time.Now()
 
 	for count < maxPackets && totalBytes < maxBytes {
 		raw, rerr := pr.Next()
@@ -556,13 +614,27 @@ func (m *Manager) runCaptureLoop(
 		lc.mu.Lock()
 		lc.record.PacketCount = count
 		lc.record.ByteCount = totalBytes
+		recCopy := *lc.record
 		lc.mu.Unlock()
 
 		lc.publish(CaptureEvent{
 			Type:   "packet",
 			Packet: pkt,
 		})
+
+		// Push periodic authoritative status snapshots so slow WS clients & dropdowns
+		// always display exact live PacketCount / ByteCount even under burst rates.
+		if count%500 == 0 || time.Since(lastStatusPush) >= 400*time.Millisecond {
+			lastStatusPush = time.Now()
+			lc.publish(CaptureEvent{
+				Type:   "status",
+				Record: &recCopy,
+			})
+		}
 	}
+
+	// Flush and close PCAP file BEFORE broadcasting "done" so readers see every packet on disk.
+	closeOutFile()
 
 	// Ensure remote process exits
 	select {
@@ -578,7 +650,7 @@ func (m *Manager) runCaptureLoop(
 	if stoppedManually {
 		finalStatus = "stopped"
 	}
-	lc.finish(finalStatus, "")
+	lc.finish(finalStatus, "", persistFinal)
 }
 
 // StopCapture terminates a running capture by ID.

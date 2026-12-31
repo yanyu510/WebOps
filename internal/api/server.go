@@ -541,6 +541,7 @@ func (s *Server) Router() *gin.Engine {
 			authed.GET("/netdebug/captures/:id/packets/:num", s.handleNetDebugPacketDetail)
 			authed.GET("/netdebug/captures/:id/streams/:streamId", s.handleNetDebugFollowStream)
 			authed.GET("/netdebug/captures/:id/stats", s.handleNetDebugCaptureStats)
+			authed.GET("/netdebug/captures/:id/path-graph", s.handleNetDebugCapturePathGraph)
 			authed.GET("/netdebug/captures/:id/download", s.handleNetDebugDownloadCapture)
 			authed.GET("/ws/netdebug/capture/:id", s.handleNetDebugCaptureWS)
 			op.POST("/netdebug/captures", s.handleNetDebugStartCapture)

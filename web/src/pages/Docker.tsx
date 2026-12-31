@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -47,10 +47,15 @@ function loadSudoMap(): Record<string, boolean> {
 export const DockerPage: React.FC = () => {
   const { L } = useI18n();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { hosts, user, openDockerTerminal } = useAppStore();
   const canEdit = user?.role === 'admin' || user?.role === 'operator';
 
-  const [hostId, setHostId] = useState<string>('');
+  const [hostId, setHostId] = useState<string>(() => searchParams.get('hostId') || '');
+  const pendingContainerRef = useRef<string | null>(searchParams.get('container'));
+  const pendingTabRef = useRef<ContainerDetailTab | null>(
+    (searchParams.get('tab') as ContainerDetailTab | null) || null
+  );
   const [sudoMap, setSudoMap] = useState<Record<string, boolean>>(loadSudoMap);
   const [mainTab, setMainTab] = useState<'containers' | 'networks'>('containers');
 
@@ -71,6 +76,44 @@ export const DockerPage: React.FC = () => {
   // Selected container detail drawer
   const [activeContainerId, setActiveContainerId] = useState<string | null>(null);
   const [activeDetailTab, setActiveDetailTab] = useState<ContainerDetailTab>('overview');
+
+  // Consume deep-link query params (e.g. /docker?hostId=...&container=nginx)
+  useEffect(() => {
+    const qHost = searchParams.get('hostId');
+    const qCtr = searchParams.get('container');
+    const qTab = searchParams.get('tab') as ContainerDetailTab | null;
+    if (!qHost && !qCtr && !qTab) return;
+    if (qHost && hosts.some((h) => h.id === qHost)) {
+      setHostId(qHost);
+    }
+    if (qCtr) {
+      pendingContainerRef.current = qCtr;
+      setMainTab('containers');
+    }
+    if (qTab) {
+      pendingTabRef.current = qTab;
+    }
+    setSearchParams({}, { replace: true });
+  }, [searchParams, hosts, setSearchParams]);
+
+  // Auto-open deep-linked container once overview finishes loading
+  useEffect(() => {
+    const wanted = pendingContainerRef.current?.trim();
+    if (!wanted || !overview?.containers?.length) return;
+    const lower = wanted.toLowerCase();
+    const matched = overview.containers.find(
+      (c) =>
+        c.name.toLowerCase() === lower ||
+        c.id.toLowerCase() === lower ||
+        c.id.toLowerCase().startsWith(lower)
+    );
+    if (matched) {
+      setActiveDetailTab(pendingTabRef.current || 'overview');
+      setActiveContainerId(matched.id);
+      pendingContainerRef.current = null;
+      pendingTabRef.current = null;
+    }
+  }, [overview]);
 
   // Auto-select first online host
   useEffect(() => {

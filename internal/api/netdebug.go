@@ -323,6 +323,38 @@ func (s *Server) handleNetDebugCaptureStats(c *gin.Context) {
 	c.JSON(http.StatusOK, stats)
 }
 
+func (s *Server) handleNetDebugCapturePathGraph(c *gin.Context) {
+	rec, err := s.netDebug.GetCapture(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "capture not found"})
+		return
+	}
+	filter := strings.TrimSpace(c.Query("filter"))
+	opts := netdebug.PathGraphOptions{
+		HostID:               rec.HostID,
+		HostName:             rec.HostName,
+		CaptureContainerName: rec.ContainerName,
+	}
+	if rec.HostID != "" {
+		if h, herr := s.store.GetHost(rec.HostID); herr == nil && h != nil {
+			opts.LocalHostHint = strings.TrimSpace(h.Host)
+			opts.HostName = h.Name
+			defaultSudo := h.Username == "root" || h.AuthType == "password"
+			useSudo := parseUseSudoQuery(c, defaultSudo)
+			if topo := s.netDebug.LookupHostDockerTopology(c.Request.Context(), h, useSudo); topo != nil {
+				opts.ContainerByIP = topo.ContainerByIP
+				opts.GatewayByIP = topo.GatewayByIP
+			}
+		}
+	}
+	graph, err := netdebug.BuildCapturePathGraphWithOptions(rec.FilePath, filter, opts)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, graph)
+}
+
 func (s *Server) handleNetDebugDownloadCapture(c *gin.Context) {
 	rec, err := s.netDebug.GetCapture(c.Param("id"))
 	if err != nil {
@@ -392,13 +424,22 @@ func (s *Server) handleNetDebugCaptureWS(c *gin.Context) {
 	ch, backlog, recSnap, alreadyDone := lc.Subscribe()
 	defer lc.Unsubscribe(ch)
 
+	_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_ = ws.WriteJSON(netdebug.CaptureEvent{Type: "status", Record: &recSnap})
-	for _, pkt := range backlog {
-		if err := ws.WriteJSON(netdebug.CaptureEvent{Type: "packet", Packet: pkt}); err != nil {
-			return
+	if len(backlog) > 0 {
+		for i := 0; i < len(backlog); i += 64 {
+			end := i + 64
+			if end > len(backlog) {
+				end = len(backlog)
+			}
+			_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+			if err := ws.WriteJSON(netdebug.CaptureEvent{Type: "packets", Packets: backlog[i:end]}); err != nil {
+				return
+			}
 		}
 	}
 	if alreadyDone {
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		_ = ws.WriteJSON(netdebug.CaptureEvent{Type: "done", Record: &recSnap})
 		return
 	}
@@ -421,6 +462,12 @@ func (s *Server) handleNetDebugCaptureWS(c *gin.Context) {
 	pingTicker := time.NewTicker(20 * time.Second)
 	defer pingTicker.Stop()
 
+	sendFinalDone := func() {
+		finalRec := lc.RecordCopy()
+		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_ = ws.WriteJSON(netdebug.CaptureEvent{Type: "done", Record: &finalRec, Message: finalRec.Error})
+	}
+
 	for {
 		select {
 		case <-clientClosed:
@@ -431,9 +478,62 @@ func (s *Server) handleNetDebugCaptureWS(c *gin.Context) {
 			}
 		case ev, open := <-ch:
 			if !open {
+				// Channel closed without delivering an explicit "done" event — send authoritative final state.
+				sendFinalDone()
 				return
 			}
-			_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if ev.Type == "packet" && ev.Packet != nil {
+				// Coalesce queued packets into a single WS frame (up to 64 packets) to prevent
+				// browser/WS backpressure during high-rate 20k-packet bursts.
+				batch := make([]*netdebug.DecodedPacket, 1, 64)
+				batch[0] = ev.Packet
+				var trailing *netdebug.CaptureEvent
+				channelClosed := false
+			drain:
+				for len(batch) < 64 {
+					select {
+					case nextEv, ok2 := <-ch:
+						if !ok2 {
+							channelClosed = true
+							break drain
+						}
+						if nextEv.Type == "packet" && nextEv.Packet != nil {
+							batch = append(batch, nextEv.Packet)
+						} else {
+							evCopy := nextEv
+							trailing = &evCopy
+							break drain
+						}
+					default:
+						break drain
+					}
+				}
+				_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+				if len(batch) == 1 {
+					if err := ws.WriteJSON(netdebug.CaptureEvent{Type: "packet", Packet: batch[0]}); err != nil {
+						return
+					}
+				} else {
+					if err := ws.WriteJSON(netdebug.CaptureEvent{Type: "packets", Packets: batch}); err != nil {
+						return
+					}
+				}
+				if trailing != nil {
+					_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+					if err := ws.WriteJSON(*trailing); err != nil {
+						return
+					}
+					if trailing.Type == "done" {
+						return
+					}
+				} else if channelClosed {
+					sendFinalDone()
+					return
+				}
+				continue
+			}
+
+			_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if err := ws.WriteJSON(ev); err != nil {
 				return
 			}

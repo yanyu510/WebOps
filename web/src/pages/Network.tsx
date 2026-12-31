@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -103,13 +103,52 @@ const TableFilterInput: React.FC<{
 export const NetworkPage: React.FC = () => {
   const { hosts, clusters, user } = useAppStore();
   const { locale, L } = useI18n();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const canEdit = user?.role === 'admin' || user?.role === 'operator';
 
-  const [selectedHostId, setSelectedHostId] = useState<string>('');
-  const [tab, setTab] = useState<MainTab>('overview');
+  const [selectedHostId, setSelectedHostId] = useState<string>(() => searchParams.get('hostId') || '');
+  const [tab, setTab] = useState<MainTab>(() => {
+    const t = searchParams.get('tab');
+    if (t === 'overview' || t === 'rules' || t === 'docker' || t === 'conntrack' || t === 'versions' || t === 'diagnostics') {
+      return t;
+    }
+    return 'overview';
+  });
   const [rulesSubTab, setRulesSubTab] = useState<RulesSubTab>('firewalld');
   const [conntrackZombieCount, setConntrackZombieCount] = useState(0);
-  const [conntrackInitialFilter, setConntrackInitialFilter] = useState('');
+  const [conntrackInitialFilter, setConntrackInitialFilter] = useState(() => searchParams.get('filter') || '');
+  const [conntrackInitialDockerOnly, setConntrackInitialDockerOnly] = useState<boolean | null>(() => {
+    const d = searchParams.get('dockerOnly');
+    if (d === '0' || d === 'false') return false;
+    if (d === '1' || d === 'true') return true;
+    return null;
+  });
+
+  // Sync deep-link query params (e.g. from NetDebug Path Graph or Docker Container Studio)
+  useEffect(() => {
+    const qHost = searchParams.get('hostId');
+    const qTab = searchParams.get('tab');
+    const qFilter = searchParams.get('filter');
+    const qDockerOnly = searchParams.get('dockerOnly');
+    if (!qHost && !qTab && !qFilter && qDockerOnly === null) return;
+
+    if (qHost && hosts.some((h) => h.id === qHost)) {
+      setSelectedHostId(qHost);
+    }
+    if (qTab === 'overview' || qTab === 'rules' || qTab === 'docker' || qTab === 'conntrack' || qTab === 'versions' || qTab === 'diagnostics') {
+      setTab(qTab);
+    }
+    if (qFilter) {
+      setConntrackInitialFilter(qFilter);
+    }
+    if (qDockerOnly === '0' || qDockerOnly === 'false') {
+      setConntrackInitialDockerOnly(false);
+    } else if (qDockerOnly === '1' || qDockerOnly === 'true') {
+      setConntrackInitialDockerOnly(true);
+    }
+    setSearchParams({}, { replace: true });
+  }, [searchParams, hosts, setSearchParams]);
 
   const [overview, setOverview] = useState<NetworkOverview | null>(null);
   const [versions, setVersions] = useState<FirewallSnapshot[]>([]);
@@ -3271,7 +3310,11 @@ export const NetworkPage: React.FC = () => {
                 useSudo={useSudo}
                 canEdit={canEdit}
                 initialFilter={conntrackInitialFilter}
-                onConsumeInitialFilter={() => setConntrackInitialFilter('')}
+                initialDockerOnly={conntrackInitialDockerOnly}
+                onConsumeInitialFilter={() => {
+                  setConntrackInitialFilter('');
+                  setConntrackInitialDockerOnly(null);
+                }}
                 onZombieCountChange={setConntrackZombieCount}
               />
             )}
@@ -3719,6 +3762,137 @@ export const NetworkPage: React.FC = () => {
                         </span>
                       </div>
 
+                      {/* Static Request Path Flow Diagram (Highlights DROP/REJECT blocking stage + Docker container linkage) */}
+                      {(() => {
+                        const matchedDockerPort = overview?.firewall?.dockerPorts?.find(
+                          (p) =>
+                            String(p.hostPort) === String(simForm.destPort).trim() &&
+                            p.protocol.toLowerCase() === simForm.protocol.toLowerCase()
+                        );
+                        return (
+                          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="flex items-center gap-2 font-semibold text-slate-300">
+                                <span>{L('请求路径判定图', 'Packet Traversal Path')}</span>
+                                {matchedDockerPort && (
+                                  <span className="inline-flex items-center gap-1 rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-indigo-300">
+                                    <Container className="h-3 w-3" />
+                                    {matchedDockerPort.containerName} (:{matchedDockerPort.containerPort})
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {matchedDockerPort && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      navigate(
+                                        `/docker?hostId=${encodeURIComponent(selectedHostId)}&container=${encodeURIComponent(matchedDockerPort.containerName)}`
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[10.5px] font-medium text-indigo-300 hover:bg-indigo-500/25"
+                                  >
+                                    <Container className="h-3 w-3" />
+                                    {L('容器管理', 'Manage Container')}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setConntrackInitialFilter(
+                                      matchedDockerPort ? matchedDockerPort.containerName : simForm.sourceIp
+                                    );
+                                    setConntrackInitialDockerOnly(Boolean(matchedDockerPort));
+                                    setTab('conntrack');
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10.5px] font-medium text-cyan-300 hover:border-cyan-500/40"
+                                >
+                                  <Activity className="h-3 w-3" />
+                                  {L('Conntrack 追踪', 'Conntrack')}
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-2">
+                              <div className="shrink-0 rounded-lg border border-sky-500/40 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px]">
+                                <div className="text-[10px] text-sky-400">{L('源端', 'SRC')}</div>
+                                <div className="font-semibold text-white">{simForm.sourceIp}</div>
+                                <div className="text-[10px] text-slate-400">
+                                  {simForm.protocol.toUpperCase()} :{simForm.destPort}
+                                </div>
+                              </div>
+
+                              {simResult.steps.map((st, idx) => {
+                                const isBlock = st.action === 'DROP' || st.action === 'REJECT';
+                                const isAllow = st.action === 'ACCEPT' || st.action === 'DNAT';
+                                return (
+                                  <React.Fragment key={idx}>
+                                    <ArrowRight
+                                      className={`h-4 w-4 shrink-0 ${
+                                        isBlock ? 'text-rose-500' : isAllow ? 'text-emerald-400' : 'text-slate-500'
+                                      }`}
+                                    />
+                                    <div
+                                      className={`min-w-[118px] shrink-0 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                        isBlock
+                                          ? 'border-rose-500/70 bg-rose-500/15'
+                                          : isAllow
+                                          ? 'border-emerald-500/45 bg-emerald-500/10'
+                                          : 'border-slate-700 bg-slate-900/90'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-mono text-[10px] text-slate-400">#{idx + 1}</span>
+                                        <span
+                                          className={`rounded px-1 py-0.2 font-mono text-[10px] font-bold ${
+                                            isBlock
+                                              ? 'bg-rose-500/25 text-rose-300'
+                                              : isAllow
+                                              ? 'bg-emerald-500/20 text-emerald-300'
+                                              : 'bg-slate-800 text-slate-300'
+                                          }`}
+                                        >
+                                          {st.action}
+                                        </span>
+                                      </div>
+                                      <div className="mt-0.5 max-w-[140px] truncate font-semibold text-white" title={st.stage}>
+                                        {st.stage}
+                                      </div>
+                                      {isBlock && (
+                                        <div className="mt-0.5 text-[10px] font-semibold text-rose-300">
+                                          {L('阻断点', 'Blocked Here')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </React.Fragment>
+                                );
+                              })}
+
+                              <ArrowRight
+                                className={`h-4 w-4 shrink-0 ${
+                                  simResult.finalAction === 'ACCEPT' ? 'text-emerald-400' : 'text-rose-500'
+                                }`}
+                              />
+                              <div
+                                className={`shrink-0 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] ${
+                                  simResult.finalAction === 'ACCEPT'
+                                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-rose-500/60 bg-rose-500/15 text-rose-300'
+                                }`}
+                              >
+                                <div className="font-bold">
+                                  {simResult.finalAction === 'ACCEPT' ? L('放行到达', 'DELIVERED') : L('已拦截', 'BLOCKED')}
+                                </div>
+                                {matchedDockerPort && (
+                                  <div className="mt-0.5 max-w-[140px] truncate text-[10px] text-indigo-300" title={matchedDockerPort.containerName}>
+                                    {matchedDockerPort.containerName}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
                       <div className="space-y-1.5">
                         {simResult.steps.map((st, idx) => (
                           <div
@@ -3800,60 +3974,103 @@ export const NetworkPage: React.FC = () => {
                     </div>
 
                     {matrixResult && (
-                      <div className="overflow-x-auto rounded-lg border border-slate-800">
+                      <div className="space-y-2.5">
                         {(() => {
                           const nodeList = hosts.filter((h) => matrixHostIds.includes(h.id));
+                          const nameById = new Map(nodeList.map((n) => [n.id, n.name]));
+                          const blockedCells = matrixResult.cells.filter(
+                            (c) => c.fromHostId !== c.toHostId && !c.reachable
+                          );
                           const lookup = new Map(
                             matrixResult.cells.map((c) => [`${c.fromHostId}->${c.toHostId}`, c])
                           );
                           return (
-                            <table className="w-full text-center text-[11px]">
-                              <thead className="border-b border-slate-800 bg-slate-900/60 text-slate-400">
-                                <tr>
-                                  <th className="px-2 py-2 text-left">From \ To (:{matrixResult.port})</th>
-                                  {nodeList.map((n) => (
-                                    <th key={n.id} className="px-2 py-2 font-mono">
-                                      {n.name}
-                                    </th>
-                                  ))}
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-800/60">
-                                {nodeList.map((src) => (
-                                  <tr key={src.id}>
-                                    <td className="px-2 py-2 text-left font-mono font-semibold text-slate-200">
-                                      {src.name}
-                                    </td>
-                                    {nodeList.map((dst) => {
-                                      if (src.id === dst.id) {
-                                        return (
-                                          <td key={dst.id} className="px-2 py-2 text-slate-600">
-                                            —
-                                          </td>
-                                        );
-                                      }
-                                      const cell = lookup.get(`${src.id}->${dst.id}`);
-                                      return (
-                                        <td key={dst.id} className="px-2 py-2">
-                                          {cell?.reachable ? (
-                                            <span className="inline-block rounded bg-emerald-500/20 px-2 py-0.5 font-mono text-emerald-300">
-                                              {cell.latencyMs ? `${cell.latencyMs.toFixed(1)}ms` : 'OK'}
-                                            </span>
-                                          ) : (
-                                            <span
-                                              title={cell?.error || 'unreachable'}
-                                              className="inline-block rounded bg-rose-500/20 px-2 py-0.5 font-mono text-rose-300"
-                                            >
-                                              BLOCKED
-                                            </span>
-                                          )}
+                            <>
+                              {blockedCells.length > 0 ? (
+                                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px]">
+                                  <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-rose-300">
+                                    <XCircle className="h-3.5 w-3.5" />
+                                    {L(
+                                      `检测到 ${blockedCells.length} 条不可达路径（端口 :${matrixResult.port}）`,
+                                      `${blockedCells.length} Blocked Path(s) on Port :${matrixResult.port}`
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {blockedCells.slice(0, 12).map((c) => (
+                                      <span
+                                        key={`${c.fromHostId}->${c.toHostId}`}
+                                        title={c.error || 'unreachable'}
+                                        className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-950/60 px-2 py-0.5 font-mono text-[10.5px] text-rose-200"
+                                      >
+                                        {nameById.get(c.fromHostId) || c.fromHostId}
+                                        <ArrowRight className="h-3 w-3 text-rose-400" />
+                                        {nameById.get(c.toHostId) || c.toHostId}
+                                      </span>
+                                    ))}
+                                    {blockedCells.length > 12 && (
+                                      <span className="px-1 text-rose-300">+{blockedCells.length - 12}</span>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-300">
+                                  <CheckCircle2 className="h-3.5 w-3.5" />
+                                  {L(
+                                    `全部节点间 :${matrixResult.port} 路径连通正常`,
+                                    `All node-to-node paths on :${matrixResult.port} are reachable`
+                                  )}
+                                </div>
+                              )}
+                              <div className="overflow-x-auto rounded-lg border border-slate-800">
+                                <table className="w-full text-center text-[11px]">
+                                  <thead className="border-b border-slate-800 bg-slate-900/60 text-slate-400">
+                                    <tr>
+                                      <th className="px-2 py-2 text-left">From \ To (:{matrixResult.port})</th>
+                                      {nodeList.map((n) => (
+                                        <th key={n.id} className="px-2 py-2 font-mono">
+                                          {n.name}
+                                        </th>
+                                      ))}
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-800/60">
+                                    {nodeList.map((src) => (
+                                      <tr key={src.id}>
+                                        <td className="px-2 py-2 text-left font-mono font-semibold text-slate-200">
+                                          {src.name}
                                         </td>
-                                      );
-                                    })}
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
+                                        {nodeList.map((dst) => {
+                                          if (src.id === dst.id) {
+                                            return (
+                                              <td key={dst.id} className="px-2 py-2 text-slate-600">
+                                                —
+                                              </td>
+                                            );
+                                          }
+                                          const cell = lookup.get(`${src.id}->${dst.id}`);
+                                          return (
+                                            <td key={dst.id} className="px-2 py-2">
+                                              {cell?.reachable ? (
+                                                <span className="inline-block rounded bg-emerald-500/20 px-2 py-0.5 font-mono text-emerald-300">
+                                                  {cell.latencyMs ? `${cell.latencyMs.toFixed(1)}ms` : 'OK'}
+                                                </span>
+                                              ) : (
+                                                <span
+                                                  title={cell?.error || 'unreachable'}
+                                                  className="inline-block rounded bg-rose-500/20 px-2 py-0.5 font-mono text-rose-300"
+                                                >
+                                                  BLOCKED
+                                                </span>
+                                              )}
+                                            </td>
+                                          );
+                                        })}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </>
                           );
                         })()}
                       </div>

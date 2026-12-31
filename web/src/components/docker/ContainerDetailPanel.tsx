@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Activity,
   ChevronRight,
@@ -17,6 +18,7 @@ import {
   Minimize2,
   Pause,
   Play,
+  Radar,
   RefreshCw,
   RotateCw,
   Save,
@@ -83,6 +85,7 @@ export const ContainerDetailPanel: React.FC<Props> = ({
   onRefreshParent,
 }) => {
   const { L } = useI18n();
+  const navigate = useNavigate();
   const [tab, setTab] = useState<ContainerDetailTab>(initialTab);
   const [maximized, setMaximized] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -515,6 +518,30 @@ export const ContainerDetailPanel: React.FC<Props> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                navigate(
+                  `/network?hostId=${encodeURIComponent(hostId)}&tab=conntrack&filter=${encodeURIComponent(container.name)}&dockerOnly=1`
+                )
+              }
+              title={L('查看该容器的 Conntrack 链路与 NAT 映射', 'Inspect Conntrack & NAT links for this container')}
+              className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
+            >
+              <Activity className="h-3.5 w-3.5 text-cyan-400" />
+              Conntrack
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                navigate(`/netdebug?hostId=${encodeURIComponent(hostId)}`)
+              }
+              title={L('前往网络调试与抓包分析', 'Open Network Debug & Packet Capture')}
+              className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
+            >
+              <Radar className="h-3.5 w-3.5 text-indigo-400" />
+              {L('抓包', 'Capture')}
+            </button>
             {canEdit && (
               <>
                 {!isRunning ? (

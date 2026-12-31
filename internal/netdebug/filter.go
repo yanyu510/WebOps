@@ -164,6 +164,12 @@ func evalAtom(pkt *DecodedPacket, atom string) bool {
 		return strings.Contains(pkt.TCPFlags, "ACK")
 	case "tcp.retrans", "tcp.analysis.retransmission":
 		return pkt.Anomaly == "retransmission"
+	case "tcp.ooo", "tcp.out_of_order", "tcp.analysis.out_of_order":
+		return pkt.Anomaly == "out_of_order"
+	case "tcp.zero_window", "tcp.analysis.zero_window":
+		return pkt.Anomaly == "zero_window"
+	case "dup", "duplicate":
+		return pkt.Duplicate || pkt.isLocalDup
 	case "anomaly", "error":
 		return pkt.Anomaly != "" || pkt.Severity == "error" || pkt.Severity == "warn"
 	}
@@ -433,6 +439,10 @@ func FollowTCPStream(filePath string, streamID int, maxBytes int) (*TCPStreamRes
 		if pkt.StreamID != streamID {
 			continue
 		}
+		// Skip cross-interface -i any duplicates and TCP retransmissions so stream text never duplicates
+		if pkt.isLocalDup || pkt.Anomaly == "retransmission" {
+			continue
+		}
 		res.PacketCount++
 		src := fmt.Sprintf("%s:%d", pkt.SrcIP, pkt.SrcPort)
 		dst := fmt.Sprintf("%s:%d", pkt.DstIP, pkt.DstPort)
@@ -508,6 +518,9 @@ func ComputeCaptureStats(filePath, filter string) (*CaptureStats, error) {
 		}
 		pkt := dis.Dissect(raw, false)
 		if !MatchDisplayFilter(pkt, filter) {
+			continue
+		}
+		if pkt.isLocalDup {
 			continue
 		}
 		if !seen {

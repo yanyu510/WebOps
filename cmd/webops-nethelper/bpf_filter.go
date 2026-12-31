@@ -209,6 +209,12 @@ func parseFrameMetaLinkType(frame []byte, linkType uint32) (frameMeta, bool) {
 			return frameMeta{}, false
 		}
 		et = binary.BigEndian.Uint16(frame[off-2 : off])
+	case 276: // DLT_LINUX_SLL2
+		off = 20
+		if len(frame) < off {
+			return frameMeta{}, false
+		}
+		et = binary.BigEndian.Uint16(frame[0:2])
 	default: // DLT_EN10MB (Ethernet)
 		off = 14
 		if len(frame) < off {

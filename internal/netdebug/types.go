@@ -133,6 +133,7 @@ type DecodedPacket struct {
 	StreamID     int           `json:"streamId"` // >=0 for TCP streams, -1 otherwise
 	Anomaly      string        `json:"anomaly,omitempty"` // "retransmission" | "rst" | "zero_window" | "out_of_order"
 	Severity     string        `json:"severity,omitempty"` // "normal" | "warn" | "error"
+	Duplicate    bool          `json:"duplicate,omitempty"` // true if cross-interface forwarded/GSO copy on -i any
 	Layers       []PacketLayer `json:"layers,omitempty"`
 	RawHex       string        `json:"rawHex,omitempty"` // included in detail view
 	PayloadText  string        `json:"payloadText,omitempty"`
@@ -142,6 +143,13 @@ type DecodedPacket struct {
 	tcpAck       uint32
 	tcpFlagBits  uint8
 	tcpWindow    uint16
+	tcpChecksum  uint16
+	ipTTL        uint8
+	ipID         uint16
+	linkIfIndex  uint32 // SLL2 (DLT 276) interface index; 0 if unavailable
+	linkPktType  uint8  // SLL/SLL2 packet type (0=HOST/IN, 4=OUTGOING, etc.)
+	hasLinkMeta  bool   // true for Linux -i any captures (SLL / SLL2)
+	isLocalDup   bool   // true if cross-interface forwarded or GSO-split duplicate on -i any
 }
 
 // CaptureStats summarizes protocol distribution, top talkers, and TCP anomalies.

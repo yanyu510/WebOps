@@ -187,13 +187,13 @@ func TestPCAPRoundTripDissectFilterAndFollowStream(t *testing.T) {
 		t.Fatalf("expected >=4 protocol layers and raw hex, got layers=%d", len(detail.Layers))
 	}
 
-	// Follow TCP stream
+	// Follow TCP stream (retransmission & -i any duplicates are automatically skipped like Wireshark)
 	stream, err := FollowTCPStream(pcapPath, 0, 65536)
 	if err != nil {
 		t.Fatalf("FollowTCPStream: %v", err)
 	}
-	if stream.PacketCount != 5 || len(stream.Segments) != 3 {
-		t.Fatalf("expected 5 packets and 3 payload segments in stream 0, got pkts=%d segs=%d", stream.PacketCount, len(stream.Segments))
+	if stream.PacketCount != 4 || len(stream.Segments) != 2 {
+		t.Fatalf("expected 4 unique packets and 2 deduplicated payload segments in stream 0, got pkts=%d segs=%d", stream.PacketCount, len(stream.Segments))
 	}
 
 	// Capture Stats
@@ -530,5 +530,54 @@ func TestNormalizeProtoServerConfig(t *testing.T) {
 		Headers:  map[string]string{"X-Test": "ok\r\nInjected: bad"},
 	}); err == nil {
 		t.Fatal("expected CRLF header injection to fail")
+	}
+}
+
+func TestLiveCaptureFinishDeliversDoneEvenWhenSubscriberFull(t *testing.T) {
+	rec := &CaptureRecord{
+		ID:        "cap-burst",
+		Name:      "burst-test",
+		Status:    "running",
+		CreatedAt: time.Now().UTC(),
+	}
+	lc := newLiveCapture(rec, func() {})
+	ch, _, _, done := lc.Subscribe()
+	if done {
+		t.Fatal("expected live capture not done yet")
+	}
+
+	// Saturate subscriber channel far beyond its 1024-event capacity (simulating 20k burst)
+	for i := 1; i <= 5000; i++ {
+		lc.mu.Lock()
+		lc.record.PacketCount = i
+		lc.record.ByteCount = int64(i * 1200)
+		lc.mu.Unlock()
+		lc.publish(CaptureEvent{
+			Type:   "packet",
+			Packet: &DecodedPacket{Number: i},
+		})
+	}
+
+	persistedBeforeDone := false
+	lc.finish("completed", "", func(finalRec *CaptureRecord) {
+		if finalRec.PacketCount != 5000 || finalRec.Status != "completed" {
+			t.Errorf("expected persisted record count=5000 status=completed, got %+v", finalRec)
+		}
+		persistedBeforeDone = true
+	})
+
+	if !persistedBeforeDone {
+		t.Fatal("expected persist callback to run before finish returned")
+	}
+
+	var sawDone *CaptureEvent
+	for ev := range ch {
+		if ev.Type == "done" {
+			e := ev
+			sawDone = &e
+		}
+	}
+	if sawDone == nil || sawDone.Record == nil || sawDone.Record.PacketCount != 5000 || sawDone.Record.Status != "completed" {
+		t.Fatalf("expected terminal done event with 5000 packets even when channel was full, got %+v", sawDone)
 	}
 }

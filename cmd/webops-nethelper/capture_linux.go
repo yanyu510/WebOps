@@ -95,7 +95,7 @@ func runCapture(args []string) error {
 	linkType := uint32(1) // LINKTYPE_ETHERNET
 	if isAny {
 		sockType = syscall.SOCK_DGRAM
-		linkType = 113 // LINKTYPE_LINUX_SLL
+		linkType = 276 // LINKTYPE_LINUX_SLL2 (preserves interface index for bridge/veth separation)
 	}
 
 	fd, err := syscall.Socket(syscall.AF_PACKET, sockType, proto)
@@ -141,7 +141,7 @@ func runCapture(args []string) error {
 	defer signal.Stop(sigCh)
 
 	buf := make([]byte, 65536)
-	frameBuf := make([]byte, 16+65536)
+	frameBuf := make([]byte, 20+65536)
 	deadline := time.Now().Add(time.Duration(maxDur) * time.Second)
 	count := 0
 
@@ -165,32 +165,40 @@ func runCapture(args []string) error {
 
 		var frame []byte
 		if isAny {
-			var pkttype, hatype, protoH uint16
-			var halen uint16
+			var pkttype uint8
+			var hatype, protoH uint16
+			var ifindex uint32
+			var halen uint8
 			var ha [8]byte
 			if sll, ok := from.(*syscall.SockaddrLinklayer); ok {
-				pkttype = uint16(sll.Pkttype)
+				pkttype = sll.Pkttype
 				hatype = sll.Hatype
 				protoH = ntohs(sll.Protocol)
+				if sll.Ifindex > 0 {
+					ifindex = uint32(sll.Ifindex)
+				}
 				hl := int(sll.Halen)
 				if hl > 8 {
 					hl = 8
 				}
-				halen = uint16(hl)
+				halen = uint8(hl)
 				copy(ha[:], sll.Addr[:hl])
 			}
-			binary.BigEndian.PutUint16(frameBuf[0:2], pkttype)
-			binary.BigEndian.PutUint16(frameBuf[2:4], hatype)
-			binary.BigEndian.PutUint16(frameBuf[4:6], halen)
-			copy(frameBuf[6:14], ha[:])
-			binary.BigEndian.PutUint16(frameBuf[14:16], protoH)
-			copy(frameBuf[16:16+n], buf[:n])
-			frame = frameBuf[:16+n]
+			// Standard 20-byte LINKTYPE_LINUX_SLL2 header (DLT 276)
+			binary.BigEndian.PutUint16(frameBuf[0:2], protoH)
+			binary.BigEndian.PutUint16(frameBuf[2:4], 0)
+			binary.BigEndian.PutUint32(frameBuf[4:8], ifindex)
+			binary.BigEndian.PutUint16(frameBuf[8:10], hatype)
+			frameBuf[10] = pkttype
+			frameBuf[11] = halen
+			copy(frameBuf[12:20], ha[:])
+			copy(frameBuf[20:20+n], buf[:n])
+			frame = frameBuf[:20+n]
 		} else {
 			frame = buf[:n]
 		}
 
-		if !filter.allow(frame, isAny) {
+		if !filter.allowLinkType(frame, linkType) {
 			continue
 		}
 

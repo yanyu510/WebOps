@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -6,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Container,
+  ExternalLink,
   Pencil,
   RefreshCw,
   Search,
@@ -31,6 +33,7 @@ interface Props {
   useSudo: boolean;
   canEdit: boolean;
   initialFilter?: string;
+  initialDockerOnly?: boolean | null;
   onConsumeInitialFilter?: () => void;
   onZombieCountChange?: (count: number) => void;
 }
@@ -90,12 +93,14 @@ export const DockerConntrackPanel: React.FC<Props> = ({
   useSudo,
   canEdit,
   initialFilter,
+  initialDockerOnly,
   onConsumeInitialFilter,
   onZombieCountChange,
 }) => {
   const { L } = useI18n();
+  const navigate = useNavigate();
 
-  const [dockerOnly, setDockerOnly] = useState(true);
+  const [dockerOnly, setDockerOnly] = useState(initialDockerOnly ?? true);
   const [data, setData] = useState<ConntrackListResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -118,12 +123,17 @@ export const DockerConntrackPanel: React.FC<Props> = ({
   const [editSubmitting, setEditSubmitting] = useState(false);
 
   useEffect(() => {
-    if (initialFilter) {
-      setKeyword(initialFilter);
-      setQuickFilter('all');
+    if (initialFilter || initialDockerOnly !== null && initialDockerOnly !== undefined) {
+      if (initialFilter) {
+        setKeyword(initialFilter);
+        setQuickFilter('all');
+      }
+      if (initialDockerOnly !== null && initialDockerOnly !== undefined) {
+        setDockerOnly(initialDockerOnly);
+      }
       onConsumeInitialFilter?.();
     }
-  }, [initialFilter, onConsumeInitialFilter]);
+  }, [initialFilter, initialDockerOnly, onConsumeInitialFilter]);
 
   const loadConntrack = useCallback(async () => {
     if (!hostId) return;
@@ -762,10 +772,21 @@ export const DockerConntrackPanel: React.FC<Props> = ({
                           </span>
 
                           {entry.containerName && (
-                            <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-sky-400">
+                            <button
+                              type="button"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                navigate(
+                                  `/docker?hostId=${encodeURIComponent(hostId)}&container=${encodeURIComponent(entry.containerName || '')}`
+                                );
+                              }}
+                              title={L('跳转到 Docker 容器管理', 'Open in Docker Container Studio')}
+                              className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-indigo-400 hover:bg-indigo-500/25"
+                            >
                               <Container className="h-3 w-3" />
                               {entry.containerName}
-                            </span>
+                              <ExternalLink className="h-2.5 w-2.5 opacity-75" />
+                            </button>
                           )}
                         </div>
 

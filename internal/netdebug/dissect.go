@@ -12,28 +12,77 @@ import (
 	"unicode"
 )
 
+type recentAnyTCP struct {
+	ts          time.Time
+	ifIndex     uint32
+	pktType     uint8
+	ipID        uint16
+	seq         uint32
+	endSeq      uint32
+	ack         uint32
+	flags       uint8
+	payloadLen  int
+	tcpChecksum uint16
+}
+
+type recentAnyOther struct {
+	ts       time.Time
+	ifIndex  uint32
+	pktType  uint8
+	ipID     uint16
+	proto    string
+	srcPort  int
+	dstPort  int
+	wireLen  int
+}
+
 // Dissector decodes raw packets into Wireshark-style structured layers and tracks TCP streams & anomalies.
 type Dissector struct {
-	firstTS     time.Time
-	seqNum      int
-	streamIDs   map[string]int
-	nextStream  int
-	tcpTrackers map[string]*tcpDirTracker
-	synTimes    map[string]time.Time // clientKey -> SYN timestamp
-	handshakes  []float64            // handshake RTTs in ms
+	firstTS        time.Time
+	seqNum         int
+	streamIDs      map[string]int
+	nextStream     int
+	tcpTrackers    map[string]*tcpDirTracker
+	synTimes       map[string]time.Time // clientKey -> SYN timestamp
+	handshakes     []float64            // handshake RTTs in ms
+	anyRecentTCP   map[string][]recentAnyTCP
+	anyRecentOther map[string][]recentAnyOther
 }
+
+const maxTrackedSeqsPerFlow = 4096
 
 type tcpDirTracker struct {
 	maxEndSeq uint32
 	seenAny   bool
 	seenSeqs  map[uint32]bool
+	seqRing   []uint32
+	ringPos   int
+}
+
+func (tr *tcpDirTracker) recordSeq(seq uint32) {
+	if tr.seenSeqs[seq] {
+		return
+	}
+	if len(tr.seqRing) < maxTrackedSeqsPerFlow {
+		tr.seqRing = append(tr.seqRing, seq)
+		tr.seenSeqs[seq] = true
+		return
+	}
+	// Sliding-window eviction so long streams (>4096 segments) keep detecting retransmissions accurately
+	old := tr.seqRing[tr.ringPos]
+	delete(tr.seenSeqs, old)
+	tr.seqRing[tr.ringPos] = seq
+	tr.ringPos = (tr.ringPos + 1) % maxTrackedSeqsPerFlow
+	tr.seenSeqs[seq] = true
 }
 
 func NewDissector() *Dissector {
 	return &Dissector{
-		streamIDs:   make(map[string]int),
-		tcpTrackers: make(map[string]*tcpDirTracker),
-		synTimes:    make(map[string]time.Time),
+		streamIDs:      make(map[string]int),
+		tcpTrackers:    make(map[string]*tcpDirTracker),
+		synTimes:       make(map[string]time.Time),
+		anyRecentTCP:   make(map[string][]recentAnyTCP),
+		anyRecentOther: make(map[string][]recentAnyOther),
 	}
 }
 
@@ -86,11 +135,14 @@ func (d *Dissector) Dissect(raw *RawPacket, includeDetail bool) *DecodedPacket {
 		pkt.Layers = append(pkt.Layers, frameLayer)
 	}
 
-	etherType, l3Off, l2Layer, ok := parseLinkLayer(raw.LinkType, data)
+	etherType, l3Off, l2Layer, lmeta, ok := parseLinkLayer(raw.LinkType, data)
 	if !ok {
 		pkt.Info = fmt.Sprintf("Truncated frame (%d bytes)", len(data))
 		return pkt
 	}
+	pkt.linkIfIndex = lmeta.ifIndex
+	pkt.linkPktType = lmeta.pktType
+	pkt.hasLinkMeta = lmeta.isAny
 	if includeDetail && l2Layer != nil {
 		pkt.Layers = append(pkt.Layers, *l2Layer)
 	}
@@ -150,11 +202,17 @@ func linkTypeName(lt uint32) string {
 	}
 }
 
-func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, layer *PacketLayer, ok bool) {
+type parsedLinkMeta struct {
+	ifIndex uint32
+	pktType uint8
+	isAny   bool
+}
+
+func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, layer *PacketLayer, meta parsedLinkMeta, ok bool) {
 	switch lt {
 	case LinkTypeEthernet:
 		if len(data) < 14 {
-			return 0, 0, nil, false
+			return 0, 0, nil, meta, false
 		}
 		dstMAC := net.HardwareAddr(data[0:6]).String()
 		srcMAC := net.HardwareAddr(data[6:12]).String()
@@ -170,11 +228,11 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 				{Name: "Type", Value: fmt.Sprintf("0x%04x", et), Offset: 12, Length: 2},
 			},
 		}
-		return et, 14, l, true
+		return et, 14, l, meta, true
 
 	case LinkTypeLinuxSLL:
 		if len(data) < 16 {
-			return 0, 0, nil, false
+			return 0, 0, nil, meta, false
 		}
 		pktType := binary.BigEndian.Uint16(data[0:2])
 		arphrd := binary.BigEndian.Uint16(data[2:4])
@@ -184,6 +242,7 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 		}
 		addrStr := hex.EncodeToString(data[6 : 6+addrLen])
 		et := binary.BigEndian.Uint16(data[14:16])
+		meta = parsedLinkMeta{pktType: uint8(pktType), isAny: true}
 		l := &PacketLayer{
 			Name:    "Linux Cooked Capture (SLL)",
 			Summary: fmt.Sprintf("Packet Type: %d, Protocol: 0x%04x", pktType, et),
@@ -196,11 +255,11 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 				{Name: "Protocol", Value: fmt.Sprintf("0x%04x", et), Offset: 14, Length: 2},
 			},
 		}
-		return et, 16, l, true
+		return et, 16, l, meta, true
 
 	case LinkTypeLinuxSLL2:
 		if len(data) < 20 {
-			return 0, 0, nil, false
+			return 0, 0, nil, meta, false
 		}
 		et := binary.BigEndian.Uint16(data[0:2])
 		ifIndex := binary.BigEndian.Uint32(data[4:8])
@@ -210,6 +269,7 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 			addrLen = 8
 		}
 		addrStr := hex.EncodeToString(data[12 : 12+addrLen])
+		meta = parsedLinkMeta{ifIndex: ifIndex, pktType: pktType, isAny: true}
 		l := &PacketLayer{
 			Name:    "Linux Cooked Capture v2 (SLL2)",
 			Summary: fmt.Sprintf("Interface Index: %d, Protocol: 0x%04x", ifIndex, et),
@@ -222,33 +282,33 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 				{Name: "Source Address", Value: addrStr, Offset: 12, Length: int(addrLen)},
 			},
 		}
-		return et, 20, l, true
+		return et, 20, l, meta, true
 
 	case LinkTypeRawIP, LinkTypeRawIPAlt:
 		if len(data) < 1 {
-			return 0, 0, nil, false
+			return 0, 0, nil, meta, false
 		}
 		ver := data[0] >> 4
 		if ver == 4 {
-			return 0x0800, 0, nil, true
+			return 0x0800, 0, nil, meta, true
 		}
 		if ver == 6 {
-			return 0x86dd, 0, nil, true
+			return 0x86dd, 0, nil, meta, true
 		}
-		return 0, 0, nil, false
+		return 0, 0, nil, meta, false
 
 	case LinkTypeNull:
 		if len(data) < 4 {
-			return 0, 0, nil, false
+			return 0, 0, nil, meta, false
 		}
 		fam := binary.LittleEndian.Uint32(data[0:4])
 		if fam == 2 {
-			return 0x0800, 4, nil, true
+			return 0x0800, 4, nil, meta, true
 		}
 		if fam == 10 || fam == 24 || fam == 28 || fam == 30 {
-			return 0x86dd, 4, nil, true
+			return 0x86dd, 4, nil, meta, true
 		}
-		return 0, 4, nil, false
+		return 0, 4, nil, meta, false
 	default:
 		// Best-effort auto-detect IP header
 		if len(data) >= 14 {
@@ -258,9 +318,9 @@ func parseLinkLayer(lt uint32, data []byte) (etherType uint16, nextOff int, laye
 			}
 		}
 		if len(data) >= 20 && (data[0]>>4 == 4) {
-			return 0x0800, 0, nil, true
+			return 0x0800, 0, nil, meta, true
 		}
-		return 0, 0, nil, false
+		return 0, 0, nil, meta, false
 	}
 }
 
@@ -348,10 +408,20 @@ func (d *Dissector) dissectIPv4(pkt *DecodedPacket, data []byte, off int, detail
 
 	pkt.SrcIP = srcIP
 	pkt.DstIP = dstIP
+	pkt.ipTTL = ttl
+	pkt.ipID = id
 
 	endOff := off + totalLen
 	if totalLen == 0 || endOff > len(data) {
 		endOff = len(data)
+	}
+	wireEndOff := off + totalLen
+	if totalLen == 0 {
+		// Linux TX GSO/TSO offload leaves IPv4 totalLen=0; wire size comes from PCAP OriginalLen
+		wireEndOff = pkt.OriginalLen
+	}
+	if wireEndOff < endOff {
+		wireEndOff = endOff
 	}
 
 	if detail {
@@ -386,7 +456,7 @@ func (d *Dissector) dissectIPv4(pkt *DecodedPacket, data []byte, off int, detail
 		return
 	}
 
-	d.dissectL4(pkt, proto, data, off+ihl, endOff, detail)
+	d.dissectL4(pkt, proto, data, off+ihl, endOff, wireEndOff, detail)
 }
 
 func (d *Dissector) dissectIPv6(pkt *DecodedPacket, data []byte, off int, detail bool) {
@@ -403,10 +473,18 @@ func (d *Dissector) dissectIPv6(pkt *DecodedPacket, data []byte, off int, detail
 
 	pkt.SrcIP = srcIP
 	pkt.DstIP = dstIP
+	pkt.ipTTL = hopLimit
 
 	endOff := off + 40 + payloadLen
 	if payloadLen == 0 || endOff > len(data) {
 		endOff = len(data)
+	}
+	wireEndOff := off + 40 + payloadLen
+	if payloadLen == 0 {
+		wireEndOff = pkt.OriginalLen
+	}
+	if wireEndOff < endOff {
+		wireEndOff = endOff
 	}
 
 	if detail {
@@ -437,7 +515,7 @@ func (d *Dissector) dissectIPv6(pkt *DecodedPacket, data []byte, off int, detail
 		l4Off += hdrLen
 	}
 
-	d.dissectL4(pkt, nextHdr, data, l4Off, endOff, detail)
+	d.dissectL4(pkt, nextHdr, data, l4Off, endOff, wireEndOff, detail)
 }
 
 func ipProtoName(proto uint8) string {
@@ -461,13 +539,16 @@ func ipProtoName(proto uint8) string {
 	}
 }
 
-func (d *Dissector) dissectL4(pkt *DecodedPacket, proto uint8, data []byte, off, endOff int, detail bool) {
+func (d *Dissector) dissectL4(pkt *DecodedPacket, proto uint8, data []byte, off, endOff, wireEndOff int, detail bool) {
 	if off > endOff {
 		off = endOff
 	}
+	if wireEndOff < endOff {
+		wireEndOff = endOff
+	}
 	switch proto {
 	case 6:
-		d.dissectTCP(pkt, data, off, endOff, detail)
+		d.dissectTCP(pkt, data, off, endOff, wireEndOff, detail)
 	case 17:
 		d.dissectUDP(pkt, data, off, endOff, detail)
 	case 1:
@@ -484,6 +565,10 @@ func (d *Dissector) dissectL4(pkt *DecodedPacket, proto uint8, data []byte, off,
 func (d *Dissector) dissectICMPv4(pkt *DecodedPacket, data []byte, off, endOff int, detail bool) {
 	pkt.Protocol = "ICMP"
 	pkt.Transport = "ICMP"
+	if pkt.hasLinkMeta {
+		pkt.isLocalDup = d.checkAndRecordAnyOther(pkt)
+		pkt.Duplicate = pkt.isLocalDup
+	}
 	if off+4 > endOff {
 		pkt.Info = "Truncated ICMP"
 		return
@@ -534,6 +619,10 @@ func (d *Dissector) dissectICMPv4(pkt *DecodedPacket, data []byte, off, endOff i
 func (d *Dissector) dissectICMPv6(pkt *DecodedPacket, data []byte, off, endOff int, detail bool) {
 	pkt.Protocol = "ICMPv6"
 	pkt.Transport = "ICMPv6"
+	if pkt.hasLinkMeta {
+		pkt.isLocalDup = d.checkAndRecordAnyOther(pkt)
+		pkt.Duplicate = pkt.isLocalDup
+	}
 	if off+4 > endOff {
 		pkt.Info = "Truncated ICMPv6"
 		return
@@ -569,7 +658,7 @@ func (d *Dissector) dissectICMPv6(pkt *DecodedPacket, data []byte, off, endOff i
 	}
 }
 
-func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff int, detail bool) {
+func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff, wireEndOff int, detail bool) {
 	pkt.Protocol = "TCP"
 	pkt.Transport = "TCP"
 	if off+20 > endOff {
@@ -589,6 +678,7 @@ func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff int,
 	}
 	flags := data[off+13]
 	win := binary.BigEndian.Uint16(data[off+14 : off+16])
+	tcpSum := binary.BigEndian.Uint16(data[off+16 : off+18])
 
 	pkt.SrcPort = srcPort
 	pkt.DstPort = dstPort
@@ -596,13 +686,20 @@ func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff int,
 	pkt.tcpAck = ack
 	pkt.tcpFlagBits = flags
 	pkt.tcpWindow = win
+	pkt.tcpChecksum = tcpSum
 	pkt.TCPFlags = formatTCPFlags(flags)
 
 	payloadOff := off + dataOff
-	payloadLen := 0
+	capPayloadLen := 0
 	if payloadOff < endOff {
-		payloadLen = endOff - payloadOff
+		capPayloadLen = endOff - payloadOff
 		pkt.PayloadBytes = data[payloadOff:endOff]
+	}
+	// Use true wire TCP payload length (from IP header / OriginalLen) so snaplen=1600 truncation
+	// of Linux GSO/TSO super-frames does not corrupt endSeq tracking or GSO split deduplication.
+	payloadLen := capPayloadLen
+	if wireEndOff > payloadOff && wireEndOff-payloadOff > payloadLen {
+		payloadLen = wireEndOff - payloadOff
 	}
 
 	// Assign canonical stream ID
@@ -623,53 +720,83 @@ func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff int,
 	isRST := (flags & 0x04) != 0
 	isFIN := (flags & 0x01) != 0
 
-	if isSYN && !isACK {
-		d.synTimes[dirKey] = pkt.Timestamp
-	} else if isSYN && isACK {
-		if t0, ok := d.synTimes[revKey]; ok {
-			rtt := pkt.Timestamp.Sub(t0).Seconds() * 1000.0
-			if rtt >= 0 && rtt < 30000 {
-				d.handshakes = append(d.handshakes, rtt)
-			}
-			delete(d.synTimes, revKey)
-		}
+	// On Linux -i any (SLL / SLL2) captures, local host <-> Docker bridge/veth traffic traverses
+	// multiple kernel interfaces within microseconds (and may also be split by GSO/TSO between br-xxx and veth).
+	// Detect cross-interface forwarded duplicates & GSO-split copies so they are never misclassified as
+	// TCP retransmissions or out-of-order packets.
+	if pkt.hasLinkMeta {
+		pkt.isLocalDup = d.checkAndRecordAnyTCP(dirKey, pkt, seq, ack, flags, payloadLen)
+		pkt.Duplicate = pkt.isLocalDup
 	}
 
-	if isRST {
-		pkt.Anomaly = "rst"
-		pkt.Severity = "error"
-	} else if win == 0 && !isSYN && !isFIN {
-		pkt.Anomaly = "zero_window"
-		pkt.Severity = "warn"
-	} else if payloadLen > 0 {
-		tr := d.tcpTrackers[dirKey]
-		if tr == nil {
-			tr = &tcpDirTracker{seenSeqs: make(map[uint32]bool)}
-			d.tcpTrackers[dirKey] = tr
+	isKeepAlive := false
+	if !pkt.isLocalDup {
+		// Compute interface-isolated trackerKey (SLL2 ifindex or SLL1 pkttype)
+		trackerKey := dirKey
+		if pkt.linkIfIndex != 0 {
+			trackerKey = fmt.Sprintf("if%d:%s", pkt.linkIfIndex, dirKey)
+		} else if pkt.hasLinkMeta {
+			trackerKey = fmt.Sprintf("pt%d:%s", pkt.linkPktType, dirKey)
 		}
-		endSeq := seq + uint32(payloadLen)
-		if tr.seenAny {
-			if tr.seenSeqs[seq] {
-				pkt.Anomaly = "retransmission"
-				pkt.Severity = "error"
-			} else if int32(seq-tr.maxEndSeq) < 0 {
-				pkt.Anomaly = "out_of_order"
-				pkt.Severity = "warn"
+
+		if isSYN && !isACK {
+			d.synTimes[dirKey] = pkt.Timestamp
+			// Reset sequence tracker on a new connection SYN (handles client port reuse cleanly)
+			delete(d.tcpTrackers, trackerKey)
+		} else if isSYN && isACK {
+			if t0, ok := d.synTimes[revKey]; ok {
+				rtt := pkt.Timestamp.Sub(t0).Seconds() * 1000.0
+				if rtt >= 0 && rtt < 30000 {
+					d.handshakes = append(d.handshakes, rtt)
+				}
+				delete(d.synTimes, revKey)
 			}
+			// Reset server-side sequence tracker on new SYN-ACK as well
+			delete(d.tcpTrackers, trackerKey)
 		}
-		tr.seenAny = true
-		if len(tr.seenSeqs) < 4096 {
-			tr.seenSeqs[seq] = true
-		}
-		if int32(endSeq-tr.maxEndSeq) > 0 {
-			tr.maxEndSeq = endSeq
+
+		if isRST {
+			pkt.Anomaly = "rst"
+			pkt.Severity = "error"
+		} else if win == 0 && !isSYN && !isFIN {
+			pkt.Anomaly = "zero_window"
+			pkt.Severity = "warn"
+		} else if payloadLen > 0 {
+			tr := d.tcpTrackers[trackerKey]
+			if tr == nil {
+				tr = &tcpDirTracker{seenSeqs: make(map[uint32]bool)}
+				d.tcpTrackers[trackerKey] = tr
+			}
+			endSeq := seq + uint32(payloadLen)
+			if !tr.seenAny {
+				// Initialize baseline unconditionally so streams with high-bit ISN (>= 2^31)
+				// never leave maxEndSeq stuck at 0 due to signed int32(endSeq - 0) < 0.
+				tr.seenAny = true
+				tr.maxEndSeq = endSeq
+				tr.recordSeq(seq)
+			} else if payloadLen == 1 && isACK && !isSYN && !isFIN && seq == tr.maxEndSeq-1 {
+				// RFC 1122 TCP Keep-Alive 1-byte probe (seq == nextExpected - 1) is normal, not OOO/retrans
+				isKeepAlive = true
+			} else {
+				if tr.seenSeqs[seq] {
+					pkt.Anomaly = "retransmission"
+					pkt.Severity = "error"
+				} else if int32(seq-tr.maxEndSeq) < 0 {
+					pkt.Anomaly = "out_of_order"
+					pkt.Severity = "warn"
+				}
+				tr.recordSeq(seq)
+				if int32(endSeq-tr.maxEndSeq) > 0 {
+					tr.maxEndSeq = endSeq
+				}
+			}
 		}
 	}
 
 	pkt.Info = fmt.Sprintf("%d → %d [%s] Seq=%d Ack=%d Win=%d Len=%d",
 		srcPort, dstPort, pkt.TCPFlags, seq, ack, win, payloadLen)
-	if pkt.Anomaly != "" {
-		pkt.Info = "[" + strings.ToUpper(pkt.Anomaly) + "] " + pkt.Info
+	if isKeepAlive {
+		pkt.Info = "[TCP KEEP-ALIVE] " + pkt.Info
 	}
 
 	if detail {
@@ -697,8 +824,16 @@ func (d *Dissector) dissectTCP(pkt *DecodedPacket, data []byte, off, endOff int,
 		})
 	}
 
-	if payloadLen > 0 {
+	if capPayloadLen > 0 {
 		d.dissectL7(pkt, data, payloadOff, endOff, true, detail)
+	}
+
+	// Preserve TCP anomaly prefix even when L7 dissector (HTTP/SIP/TLS/MySQL/Redis) replaced pkt.Info
+	if pkt.Anomaly != "" {
+		tag := "[" + strings.ToUpper(pkt.Anomaly) + "] "
+		if !strings.HasPrefix(pkt.Info, tag) {
+			pkt.Info = tag + pkt.Info
+		}
 	}
 }
 
@@ -784,6 +919,152 @@ func canonicalTCPStreamKey(ipA string, portA int, ipB string, portB int) string 
 	return b + "<->" + a
 }
 
+// checkAndRecordAnyTCP detects cross-interface forwarded copies and GSO/TSO-split duplicates
+// captured by Linux `-i any` (SLL / SLL2) across bridge + veth pairs within a short time window.
+func (d *Dissector) checkAndRecordAnyTCP(dirKey string, pkt *DecodedPacket, seq, ack uint32, flags uint8, payloadLen int) bool {
+	const (
+		maxWindow     = 15 * time.Millisecond
+		sll1TypeWin   = 5 * time.Millisecond
+		sll1SameWin   = 2 * time.Millisecond
+		maxRecentKeep = 32
+	)
+	now := pkt.Timestamp
+	endSeq := seq + uint32(payloadLen)
+	list := d.anyRecentTCP[dirKey]
+
+	// Prune expired entries first
+	kept := list[:0]
+	for _, item := range list {
+		dt := now.Sub(item.ts)
+		if dt >= 0 && dt <= maxWindow {
+			kept = append(kept, item)
+		}
+	}
+
+	isDup := false
+	for _, prev := range kept {
+		dt := now.Sub(prev.ts)
+		diffIface := pkt.linkIfIndex != 0 && prev.ifIndex != 0 && pkt.linkIfIndex != prev.ifIndex
+		diffPktType := pkt.linkIfIndex == 0 && prev.ifIndex == 0 && pkt.linkPktType != prev.pktType
+		sameIfaceKnown := pkt.linkIfIndex != 0 && prev.ifIndex != 0 && pkt.linkIfIndex == prev.ifIndex
+		if sameIfaceKnown {
+			// Same SLL2 interface index => never treat as a cross-interface duplicate
+			continue
+		}
+
+		// 1. Exact forwarded duplicate (same seq/ack/flags/len across two interfaces)
+		if prev.seq == seq && prev.ack == ack && prev.flags == flags && prev.payloadLen == payloadLen {
+			if diffIface {
+				isDup = true
+				break
+			}
+			if diffPktType && dt <= sll1TypeWin {
+				isDup = true
+				break
+			}
+			if pkt.linkIfIndex == 0 && prev.ifIndex == 0 && dt <= sll1SameWin {
+				if (pkt.ipID != 0 && pkt.ipID == prev.ipID) ||
+					(pkt.ipID == 0 && pkt.tcpChecksum != 0 && pkt.tcpChecksum == prev.tcpChecksum) {
+					isDup = true
+					break
+				}
+			}
+		}
+
+		// 2. GSO/TSO split duplicate: br-xxx saw unsegmented big frame [prev.seq, prev.endSeq),
+		//    followed microseconds later by veth segmented slice [seq, endSeq) strictly inside it.
+		if payloadLen > 0 && prev.payloadLen > payloadLen &&
+			int32(seq-prev.seq) >= 0 && int32(endSeq-prev.endSeq) <= 0 {
+			if diffIface || (diffPktType && dt <= sll1TypeWin) || (pkt.linkIfIndex == 0 && prev.ifIndex == 0 && dt <= sll1SameWin) {
+				isDup = true
+				break
+			}
+		}
+
+		// 3. Reverse GRO coalesced duplicate: veth saw smaller slice first, host saw coalesced frame covering it.
+		if payloadLen > 0 && prev.payloadLen > 0 && payloadLen > prev.payloadLen &&
+			int32(prev.seq-seq) >= 0 && int32(prev.endSeq-endSeq) <= 0 {
+			if diffIface || (diffPktType && dt <= sll1TypeWin) {
+				isDup = true
+				break
+			}
+		}
+	}
+
+	if !isDup {
+		kept = append(kept, recentAnyTCP{
+			ts:          now,
+			ifIndex:     pkt.linkIfIndex,
+			pktType:     pkt.linkPktType,
+			ipID:        pkt.ipID,
+			seq:         seq,
+			endSeq:      endSeq,
+			ack:         ack,
+			flags:       flags,
+			payloadLen:  payloadLen,
+			tcpChecksum: pkt.tcpChecksum,
+		})
+		if len(kept) > maxRecentKeep {
+			kept = kept[len(kept)-maxRecentKeep:]
+		}
+	}
+	d.anyRecentTCP[dirKey] = kept
+	return isDup
+}
+
+// checkAndRecordAnyOther detects cross-interface forwarded UDP/ICMP duplicates on `-i any` captures.
+func (d *Dissector) checkAndRecordAnyOther(pkt *DecodedPacket) bool {
+	if !pkt.hasLinkMeta || pkt.SrcIP == "" || pkt.DstIP == "" {
+		return false
+	}
+	const (
+		maxWindow     = 10 * time.Millisecond
+		maxRecentKeep = 24
+	)
+	key := fmt.Sprintf("%s:%d->%s:%d|%s", pkt.SrcIP, pkt.SrcPort, pkt.DstIP, pkt.DstPort, pkt.Transport)
+	now := pkt.Timestamp
+	list := d.anyRecentOther[key]
+	kept := list[:0]
+	for _, item := range list {
+		dt := now.Sub(item.ts)
+		if dt >= 0 && dt <= maxWindow {
+			kept = append(kept, item)
+		}
+	}
+	isDup := false
+	for _, prev := range kept {
+		dt := now.Sub(prev.ts)
+		if pkt.linkIfIndex != 0 && prev.ifIndex != 0 && pkt.linkIfIndex == prev.ifIndex {
+			continue
+		}
+		if prev.wireLen == pkt.OriginalLen && (pkt.ipID == 0 || prev.ipID == 0 || pkt.ipID == prev.ipID) {
+			diffIface := pkt.linkIfIndex != 0 && prev.ifIndex != 0 && pkt.linkIfIndex != prev.ifIndex
+			diffPktType := pkt.linkIfIndex == 0 && prev.ifIndex == 0 && pkt.linkPktType != prev.pktType
+			if diffIface || (diffPktType && dt <= 5*time.Millisecond) || (pkt.linkIfIndex == 0 && pkt.ipID != 0 && pkt.ipID == prev.ipID && dt <= 2*time.Millisecond) {
+				isDup = true
+				break
+			}
+		}
+	}
+	if !isDup {
+		kept = append(kept, recentAnyOther{
+			ts:      now,
+			ifIndex: pkt.linkIfIndex,
+			pktType: pkt.linkPktType,
+			ipID:    pkt.ipID,
+			proto:   pkt.Transport,
+			srcPort: pkt.SrcPort,
+			dstPort: pkt.DstPort,
+			wireLen: pkt.OriginalLen,
+		})
+		if len(kept) > maxRecentKeep {
+			kept = kept[len(kept)-maxRecentKeep:]
+		}
+	}
+	d.anyRecentOther[key] = kept
+	return isDup
+}
+
 func (d *Dissector) dissectUDP(pkt *DecodedPacket, data []byte, off, endOff int, detail bool) {
 	pkt.Protocol = "UDP"
 	pkt.Transport = "UDP"
@@ -796,6 +1077,10 @@ func (d *Dissector) dissectUDP(pkt *DecodedPacket, data []byte, off, endOff int,
 	udpLen := int(binary.BigEndian.Uint16(data[off+4 : off+6]))
 	pkt.SrcPort = srcPort
 	pkt.DstPort = dstPort
+	if pkt.hasLinkMeta {
+		pkt.isLocalDup = d.checkAndRecordAnyOther(pkt)
+		pkt.Duplicate = pkt.isLocalDup
+	}
 
 	payloadOff := off + 8
 	payloadEnd := endOff
@@ -914,6 +1199,18 @@ func dissectHTTP(pkt *DecodedPacket, payload []byte, off int, detail bool) bool 
 	line := firstLine(payload, 200)
 	pkt.Protocol = "HTTP"
 	pkt.Info = line
+	if strings.HasPrefix(line, "HTTP/") {
+		parts := strings.Fields(line)
+		if len(parts) >= 2 {
+			if code, err := strconv.Atoi(parts[1]); err == nil {
+				if code >= 500 {
+					pkt.Severity = "error"
+				} else if code >= 400 && pkt.Severity != "error" {
+					pkt.Severity = "warn"
+				}
+			}
+		}
+	}
 	if !detail {
 		return true
 	}
@@ -1178,9 +1475,26 @@ func dissectTLS(pkt *DecodedPacket, payload []byte, off int, detail bool) bool {
 				fields = append(fields, PacketField{Name: "Cipher Suite", Value: fmt.Sprintf("0x%04x", cs), Offset: off + csOff, Length: 2})
 			}
 		}
-	} else if contentType == 21 && len(payload) >= 7 {
-		pkt.Severity = "warn"
-		info = fmt.Sprintf("Alert (Level=%d, Desc=%d)", payload[5], payload[6])
+	} else if contentType == 21 {
+		if recLen == 2 && len(payload) >= 7 {
+			// Plaintext TLS Alert: Level 1=Warning (Desc 0=close_notify), Level 2=Fatal
+			alertLevel := payload[5]
+			alertDesc := payload[6]
+			if alertLevel == 2 {
+				pkt.Severity = "error"
+				info = fmt.Sprintf("Fatal Alert (Desc=%d)", alertDesc)
+			} else if alertLevel == 1 && alertDesc == 0 {
+				info = "Alert (close_notify)"
+			} else {
+				if pkt.Severity != "error" {
+					pkt.Severity = "warn"
+				}
+				info = fmt.Sprintf("Alert (Level=%d, Desc=%d)", alertLevel, alertDesc)
+			}
+		} else {
+			// TLS 1.2/1.3 encrypted alert record (typically normal encrypted close_notify)
+			info = "Encrypted Alert"
+		}
 	}
 
 	pkt.Info = info
